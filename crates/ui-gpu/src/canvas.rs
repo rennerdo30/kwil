@@ -111,11 +111,18 @@ impl<'a> Canvas<'a> {
         let (cx0, cy0, cx1, cy1) =
             (r.x as f32 + rad, r.y as f32 + rad, (r.x + r.w) as f32 - rad, (r.y + r.h) as f32 - rad);
         let (x0, x1, y0, y1) = self.bounded(r.x, r.x + r.w, r.y, r.y + r.h);
+        if x0 >= x1 {
+            return;
+        }
         for y in y0..y1 {
-            let corner_row = y < r.y + radius || y >= r.y + r.h - radius;
+            let row = y * self.stride;
+            if y >= r.y + radius && y < r.y + r.h - radius {
+                self.pixels[row + x0..row + x1].fill(color);
+                continue;
+            }
             for x in x0..x1 {
-                if !corner_row || (x >= r.x + radius && x < r.x + r.w - radius) {
-                    self.pixels[y * self.stride + x] = color;
+                if x >= r.x + radius && x < r.x + r.w - radius {
+                    self.pixels[row + x] = color;
                     continue;
                 }
                 let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -131,14 +138,20 @@ impl<'a> Canvas<'a> {
     pub(crate) fn round_rect_hard(&mut self, r: Rect, radius: usize, color: u32) {
         let radius = radius.min(r.w / 2).min(r.h / 2);
         let (x0, x1, y0, y1) = self.bounded(r.x, r.x + r.w, r.y, r.y + r.h);
+        if x0 >= x1 {
+            return;
+        }
         for y in y0..y1 {
-            let corner_row = y < r.y + radius || y >= r.y + r.h - radius;
+            let row = y * self.stride;
+            if y >= r.y + radius && y < r.y + r.h - radius {
+                self.pixels[row + x0..row + x1].fill(color);
+                continue;
+            }
             for x in x0..x1 {
-                let inside = !corner_row
-                    || (x >= r.x + radius && x < r.x + r.w - radius)
+                let inside = (x >= r.x + radius && x < r.x + r.w - radius)
                     || rounded_coverage(x as f32 + 0.5, y as f32 + 0.5, r, radius) >= 0.5;
                 if inside {
-                    self.pixels[y * self.stride + x] = color;
+                    self.pixels[row + x] = color;
                 }
             }
         }
