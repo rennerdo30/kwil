@@ -2,6 +2,7 @@
 //! ready-to-copy cell tiles per (byte, fg, bg). Non-ASCII shaping and font
 //! fallback stay on the deferred worker (KW-11).
 
+use crate::canvas::blend;
 use crate::shaping::{Rasterizer, Tile, TileKey};
 use std::collections::HashMap;
 
@@ -917,14 +918,6 @@ impl FallbackJobs {
     }
 }
 
-pub(crate) fn blend(bg: u32, fg: u32, a: u8) -> u32 {
-    let a = a as u32;
-    let ch = |s: u32| {
-        let (b, f) = ((bg >> s) & 0xff, (fg >> s) & 0xff);
-        ((b * (255 - a) + f * a) / 255) << s
-    };
-    ch(16) | ch(8) | ch(0)
-}
 impl Drop for Font {
     fn drop(&mut self) {
         self.canceled.store(true, std::sync::atomic::Ordering::Relaxed);

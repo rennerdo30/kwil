@@ -1,6 +1,7 @@
 //! Search card input and drawing. The frontend host owns event-loop dispatch,
 //! clipboard access, IME capture and coherent SearchAction admission.
 use super::*;
+use crate::canvas::Canvas;
 use kwil_core_commands::theme::{Theme, UiRole};
 use kwil_view_model::search_panel::SearchField;
 use kwil_view_model::search_panel::{SearchInput, SearchMode, SearchOutcome, SearchPanel};
@@ -52,7 +53,7 @@ pub(super) fn draw(
         color(UiRole::Accent),
         color(UiRole::Selection),
     );
-    fill(pixels, size.0, rect, bg);
+    Canvas::new(pixels, size.0).fill(rect, bg);
     let title = match panel.mode() {
         SearchMode::Find => "Find",
         SearchMode::Replace => "Find and replace",
@@ -70,7 +71,7 @@ pub(super) fn draw(
         let y = rect.y + (index + 1) * ch;
         let active = panel.field() == field;
         let row_bg = if active { selection } else { bg };
-        fill(pixels, size.0, Rect { x: rect.x, y, w: rect.w, h: ch }, row_bg);
+        Canvas::new(pixels, size.0).fill(Rect { x: rect.x, y, w: rect.w, h: ch }, row_bg);
         draw_text(
             pixels,
             size.0,
@@ -87,12 +88,8 @@ pub(super) fn draw(
         let window = kwil_view_model::palette_session::text_window(text, cursor, width);
         draw_text(pixels, size.0, font, rect.x + 11 * cw, y, window.text.as_bytes(), width, fg, row_bg);
         if active {
-            fill(
-                pixels,
-                size.0,
-                Rect { x: rect.x + (11 + window.cursor) * cw, y: y + ch.saturating_sub(2), w: cw, h: 1 },
-                accent,
-            );
+            Canvas::new(pixels, size.0)
+                .fill(Rect { x: rect.x + (11 + window.cursor) * cw, y: y + ch.saturating_sub(2), w: cw, h: 1 }, accent);
         }
     }
     let flags_row = visible_fields + 1;
@@ -111,7 +108,7 @@ pub(super) fn draw(
     for (index, row) in panel.results().iter().enumerate().skip(first).take(visible) {
         let y = rect.y + (first_row + index - first) * ch;
         let row_bg = if index == panel.selected() { selection } else { bg };
-        fill(pixels, size.0, Rect { x: rect.x, y, w: rect.w, h: ch }, row_bg);
+        Canvas::new(pixels, size.0).fill(Rect { x: rect.x, y, w: rect.w, h: ch }, row_bg);
         draw_text(
             pixels,
             size.0,
@@ -207,7 +204,7 @@ fn input_for_key<'a>(
     Ok(Some(input))
 }
 pub(super) fn draw_signal(panel: &SearchPanel, pixels: &mut [u32], stride: usize, area: Rect, theme: &Theme) {
-    fill(pixels, stride, area, theme_ui::rgb(theme, UiRole::GutterBackground));
+    Canvas::new(pixels, stride).fill(area, theme_ui::rgb(theme, UiRole::GutterBackground));
     if area.h == 0 {
         return;
     }
@@ -215,7 +212,7 @@ pub(super) fn draw_signal(panel: &SearchPanel, pixels: &mut [u32], stride: usize
     for (index, count) in panel.signal().iter().enumerate() {
         if *count != 0 {
             let y = area.y + index * area.h / panel.signal().len();
-            fill(pixels, stride, Rect { x: area.x, y, w: area.w, h: 1 }, color);
+            Canvas::new(pixels, stride).fill(Rect { x: area.x, y, w: area.w, h: 1 }, color);
         }
     }
 }
@@ -906,7 +903,7 @@ pub(super) fn draw_marks(
         for y in row * font.ch..((row + 1) * font.ch).min(pixels.len() / stride.max(1)) {
             for x in gutter + a * font.cw..gutter + b * font.cw {
                 let pixel = &mut pixels[y * stride + x];
-                *pixel = font::blend(*pixel, color, 100);
+                *pixel = crate::canvas::blend(*pixel, color, 100);
             }
         }
     }

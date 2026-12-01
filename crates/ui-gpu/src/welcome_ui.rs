@@ -1,5 +1,6 @@
 //! First-run desktop card. Input remains owned by setup until explicit completion.
 use super::*;
+use crate::canvas::Canvas;
 use desktop::{Colors, Hits, Sizes, Style};
 use settings_ui::{HostedPage, Target};
 
@@ -53,7 +54,7 @@ pub(super) fn draw(
     view.area = Some(area);
     let hover = view.hover;
     let hot = |action: Action| hover == Some(action);
-    chrome::fill_clipped(pixels, w, area, c.surface);
+    Canvas::new(pixels, w).fill(area, c.surface);
     let inner = desktop::inset(area, metrics.dip(32.0).min(width / 4));
     let footer_h = s.control.min(inner.h);
     let footer = Rect { y: inner.y + inner.h - footer_h, h: footer_h, ..inner };
@@ -192,7 +193,7 @@ fn draw_about(
                 let i = ((dy * 32 / icon_size) * 32 + dx * 32 / icon_size) * 4;
                 if let Some(pixel) = pixels.get_mut((y + dy) * stride + area.x + dx) {
                     let color = (u32::from(rgba[i]) << 16) | (u32::from(rgba[i + 1]) << 8) | u32::from(rgba[i + 2]);
-                    *pixel = font::blend(*pixel, color, rgba[i + 3]);
+                    *pixel = crate::canvas::blend(*pixel, color, rgba[i + 3]);
                 }
             }
         }
@@ -239,12 +240,8 @@ fn draw_about(
             let card = Rect { x: area.x + i * (width + gap), y, w: width, h: height };
             desktop::row(pixels, stride, card, desktop::RowState::new(false, false), c, s);
             let content = desktop::inset(card, m.dip(14.0));
-            chrome::fill_clipped(
-                pixels,
-                stride,
-                Rect { x: content.x, y: content.y, w: m.dip(22.0), h: m.dip(3.0) },
-                c.accent,
-            );
+            Canvas::new(pixels, stride)
+                .fill(Rect { x: content.x, y: content.y, w: m.dip(22.0), h: m.dip(3.0) }, c.accent);
             let mut line_y = content.y + m.dip(12.0);
             for line in desktop::wrap(font, title, content.w, 2) {
                 desktop::label(pixels, stride, font, Rect { y: line_y, h: s.text, ..content }, &line, c.fg);

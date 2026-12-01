@@ -5,6 +5,7 @@
 //! that panel's own `SearchInput`s. The host admits owned replacement recipes
 //! to the document worker and acknowledges completion after editor return.
 use super::*;
+use crate::canvas::Canvas;
 use chrome::Metrics;
 use desktop::{Colors, Field, Hits, Icon, Sizes, Style, inset};
 use kwil_core_commands::theme::Theme;
@@ -664,8 +665,8 @@ fn option_chip(
     } else {
         c.control
     };
-    chrome::round_rect(pixels, stride, rect, s.radius, if on { c.accent } else { c.border });
-    chrome::round_rect(pixels, stride, inset(rect, s.hairline), s.radius, bg);
+    Canvas::new(pixels, stride).round_rect(rect, s.radius, if on { c.accent } else { c.border });
+    Canvas::new(pixels, stride).round_rect(inset(rect, s.hairline), s.radius, bg);
     font.draw(
         pixels,
         stride,
@@ -692,8 +693,8 @@ fn replacement_button(
     if enabled {
         desktop::button(pixels, stride, font, rect, text, Style::Secondary, hovered, false, colors, sizes);
     } else {
-        chrome::round_rect(pixels, stride, rect, sizes.radius, colors.border);
-        chrome::round_rect(pixels, stride, inset(rect, sizes.hairline), sizes.radius, colors.control);
+        Canvas::new(pixels, stride).round_rect(rect, sizes.radius, colors.border);
+        Canvas::new(pixels, stride).round_rect(inset(rect, sizes.hairline), sizes.radius, colors.control);
         let clip = desktop::button_clip(rect, sizes.inner);
         let fitted = font.fit(text, clip.w);
         let width = font.measure(&fitted, clip.w);

@@ -12,6 +12,7 @@
 //! keeps that row's background around its rounded corners. Text is fitted or wrapped from a bounded
 //! prefix only; nothing measures or rasterizes a full user string.
 use super::*;
+use crate::canvas::Canvas;
 use chrome::Metrics;
 use kwil_core_commands::theme::{Theme, UiRole};
 
@@ -249,17 +250,17 @@ impl Surface {
 /// Rounded card with a hairline border. The corners are first painted with
 /// the editor background, so a redraw never blends onto its previous pixels.
 pub(super) fn card(buf: &mut [u32], stride: usize, rect: Rect, c: &Colors, s: &Sizes) {
-    chrome::fill_clipped(buf, stride, rect, c.backdrop);
-    chrome::round_rect(buf, stride, rect, s.card_radius, c.border);
-    chrome::round_rect(buf, stride, inset(rect, s.hairline), s.fill_radius(s.card_radius), c.surface);
+    Canvas::new(buf, stride).fill(rect, c.backdrop);
+    Canvas::new(buf, stride).round_rect(rect, s.card_radius, c.border);
+    Canvas::new(buf, stride).round_rect(inset(rect, s.hairline), s.fill_radius(s.card_radius), c.surface);
 }
 
 pub(super) fn hline(buf: &mut [u32], stride: usize, x: usize, y: usize, w: usize, c: &Colors, s: &Sizes) {
-    chrome::fill_clipped(buf, stride, Rect { x, y, w, h: s.hairline }, c.border);
+    Canvas::new(buf, stride).fill(Rect { x, y, w, h: s.hairline }, c.border);
 }
 
 pub(super) fn vline(buf: &mut [u32], stride: usize, x: usize, y: usize, h: usize, c: &Colors, s: &Sizes) {
-    chrome::fill_clipped(buf, stride, Rect { x, y, w: s.hairline, h }, c.border);
+    Canvas::new(buf, stride).fill(Rect { x, y, w: s.hairline, h }, c.border);
 }
 
 /// `text` fitted into `clip` with an ellipsis, vertically centred. Returns the
@@ -379,18 +380,14 @@ pub(super) fn text_field(
     s: &Sizes,
 ) -> Option<Rect> {
     let border = if field.focused { c.accent } else { c.border };
-    chrome::round_rect(buf, stride, rect, s.radius, border);
+    Canvas::new(buf, stride).round_rect(rect, s.radius, border);
     let bg = if field.hovered && !field.focused { c.control_hover } else { c.control };
-    chrome::round_rect(buf, stride, inset(rect, s.hairline), s.fill_radius(s.radius), bg);
+    Canvas::new(buf, stride).round_rect(inset(rect, s.hairline), s.fill_radius(s.radius), bg);
     if field.focused {
         // Windows 11 field focus: a thicker accent edge along the bottom.
         let y = (rect.y + rect.h).saturating_sub(s.focus + s.hairline);
-        chrome::fill_clipped(
-            buf,
-            stride,
-            Rect { x: rect.x + s.radius, y, w: rect.w.saturating_sub(2 * s.radius), h: s.focus },
-            c.focus_ring,
-        );
+        Canvas::new(buf, stride)
+            .fill(Rect { x: rect.x + s.radius, y, w: rect.w.saturating_sub(2 * s.radius), h: s.focus }, c.focus_ring);
     }
     let mut left = rect.x + s.inner;
     if field.search {
@@ -437,7 +434,7 @@ pub(super) fn text_field(
 fn caret(buf: &mut [u32], stride: usize, x: usize, rect: Rect, c: &Colors, s: &Sizes) -> Rect {
     let h = (s.text * 4 / 5).min(rect.h);
     let r = Rect { x: x.min((rect.x + rect.w).saturating_sub(1)), y: rect.y + (rect.h - h) / 2, w: s.hairline, h };
-    chrome::fill_clipped(buf, stride, r, c.fg);
+    Canvas::new(buf, stride).fill(r, c.fg);
     r
 }
 
@@ -484,12 +481,12 @@ pub(super) fn button(
     };
     match edge {
         Some(edge) => {
-            chrome::round_rect(buf, stride, rect, s.radius, edge);
-            chrome::round_rect(buf, stride, inset(rect, s.hairline), s.fill_radius(s.radius), bg);
+            Canvas::new(buf, stride).round_rect(rect, s.radius, edge);
+            Canvas::new(buf, stride).round_rect(inset(rect, s.hairline), s.fill_radius(s.radius), bg);
         }
         // A resting subtle button is text on whatever row it sits on.
         None if matches!(style, Style::Subtle | Style::Link) && !hovered => {}
-        None => chrome::round_rect(buf, stride, rect, s.radius, bg),
+        None => Canvas::new(buf, stride).round_rect(rect, s.radius, bg),
     }
     let clip = button_clip(rect, s.inner);
     let fitted = font.fit(text, clip.w);
@@ -551,7 +548,7 @@ pub(super) fn icon_button(
 ) {
     let bg = if hovered && enabled { c.hover } else { c.surface };
     if hovered && enabled {
-        chrome::round_rect(buf, stride, rect, s.radius, bg);
+        Canvas::new(buf, stride).round_rect(rect, s.radius, bg);
     }
     let color = if enabled { c.fg } else { c.disabled };
     let center = (rect.x as f32 + rect.w as f32 / 2.0, rect.y as f32 + rect.h as f32 / 2.0);
@@ -579,15 +576,15 @@ pub(super) fn switch(
     let cy = track.y as f32 + h as f32 / 2.0;
     if on {
         let fill = if hovered { c.accent_hover } else { c.accent };
-        chrome::round_rect(buf, stride, track, radius, fill);
+        Canvas::new(buf, stride).round_rect(track, radius, fill);
         let cx = (track.x + track.w) as f32 - h as f32 / 2.0;
-        chrome::disc(buf, stride, (cx, cy), knob, c.on_accent);
+        Canvas::new(buf, stride).disc((cx, cy), knob, c.on_accent);
     } else {
-        chrome::round_rect(buf, stride, track, radius, c.muted);
+        Canvas::new(buf, stride).round_rect(track, radius, c.muted);
         let fill = if hovered { c.control_hover } else { c.control };
-        chrome::round_rect(buf, stride, inset(track, s.hairline), radius.saturating_sub(s.hairline), fill);
+        Canvas::new(buf, stride).round_rect(inset(track, s.hairline), radius.saturating_sub(s.hairline), fill);
         let cx = track.x as f32 + h as f32 / 2.0;
-        chrome::disc(buf, stride, (cx, cy), knob, c.muted);
+        Canvas::new(buf, stride).disc((cx, cy), knob, c.muted);
     }
     if focused {
         focus_ring(buf, stride, track, radius, if on { c.accent } else { c.control }, c, s);
@@ -639,20 +636,20 @@ pub(super) fn segmented(
         w: last.x + last.w + s.hairline - (first.x - s.hairline),
         h: first.h + 2 * s.hairline,
     };
-    chrome::round_rect(buf, stride, outer, s.radius, c.border);
-    chrome::round_rect(buf, stride, inset(outer, s.hairline), s.fill_radius(s.radius), c.control);
+    Canvas::new(buf, stride).round_rect(outer, s.radius, c.border);
+    Canvas::new(buf, stride).round_rect(inset(outer, s.hairline), s.fill_radius(s.radius), c.control);
     for (index, (rect, option)) in rects.iter().zip(options).enumerate() {
         let chosen = selected == Some(index);
         let fg = if chosen {
             if hovered == Some(index) {
-                chrome::round_rect(buf, stride, *rect, s.radius, c.accent_hover);
+                Canvas::new(buf, stride).round_rect(*rect, s.radius, c.accent_hover);
             } else {
-                chrome::round_rect(buf, stride, *rect, s.radius, c.accent);
+                Canvas::new(buf, stride).round_rect(*rect, s.radius, c.accent);
             }
             c.on_accent
         } else {
             if hovered == Some(index) {
-                chrome::round_rect(buf, stride, *rect, s.radius, c.control_hover);
+                Canvas::new(buf, stride).round_rect(*rect, s.radius, c.control_hover);
             }
             c.fg
         };
@@ -695,13 +692,13 @@ pub(super) fn checkbox(
         } else {
             c.accent
         };
-        chrome::round_rect(buf, stride, r, s.radius, fill);
+        Canvas::new(buf, stride).round_rect(r, s.radius, fill);
         let center = (r.x as f32 + size as f32 / 2.0, r.y as f32 + size as f32 / 2.0);
         icon(buf, stride, Icon::Check, center, size / 2, c.on_accent, fill, s);
     } else {
-        chrome::round_rect(buf, stride, r, s.radius, if enabled { c.muted } else { c.disabled });
+        Canvas::new(buf, stride).round_rect(r, s.radius, if enabled { c.muted } else { c.disabled });
         let fill = if hovered && enabled { c.control_hover } else { c.control };
-        chrome::round_rect(buf, stride, inset(r, s.hairline), s.fill_radius(s.radius), fill);
+        Canvas::new(buf, stride).round_rect(inset(r, s.hairline), s.fill_radius(s.radius), fill);
     }
     if focused && enabled {
         focus_ring(buf, stride, r, s.radius, if checked { c.accent } else { c.control }, c, s);
@@ -766,9 +763,9 @@ pub(super) fn keycaps(
                 return right;
             }
             let chip = Rect { x: pen, y, w, h };
-            chrome::round_rect(buf, stride, chip, s.radius, c.border);
+            Canvas::new(buf, stride).round_rect(chip, s.radius, c.border);
             let inner = Rect { h: h.saturating_sub(s.hairline * 2), ..inset(chip, s.hairline) };
-            chrome::round_rect(buf, stride, inner, s.fill_radius(s.radius), c.control);
+            Canvas::new(buf, stride).round_rect(inner, s.fill_radius(s.radius), c.control);
             font.draw(buf, stride, chip, pen + s.inner / 2, baseline, part, c.fg);
             pen += w;
         }
@@ -818,16 +815,16 @@ impl RowLook {
 pub(super) fn row_indicator(buf: &mut [u32], stride: usize, rect: Rect, look: &RowLook, s: &Sizes) {
     let h = (rect.h / 2).max(1);
     let bar = Rect { x: rect.x, y: rect.y + (rect.h - h) / 2, w: s.indicator.min(rect.w), h };
-    chrome::round_rect(buf, stride, bar, s.pill(s.indicator), look.accent);
+    Canvas::new(buf, stride).round_rect(bar, s.pill(s.indicator), look.accent);
 }
 
 /// Row tint only: the selection or hover fill without the indicator or ring,
 /// for lists whose text is painted on a grid that would overwrite them.
 pub(super) fn row_fill(buf: &mut [u32], stride: usize, rect: Rect, state: RowState, look: &RowLook) {
     if state.selected {
-        chrome::round_rect(buf, stride, rect, look.radius, look.selected);
+        Canvas::new(buf, stride).round_rect(rect, look.radius, look.selected);
     } else if state.hovered {
-        chrome::round_rect(buf, stride, rect, look.radius, look.hover);
+        Canvas::new(buf, stride).round_rect(rect, look.radius, look.hover);
     }
 }
 
@@ -846,7 +843,7 @@ pub(super) fn row(buf: &mut [u32], stride: usize, rect: Rect, state: RowState, c
 
 /// Row on the sidebar colour: the same painter over the sidebar ground.
 pub(super) fn nav_row(buf: &mut [u32], stride: usize, rect: Rect, state: RowState, c: &Colors, s: &Sizes) {
-    chrome::fill_clipped(buf, stride, rect, c.sidebar);
+    Canvas::new(buf, stride).fill(rect, c.sidebar);
     row_in(buf, stride, rect, state, &RowLook::on(c, c.sidebar, s.radius), s);
 }
 
@@ -856,7 +853,7 @@ pub(super) fn nav_row(buf: &mut [u32], stride: usize, rect: Rect, state: RowStat
 /// colour (readable on accent by construction), so the ring stays visible.
 pub(super) fn focus_ring(buf: &mut [u32], stride: usize, rect: Rect, radius: usize, over: u32, c: &Colors, s: &Sizes) {
     let color = if over == c.accent || over == c.accent_hover { c.on_accent } else { c.focus_ring };
-    chrome::ring(buf, stride, rect, radius, s.focus, color);
+    Canvas::new(buf, stride).ring(rect, radius, s.focus, color);
 }
 
 /// Frame of a menu or dropdown list: rounded `card_radius`, a hairline border
@@ -865,8 +862,8 @@ pub(super) fn focus_ring(buf: &mut [u32], stride: usize, rect: Rect, radius: usi
 /// its outer corner is hard-edged so repainting it over itself changes nothing
 /// (the harness checks that). Rows inside it start `Sizes::xs` in.
 pub(super) fn popup(buf: &mut [u32], stride: usize, rect: Rect, c: &Colors, s: &Sizes) {
-    chrome::round_rect_hard(buf, stride, rect, s.card_radius, c.border);
-    chrome::round_rect(buf, stride, inset(rect, s.hairline), s.fill_radius(s.card_radius), c.surface);
+    Canvas::new(buf, stride).round_rect_hard(rect, s.card_radius, c.border);
+    Canvas::new(buf, stride).round_rect(inset(rect, s.hairline), s.fill_radius(s.card_radius), c.surface);
 }
 
 /// Thin overlay scroll thumb for a list of `total` rows showing `visible` from
@@ -892,7 +889,7 @@ pub(super) fn scroll_thumb(
     let max_first = total - visible;
     let y = track.y + (room as u128 * first.min(max_first) as u128 / max_first.max(1) as u128) as usize;
     let thumb = Rect { x: track.x + track.w.saturating_sub(s.thumb), y, w: s.thumb.min(track.w), h };
-    chrome::round_rect(buf, stride, thumb, s.pill(s.thumb), c.faint);
+    Canvas::new(buf, stride).round_rect(thumb, s.pill(s.thumb), c.faint);
 }
 
 /// First visible index that keeps `selected` inside a window of `visible`

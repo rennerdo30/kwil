@@ -2,6 +2,7 @@
 //! anti-aliased primitives. Every size here comes from the monitor scale only;
 //! editor zoom changes the text grid inside the body and nothing in the chrome.
 use super::*;
+use crate::canvas::Canvas;
 use kwil_core_commands::settings::TabLayout;
 use kwil_view_model::{SessionDocumentId, TabAction, TabArea, TabGeometry, TabSlot};
 
@@ -425,136 +426,7 @@ pub(super) fn emphasize(base: u32, role: u32) -> u32 {
 }
 
 pub(super) fn mix(bg: u32, fg: u32, amount: u8) -> u32 {
-    font::blend(bg, fg, amount)
-}
-
-fn rows(buf: &[u32], stride: usize) -> usize {
-    buf.len() / stride.max(1)
-}
-
-/// Solid rectangle with anti-aliased rounded corners.
-pub(super) fn round_rect(buf: &mut [u32], stride: usize, r: Rect, radius: usize, color: u32) {
-    let radius = radius.min(r.w / 2).min(r.h / 2);
-    if radius == 0 {
-        fill_clipped(buf, stride, r, color);
-        return;
-    }
-    let rad = radius as f32;
-    let (x0, y0, x1, y1) = (r.x as f32 + rad, r.y as f32 + rad, (r.x + r.w) as f32 - rad, (r.y + r.h) as f32 - rad);
-    for y in r.y..(r.y + r.h).min(rows(buf, stride)) {
-        let corner_row = y < r.y + radius || y >= r.y + r.h - radius;
-        let row = &mut buf[y * stride..(y + 1) * stride];
-        let end = (r.x + r.w).min(stride);
-        for (x, pixel) in row.iter_mut().enumerate().take(end).skip(r.x) {
-            if !corner_row || (x >= r.x + radius && x < r.x + r.w - radius) {
-                *pixel = color;
-                continue;
-            }
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let (dx, dy) = (px.clamp(x0, x1) - px, py.clamp(y0, y1) - py);
-            let coverage = (rad + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
-            if coverage > 0.0 {
-                *pixel = mix(*pixel, color, (coverage * 255.0) as u8);
-            }
-        }
-    }
-}
-
-/// Coverage (0..=1) of the pixel centre `(px, py)` inside `r` with corner `radius`.
-fn rounded_coverage(px: f32, py: f32, r: Rect, radius: usize) -> f32 {
-    let rad = (radius.min(r.w / 2).min(r.h / 2)) as f32;
-    let (cx, cy) = (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
-    let (dx, dy) = ((px - cx).abs() - (r.w as f32 / 2.0 - rad), (py - cy).abs() - (r.h as f32 / 2.0 - rad));
-    let outside = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - rad;
-    (0.5 - outside).clamp(0.0, 1.0)
-}
-
-/// Rounded rectangle without anti-aliasing: a pixel is painted whole or not at
-/// all. It never blends with what is under it, so repainting the same
-/// rectangle gives the same pixels; popups use it for their outer edge.
-pub(super) fn round_rect_hard(buf: &mut [u32], stride: usize, r: Rect, radius: usize, color: u32) {
-    let radius = radius.min(r.w / 2).min(r.h / 2);
-    for y in r.y..(r.y + r.h).min(rows(buf, stride)) {
-        let corner_row = y < r.y + radius || y >= r.y + r.h - radius;
-        for x in r.x..(r.x + r.w).min(stride) {
-            let inside = !corner_row
-                || (x >= r.x + radius && x < r.x + r.w - radius)
-                || rounded_coverage(x as f32 + 0.5, y as f32 + 0.5, r, radius) >= 0.5;
-            if inside {
-                buf[y * stride + x] = color;
-            }
-        }
-    }
-}
-
-/// Hollow rounded outline of `thickness` pixels drawn inside `r`, anti-aliased
-/// on both edges and blended over what is there. Nothing leaves `r`.
-pub(super) fn ring(buf: &mut [u32], stride: usize, r: Rect, radius: usize, thickness: usize, color: u32) {
-    let t = thickness.min(r.w / 2).min(r.h / 2);
-    if t == 0 {
-        return;
-    }
-    let inner = Rect { x: r.x + t, y: r.y + t, w: r.w - 2 * t, h: r.h - 2 * t };
-    for y in r.y..(r.y + r.h).min(rows(buf, stride)) {
-        for x in r.x..(r.x + r.w).min(stride) {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let outer = rounded_coverage(px, py, r, radius);
-            let hole = if inner.w == 0 || inner.h == 0 {
-                0.0
-            } else {
-                rounded_coverage(px, py, inner, radius.saturating_sub(t))
-            };
-            let alpha = outer * (1.0 - hole);
-            if alpha > 0.0 {
-                let dst = &mut buf[y * stride + x];
-                *dst = mix(*dst, color, (alpha * 255.0) as u8);
-            }
-        }
-    }
-}
-
-pub(super) fn fill_clipped(buf: &mut [u32], stride: usize, r: Rect, color: u32) {
-    for y in r.y..(r.y + r.h).min(rows(buf, stride)) {
-        let row = &mut buf[y * stride..(y + 1) * stride];
-        row[r.x.min(stride)..(r.x + r.w).min(stride)].fill(color);
-    }
-}
-
-/// Anti-aliased line segment of `width` pixels.
-pub(super) fn line(buf: &mut [u32], stride: usize, a: (f32, f32), b: (f32, f32), width: f32, color: u32) {
-    let half = width / 2.0 + 1.0;
-    let (left, right) = ((a.0.min(b.0) - half).max(0.0) as usize, (a.0.max(b.0) + half).ceil() as usize);
-    let (top, bottom) = ((a.1.min(b.1) - half).max(0.0) as usize, (a.1.max(b.1) + half).ceil() as usize);
-    let (vx, vy) = (b.0 - a.0, b.1 - a.1);
-    let length = (vx * vx + vy * vy).max(f32::EPSILON);
-    for y in top..bottom.min(rows(buf, stride)) {
-        for x in left..right.min(stride) {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let t = (((px - a.0) * vx + (py - a.1) * vy) / length).clamp(0.0, 1.0);
-            let (dx, dy) = (px - (a.0 + t * vx), py - (a.1 + t * vy));
-            let coverage = (width / 2.0 + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
-            if coverage > 0.0 {
-                let dst = &mut buf[y * stride + x];
-                *dst = mix(*dst, color, (coverage * 255.0) as u8);
-            }
-        }
-    }
-}
-
-/// Anti-aliased filled circle.
-pub(super) fn disc(buf: &mut [u32], stride: usize, center: (f32, f32), radius: f32, color: u32) {
-    let (left, top) = ((center.0 - radius - 1.0).max(0.0) as usize, (center.1 - radius - 1.0).max(0.0) as usize);
-    let (right, bottom) = ((center.0 + radius + 1.0).ceil() as usize, (center.1 + radius + 1.0).ceil() as usize);
-    for y in top..bottom.min(rows(buf, stride)) {
-        for x in left..right.min(stride) {
-            let (dx, dy) = (x as f32 + 0.5 - center.0, y as f32 + 0.5 - center.1);
-            let coverage = (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0);
-            if coverage > 0.0 {
-                let dst = &mut buf[y * stride + x];
-                *dst = mix(*dst, color, (coverage * 255.0) as u8);
-            }
-        }
-    }
+    crate::canvas::blend(bg, fg, amount)
 }
 
 /// Draws the status bar and returns clickable field rectangles.
@@ -574,7 +446,7 @@ pub(super) fn draw_status(
     let bg = theme_ui::rgb(theme, UiRole::StatusBackground);
     let fg = theme_ui::rgb(theme, UiRole::StatusForeground);
     let rect = tabs::rect(area);
-    fill_clipped(pixels, stride, rect, bg);
+    Canvas::new(pixels, stride).fill(rect, bg);
     let mut hits = Vec::new();
     let Some(font) = font else { return hits };
     if area.height == 0 {
@@ -594,9 +466,7 @@ pub(super) fn draw_status(
         if let Some(command) = segment.command {
             if hover == Hover::Status(index) {
                 let inset = m.inset.min(area.height / 4);
-                round_rect(
-                    pixels,
-                    stride,
+                Canvas::new(pixels, stride).round_rect(
                     Rect { x: field.x, y: field.y + inset, w: field.w, h: field.h - 2 * inset },
                     m.radius,
                     hover_color(bg, fg),
@@ -765,11 +635,11 @@ mod tests {
     fn primitives_stay_inside_the_buffer_and_target() {
         let (w, h) = (40, 30);
         let mut pixels = vec![0; w * h];
-        round_rect(&mut pixels, w, Rect { x: 30, y: 20, w: 30, h: 30 }, 6, 0xffffff);
-        line(&mut pixels, w, (-10.0, -10.0), (100.0, 100.0), 3.0, 0xffffff);
-        disc(&mut pixels, w, (39.0, 29.0), 8.0, 0xffffff);
+        Canvas::new(&mut pixels, w).round_rect(Rect { x: 30, y: 20, w: 30, h: 30 }, 6, 0xffffff);
+        Canvas::new(&mut pixels, w).line((-10.0, -10.0), (100.0, 100.0), 3.0, 0xffffff);
+        Canvas::new(&mut pixels, w).disc((39.0, 29.0), 8.0, 0xffffff);
         let mut pixels = vec![0; w * h];
-        round_rect(&mut pixels, w, Rect { x: 4, y: 4, w: 20, h: 10 }, 5, 0xffffff);
+        Canvas::new(&mut pixels, w).round_rect(Rect { x: 4, y: 4, w: 20, h: 10 }, 5, 0xffffff);
         assert_eq!(pixels[9 * w + 14], 0xffffff, "interior is solid");
         assert_eq!(pixels[4 * w + 4], 0, "corner is rounded off");
         assert_eq!(pixels[3 * w + 14], 0, "nothing outside the rectangle");

@@ -1,5 +1,6 @@
 //! Bounded native Markdown host. One worker, one rejection owner, no UI reads.
 use super::*;
+use crate::canvas::Canvas;
 use kwil_core_markdown::{BlockKind, InlineKind, ListMarker, Model, Span};
 use kwil_core_runtime::{NativeExitObservation, NativeExitState, NativeObservationError};
 use std::sync::{
@@ -895,18 +896,7 @@ impl Flow<'_> {
         if !self.paint {
             return;
         }
-        let top = y.max(self.clip.y as i64);
-        let bottom = (y + height as i64).min((self.clip.y + self.clip.h) as i64);
-        let left = x.max(self.clip.x);
-        let right = x.saturating_add(width).min(self.clip.x + self.clip.w);
-        if bottom > top && right > left {
-            chrome::fill_clipped(
-                self.pixels,
-                self.stride,
-                Rect { x: left, y: top as usize, w: right - left, h: (bottom - top) as usize },
-                color,
-            );
-        }
+        Canvas::with_clip(self.pixels, self.stride, self.clip).fill_signed(x as i64, y, width, height, color);
     }
     fn role(&self, role: kwil_core_commands::theme::UiRole) -> u32 {
         theme_ui::rgb(self.theme, role)
@@ -1099,7 +1089,7 @@ impl Flow<'_> {
                     let rgba = &image.rgba[from..from + 4];
                     let color = (u32::from(rgba[0]) << 16) | (u32::from(rgba[1]) << 8) | u32::from(rgba[2]);
                     let target = &mut self.pixels[(y + dy as i64) as usize * self.stride + self.left + dx];
-                    *target = font::blend(*target, color, rgba[3]);
+                    *target = crate::canvas::blend(*target, color, rgba[3]);
                 }
             }
         }
@@ -1281,7 +1271,7 @@ pub(super) fn draw(
     if pane.w == 0 || pane.h == 0 {
         return Some(area);
     }
-    chrome::fill_clipped(pixels, size.0, pane, bg);
+    Canvas::new(pixels, size.0).fill(pane, bg);
     let pad = ui.dip(24.0).min(pane.w / 8);
     let mut flow = Flow {
         pixels,

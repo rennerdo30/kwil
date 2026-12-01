@@ -53,6 +53,7 @@
 //! column. A clipped row must be opened in the original for whole-row copying.
 //! Original GoTo's existing bounded source reads remain ROOT's admission gate.
 use super::*;
+use crate::canvas::Canvas;
 use chrome::Metrics;
 use desktop::{Colors, Field, Hits, Icon, Paint, Sizes, Style, Surface, inset};
 use kwil_core_commands::theme::Theme;
@@ -1604,7 +1605,7 @@ pub(super) fn draw(
     // A denser filter bar: the tight end of the spacing scale.
     let s = Sizes::new(m);
     let s = Sizes { gap: s.xs, inner: s.xs, ..s };
-    chrome::fill_clipped(pixels, size.0, r, c.sidebar);
+    Canvas::new(pixels, size.0).fill(r, c.sidebar);
     let inner = inset(r, s.gap);
     let rows = if width >= m.dip(1200.0) {
         1
@@ -1791,8 +1792,8 @@ pub(super) fn draw_body(
         let chosen = host.focus == Target::Results && index == host.selected;
         let row_bg = if chosen { look.selected } else { bg() };
         let row_rect = Rect { x: gutter, y, w: stride - gutter, h: font.ch };
-        fill(pixels, stride, Rect { x: 0, y, w: gutter, h: font.ch }, gutter_bg());
-        fill(pixels, stride, row_rect, bg());
+        Canvas::new(pixels, stride).fill(Rect { x: 0, y, w: gutter, h: font.ch }, gutter_bg());
+        Canvas::new(pixels, stride).fill(row_rect, bg());
         desktop::row_fill(pixels, stride, row_rect, desktop::RowState::new(chosen, false), &look);
         let number = format!(
             "{:>width$}{}",
@@ -1819,7 +1820,7 @@ pub(super) fn draw_body(
                     continue;
                 }
                 let x = gutter + start * font.cw;
-                fill(pixels, stride, Rect { x, y, w: (end - start) * font.cw, h: font.ch }, row_bg);
+                Canvas::new(pixels, stride).fill(Rect { x, y, w: (end - start) * font.cw, h: font.ch }, row_bg);
                 draw_text(
                     pixels,
                     stride,
@@ -1850,7 +1851,7 @@ pub(super) fn draw_body(
                 if let Some(span) = row.spans.get(span_index).filter(|span| span.range.start as u64 <= offset) {
                     let color = theme_ui::syntax_rgb(span.class);
                     let x = gutter + cell.column * font.cw;
-                    fill(pixels, stride, Rect { x, y, w: cell.width * font.cw, h: font.ch }, row_bg);
+                    Canvas::new(pixels, stride).fill(Rect { x, y, w: cell.width * font.cw, h: font.ch }, row_bg);
                     draw_text(pixels, stride, font, x, y, cell.text.as_bytes(), cell.width, color, row_bg);
                 }
             }

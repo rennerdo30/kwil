@@ -8,7 +8,8 @@
 //! Route IME/paste with the Source + input_epoch captured at input origin;
 //! focus loss calls cancel_input. Never feed committed IME twice as key text.
 //! ROOT routes palette/menu command ids for edits through `command` too.
-use super::{Font, Rect, bg, draw_text, fg, fill, theme_ui};
+use super::{Font, Rect, bg, draw_text, fg, theme_ui};
+use crate::canvas::Canvas;
 use kwil_core_commands::theme::UiRole;
 use kwil_view_model::{
     Damage,
@@ -172,7 +173,7 @@ pub(super) fn draw_borrowed(
             continue;
         }
         let y = index * ch;
-        fill(pixels, stride, Rect { x: 0, y, w: stride, h: ch }, bg());
+        Canvas::new(pixels, stride).fill(Rect { x: 0, y, w: stride, h: ch }, bg());
         let Some(row) = session.row(current, index) else {
             continue;
         };
@@ -199,7 +200,7 @@ pub(super) fn draw_borrowed(
                 if screen + width > columns {
                     continue;
                 }
-                fill(pixels, stride, Rect { x: screen * cw, y, w: width * cw, h: ch }, selected_bg);
+                Canvas::new(pixels, stride).fill(Rect { x: screen * cw, y, w: width * cw, h: ch }, selected_bg);
                 draw_text(
                     pixels,
                     stride,
@@ -233,11 +234,11 @@ pub(super) fn draw_borrowed(
             {
                 if let Some(high) = view.pending_high_nibble() {
                     let text = format!("{high:X}_");
-                    fill(pixels, stride, Rect { x: column * cw, y, w: 2 * cw, h: ch }, bg());
+                    Canvas::new(pixels, stride).fill(Rect { x: column * cw, y, w: 2 * cw, h: ch }, bg());
                     draw_text(pixels, stride, font, column * cw, y, text.as_bytes(), 2, fg(), bg());
                 }
                 let nibble = usize::from(view.pending_high_nibble().is_some());
-                fill(pixels, stride, Rect { x: (column + nibble) * cw, y: y + ch - 1, w: cw, h: 1 }, fg());
+                Canvas::new(pixels, stride).fill(Rect { x: (column + nibble) * cw, y: y + ch - 1, w: cw, h: 1 }, fg());
             }
         }
     }

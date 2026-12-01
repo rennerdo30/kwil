@@ -329,7 +329,7 @@ impl Rasterizer {
                             Content::SubpixelMask => (key.fg, image.data[i * 4]),
                         };
                         let dst = &mut pixels[y as usize * width + x as usize];
-                        *dst = super::font::blend(*dst, color, alpha);
+                        *dst = crate::canvas::blend(*dst, color, alpha);
                     }
                 }
             }
