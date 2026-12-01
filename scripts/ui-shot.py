@@ -4,38 +4,50 @@ The fast loop for GUI work: edit, run this, look at the PNGs.
 
     python -X utf8 scripts/ui-shot.py                  # usability probe (menu, zoom, settings, palette)
     python -X utf8 scripts/ui-shot.py desktop          # welcome, settings dark/light, editor
-    python -X utf8 scripts/ui-shot.py markdown --file notes.md
-    python -X utf8 scripts/ui-shot.py --no-build usability
+    python -X utf8 scripts/ui-shot.py usability --file notes.txt
+    python -X utf8 scripts/ui-shot.py --no-build daily
     python -X utf8 scripts/ui-shot.py --list
 
 The build goes through the shared unity-tools machine queue into its own
 target directory, so it never thrashes the normal dev build. The window is
 DWM-cloaked (`--hidden`), and settings, profile and workspace live in the
-output directory. Each capture's SHA-256 is printed and written to
-`captures.txt`, so two runs can be compared for pixel-identical output.
+output directory. Each probe gets the fixture its harness assertions expect.
+Each capture's SHA-256 is printed and written to `captures.txt`, so two runs
+can be compared for pixel-identical output.
+
+Captures are Kwil's own client-area pixels. The native title bar and caption
+buttons are drawn by Windows and cannot be read from a cloaked window.
 """
 
 import argparse
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
 import time
+import uuid
 import zlib
 
 REPO = Path(__file__).resolve().parent.parent
 QUEUE = Path("E:/Development/renner-unity-tools/scripts/unity_tools.py")
 CACHE = Path("E:/Development/_cache")
+SMOKE = REPO / "examples" / "smoke"
 TARGET_PREFIX = "kwil-uishot"
 BUILD_TIMEOUT_S = 1800
+LEASE_TIMEOUT_S = 900
+QUEUE_MARGIN_S = 120
 RUN_TIMEOUT_S = 60
 KILL_WAIT_S = 5
 BUILD_JOBS = 8
 QUEUE_CPU = 4
-BMP_HEADER = 54
-BMP_BITS = 32
+PNG_LEVEL = 6
+WIDE_LINES = 200
+WIDE_REPEAT = 35
+RENDERER_LINES = 200
+LETTERS = 26
 
 SAMPLE_TEXT = """// Kwil ui-shot sample: syntax colours, long lines, Unicode.
 use std::collections::HashMap;
@@ -57,35 +69,57 @@ fn main() {
 }
 """
 
-SAMPLE_MARKDOWN = """# Kwil ui-shot
+FOLDER_PROBE_TEXT = "first\nkwil-native-folder-needle\n"
 
-Some **bold**, *italic* and `code` text, with a [link](https://example.com).
+SETTINGS_DEFAULT ="[files]\nrestore_session = false\n"
+SETTINGS_NO_WRAP = SETTINGS_DEFAULT + "[editor]\nword_wrap = false\n"
 
-## List
 
-- first item
-- second item with a longer line that should wrap in a narrow preview pane
-- third item
+def sample_code(output):
+    path = output / "sample.rs"
+    path.write_text(SAMPLE_TEXT, encoding="utf-8")
+    return path
 
-| Column | Value |
-| --- | --- |
-| alpha | 1 |
-| beta | 2 |
 
-```rust
-fn main() { println!("hello"); }
-```
-"""
+def sample_wide(output):
+    # Same as crates/ui-gpu/scripts/daily-use.ps1: both scrollbars must overflow.
+    path = output / "example.txt"
+    lines = (f"line {i} " + "wide text " * WIDE_REPEAT + f" END{i}" for i in range(WIDE_LINES))
+    path.write_bytes("\n".join(lines).encode("utf-8"))
+    # The save step compares the saved file with this untouched copy.
+    shutil.copyfile(path, output / "original.txt")
+    return path
 
-# name: (environment, sample kind, what it captures)
+
+def sample_renderer(output):
+    # Same as scripts/measure-renderer.py: the typing step expects "line AA ...".
+    path = output / "renderer.txt"
+    lines = (
+        f"line {chr(65 + i // LETTERS)}{chr(65 + i % LETTERS)} plain ASCII renderer fixture" for i in range(RENDERER_LINES)
+    )
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
+def sample_smoke(output):
+    # The markdown probe also opens example.log.gz from the workspace root and
+    # expects exactly one folder-search hit on line two of folder-probe.txt.
+    workspace = output / "workspace"
+    shutil.copytree(SMOKE, workspace)
+    # Bytes, not text: the probe expects LF line endings (line two starts at offset 6).
+    (workspace / "folder-probe.txt").write_bytes(FOLDER_PROBE_TEXT.encode("utf-8"))
+    return workspace / "README.md"
+
+
+# name: (environment, fixture, settings, what it captures)
 PROBES = {
-    "usability": ({"KWIL_UI_USABILITY_CAPTURE": "1"}, "text", "menu, zoom, settings, keymap, palette"),
-    "desktop": ({"KWIL_DESKTOP_WINDOW_PROBE": "1"}, "text", "welcome, file types, settings dark/light, editor"),
-    "welcome": ({"KWIL_WELCOME_PROBE": "1"}, "text", "welcome pages, small window, completion"),
-    "daily": ({"KWIL_DAILY_USE_PROBE": "1"}, "text", "typing, undo/redo, save, zoom"),
-    "markdown": ({"KWIL_MARKDOWN_PROBE": "1"}, "markdown", "markdown source, split and preview"),
-    "settings-categories": ({"KWIL_SETTINGS_CATEGORIES_CAPTURE": "1"}, "text", "every settings category"),
-    "renderer": ({"KWIL_RENDERER_PROBE": "1"}, "text", "typing, scroll, repaint (frame counts)"),
+    "usability": ({"KWIL_UI_USABILITY_CAPTURE": "1"}, sample_code, SETTINGS_DEFAULT, "menu, zoom, settings, keymap, palette"),
+    "desktop": ({"KWIL_DESKTOP_WINDOW_PROBE": "1"}, sample_code, SETTINGS_DEFAULT, "welcome, file types, settings dark/light, editor"),
+    "welcome": ({"KWIL_WELCOME_PROBE": "dismiss"}, sample_code, SETTINGS_DEFAULT, "welcome page and dismissal"),
+    "daily": ({"KWIL_DAILY_USE_PROBE": "1"}, sample_wide, SETTINGS_NO_WRAP, "typing, undo/redo, save, zoom"),
+    "markdown": ({"KWIL_MARKDOWN_PROBE": "1"}, sample_smoke, SETTINGS_DEFAULT, "markdown split, menu, preview, sections (later gzip/folder/presenter checks fail on CPU)"),
+    "settings-categories": ({"KWIL_SETTINGS_CATEGORIES_CAPTURE": "1"}, sample_code, SETTINGS_DEFAULT, "every settings category"),
+    "renderer": ({"KWIL_RENDERER_PROBE": "1"}, sample_renderer, SETTINGS_NO_WRAP, "typing, scroll, repaint (frame counts)"),
 }
 
 
@@ -97,13 +131,18 @@ def build():
     command = [
         sys.executable, "-X", "utf8", str(QUEUE), "queue", "run",
         "--game", "kwil", "--workload", "heavy", "--cpu", str(QUEUE_CPU),
-        "--process-priority", "below-normal", "--timeout", str(BUILD_TIMEOUT_S), "--",
+        "--process-priority", "below-normal", "--timeout", str(BUILD_TIMEOUT_S),
+        "--lease-timeout", str(LEASE_TIMEOUT_S), "--",
         "cargo", "build", "-p", "kwil", "--features", "kwil-ui-gpu/frame-harness",
         "--locked", "-j", str(BUILD_JOBS), "--target-dir", str(target_dir()),
     ]
     print("build: " + " ".join(command[3:]), flush=True)
     started = time.monotonic()
-    result = subprocess.run(command, cwd=REPO, timeout=BUILD_TIMEOUT_S + 60)
+    try:
+        # The queue enforces both budgets; this outer limit only guards a hung queue client.
+        result = subprocess.run(command, cwd=REPO, timeout=LEASE_TIMEOUT_S + BUILD_TIMEOUT_S + QUEUE_MARGIN_S)
+    except subprocess.TimeoutExpired:
+        raise SystemExit("build: the queue client did not return in time; check the unity-tools queue before retrying")
     if result.returncode != 0:
         raise SystemExit(f"build failed with exit code {result.returncode}")
     return time.monotonic() - started
@@ -120,49 +159,51 @@ def executable():
 def bmp_to_png(bmp, png):
     data = bmp.read_bytes()
     if data[:2] != b"BM":
-        raise ValueError(f"{bmp} is not a BMP")
+        raise ValueError("not a BMP")
     offset, = struct.unpack_from("<I", data, 10)
     width, height, _, bits = struct.unpack_from("<iiHH", data, 18)
-    if bits != BMP_BITS:
-        raise ValueError(f"{bmp}: {bits}-bit BMP, expected {BMP_BITS}")
+    if bits not in (24, 32):
+        raise ValueError(f"{bits}-bit BMP is not supported")
+    channels = bits // 8
+    stride = (width * channels + 3) & ~3
     top_down = height < 0
     height = abs(height)
-    stride = width * 4
     rows = []
     for y in range(height):
-        source = y if top_down else height - 1 - y
-        row = data[offset + source * stride: offset + (source + 1) * stride]
+        start = offset + (y if top_down else height - 1 - y) * stride
+        row = data[start: start + width * channels]
         rgb = bytearray(width * 3)
-        rgb[0::3] = row[2::4]
-        rgb[1::3] = row[1::4]
-        rgb[2::3] = row[0::4]
+        rgb[0::3] = row[2::channels]
+        rgb[1::3] = row[1::channels]
+        rgb[2::3] = row[0::channels]
         rows.append(b"\x00" + bytes(rgb))
 
     def chunk(kind, body):
         return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
 
     header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
-    png.write_bytes(
-        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(b"".join(rows), 6)) + chunk(b"IEND", b"")
-    )
+    idat = zlib.compress(b"".join(rows), PNG_LEVEL)
+    png.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
     return width, height
 
 
-def run(exe, probe, output, sample, renderer, extra_env):
-    probe_env, kind, _ = PROBES[probe]
-    output.mkdir(parents=True)
+def run(exe, probe, output, file, renderer, extra_env):
+    probe_env, fixture, settings, _ = PROBES[probe]
     profile = output / "profile" / "kwil"
     profile.mkdir(parents=True)
-    (profile / "settings.toml").write_text("[files]\nrestore_session = false\n", encoding="utf-8")
-    if sample is None:
-        sample = output / ("sample.md" if kind == "markdown" else "sample.rs")
-        sample.write_text(SAMPLE_MARKDOWN if kind == "markdown" else SAMPLE_TEXT, encoding="utf-8")
+    (profile / "settings.toml").write_text(settings, encoding="utf-8")
+    sample = fixture(output)
+    if file is not None:
+        sample = output / file.name
+        shutil.copyfile(file, sample)
     env = {key: value for key, value in os.environ.items() if not key.startswith("KWIL_")}
     env.update(
         APPDATA=str(output / "profile"),
         LOCALAPPDATA=str(output / "local"),
         XDG_CONFIG_HOME=str(output / "profile"),
         KWIL_WORKSPACE_ROOT=str(output / "workspace"),
+        # Hidden IPC requires this prefix and caps the namespace at 48 bytes.
+        KWIL_INSTANCE_NAMESPACE=f"kwil-test-{uuid.uuid4().hex}",
         KWIL_NO_UPDATE="1",
         KWIL_FRAME_SCRIPT="1",
         KWIL_CAPTURE_DIR=str(output),
@@ -193,52 +234,63 @@ def run(exe, probe, output, sample, renderer, extra_env):
     if code is None:
         print(f"probe timed out after {RUN_TIMEOUT_S} s; see {output}", file=sys.stderr)
     elif code != 0:
-        print(f"probe exited {code}; see {output}/stderr.txt", file=sys.stderr)
+        print(f"probe exited {code}; see {output / 'stderr.txt'}", file=sys.stderr)
     return elapsed, code == 0 and not failure.exists()
 
 
 def convert(output):
     lines = []
+    failed = 0
     for bmp in sorted(output.glob("*.bmp")):
         png = bmp.with_suffix(".png")
-        width, height = bmp_to_png(bmp, png)
+        try:
+            width, height = bmp_to_png(bmp, png)
+        except (ValueError, struct.error) as error:
+            failed += 1
+            print(f"  {bmp.name}: not converted ({error})", file=sys.stderr)
+            continue
         digest = hashlib.sha256(bmp.read_bytes()).hexdigest()
         lines.append(f"{digest}  {width}x{height}  {png.name}")
         print(f"  {png}  {width}x{height}  {digest[:12]}")
-    (output / "captures.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return len(lines)
+    (output / "captures.txt").write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+    return len(lines), failed
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("probe", nargs="?", default="usability", choices=sorted(PROBES))
-    parser.add_argument("--file", type=Path, help="open this file instead of the built-in sample")
+    parser.add_argument("--file", type=Path, help="open a copy of this file instead of the probe's fixture")
     parser.add_argument("--renderer", choices=["cpu", "auto", "gpu"], default="cpu")
     parser.add_argument("--no-build", action="store_true", help="reuse the last ui-shot build")
-    parser.add_argument("--out", type=Path, help="output directory (default: a new folder under _cache/kwil-ui-shot)")
+    parser.add_argument("--out", type=Path, help="new output directory (default: a new folder under _cache/kwil-ui-shot)")
     parser.add_argument("--env", action="append", default=[], metavar="KEY=VALUE", help="extra probe environment")
     parser.add_argument("--list", action="store_true", help="list probes and exit")
     args = parser.parse_args()
     if args.list:
-        for name, (_, _, what) in sorted(PROBES.items()):
+        for name, (_, _, _, what) in sorted(PROBES.items()):
             print(f"{name:20} {what}")
         return
+    if os.name != "nt":
+        parser.error("ui-shot drives the DWM-cloaked Windows window only")
     extra_env = {}
     for item in args.env:
         key, sep, value = item.partition("=")
         if not sep:
             parser.error(f"--env expects KEY=VALUE, got {item}")
         extra_env[key] = value
-    total = time.monotonic()
-    build_s = 0.0 if args.no_build else build()
     stamp = time.strftime("%Y%m%d-%H%M%S")
     output = (args.out or CACHE / "kwil-ui-shot" / f"{args.probe}-{stamp}-{os.getpid()}").resolve()
-    sample = args.file.resolve(strict=True) if args.file else None
-    run_s, ok = run(executable(), args.probe, output, sample, args.renderer, extra_env)
+    if output.exists():
+        parser.error(f"{output} already exists; choose a new --out folder")
+    file = args.file.resolve(strict=True) if args.file else None
+    total = time.monotonic()
+    build_s = 0.0 if args.no_build else build()
+    output.mkdir(parents=True)
+    run_s, ok = run(executable(), args.probe, output, file, args.renderer, extra_env)
     print(f"captures in {output}:")
-    count = convert(output)
+    count, failed = convert(output)
     print(f"timing: build {build_s:.1f} s, run {run_s:.1f} s, total {time.monotonic() - total:.1f} s, {count} captures")
-    if not ok:
+    if not ok or failed or count == 0:
         raise SystemExit(1)
 
 
