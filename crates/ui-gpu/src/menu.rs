@@ -3,6 +3,7 @@
 //! keymap. Alt or F10 focuses the bar, arrows/Enter/Escape navigate, and a
 //! click outside dismisses it. Drawing is damage-only like the palette card.
 use super::*;
+use crate::canvas::Canvas;
 use chrome::{Hover, Metrics, tok};
 use kwil_core_commands::{Binding, Context, KeyChord, Keymap, Mode, Preset, Resolution};
 use kwil_view_model::TabArea;
@@ -665,7 +666,7 @@ pub(super) fn draw_bar(
     let bg = theme_ui::rgb(theme, UiRole::TabBackground);
     let fg = theme_ui::rgb(theme, UiRole::TabForeground);
     let rect = tabs::rect(area);
-    chrome::fill_clipped(pixels, stride, rect, bg);
+    Canvas::new(pixels, stride).fill(rect, bg);
     let Some(font) = font else { return };
     let baseline = font.baseline(area.y, area.height);
     let inset = m.dip(chrome::tok::XS).min(area.height / 4);
@@ -674,9 +675,7 @@ pub(super) fn draw_bar(
         if selected || hover == Hover::Title(index) {
             let open = matches!(bar.state, State::Open { menu: open, .. } if open == index);
             let color = if open { chrome::pressed_color(bg, fg) } else { chrome::hover_color(bg, fg) };
-            chrome::round_rect(
-                pixels,
-                stride,
+            Canvas::new(pixels, stride).round_rect(
                 Rect { x: title.x, y: title.y + inset, w: title.width, h: title.height.saturating_sub(2 * inset) },
                 m.radius,
                 color,
@@ -692,9 +691,7 @@ pub(super) fn draw_bar(
     for tool in &bar.toolbar {
         let r = tool.rect;
         if tool.selected || (bar.toolbar_hover == Some(tool.command) && tool.enabled) {
-            chrome::round_rect(
-                pixels,
-                stride,
+            Canvas::new(pixels, stride).round_rect(
                 Rect { x: r.x, y: r.y + inset, w: r.w, h: r.h.saturating_sub(2 * inset) },
                 m.radius,
                 if tool.selected {
@@ -735,7 +732,7 @@ fn underline(
         let y = baseline + m.dip(tok::XXS).min(font.descent.max(1));
         let line = Rect { x: x + offset, y, w: width, h: m.line };
         if line.y + line.h <= clip.y + clip.h {
-            chrome::fill_clipped(pixels, stride, line, color);
+            Canvas::new(pixels, stride).fill(line, color);
         }
     }
 }
@@ -767,7 +764,7 @@ pub(super) fn draw_dropdown(
             w: separator.w.saturating_sub(m.md),
             h: m.line,
         };
-        chrome::fill_clipped(pixels, stride, line, chrome::mix(c.surface, c.border, 0xc0));
+        Canvas::new(pixels, stride).fill(line, chrome::mix(c.surface, c.border, 0xc0));
     }
     // Chevrons mark entries hidden above or below a list taller than the window.
     let stroke = (1.25 * m.scale as f32).max(1.0);
@@ -776,8 +773,8 @@ pub(super) fn draw_dropdown(
             let (cx, cy) = (strip.x as f32 + strip.width as f32 / 2.0, strip.y as f32 + strip.height as f32 / 2.0);
             let (h, q) = (m.glyph as f32 / 2.0, m.glyph as f32 / 4.0);
             let (tip, tail) = if up { (cy - q, cy + q) } else { (cy + q, cy - q) };
-            chrome::line(pixels, stride, (cx - h, tail), (cx, tip), stroke, c.muted);
-            chrome::line(pixels, stride, (cx, tip), (cx + h, tail), stroke, c.muted);
+            Canvas::new(pixels, stride).line((cx - h, tail), (cx, tip), stroke, c.muted);
+            Canvas::new(pixels, stride).line((cx, tip), (cx + h, tail), stroke, c.muted);
         }
     }
     for &(index, row) in &dropdown.rows {

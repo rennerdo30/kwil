@@ -16,6 +16,7 @@
 //! code via Flow::text(raw, ..., true). Never call a failed layout diagram-success.
 //! UI text is literal and proportional; colours use desktop's theme hierarchy.
 
+use crate::canvas::Canvas;
 use crate::{Rect, chrome, desktop, font};
 use kwil_core_commands::theme::Theme;
 use kwil_core_markdown::diagram::{Diagram, Direction, Kind, Shape, Stroke};
@@ -512,70 +513,30 @@ fn intersection(a: Rect, b: Rect) -> Rect {
     }
 }
 
-/// Bounds every primitive to BOTH the damage clip and actual framebuffer.
-struct Canvas<'a> {
+struct Painter<'a> {
     pixels: &'a mut [u32],
     stride: usize,
     clip: Rect,
     origin: Point,
 }
-impl Canvas<'_> {
+impl Painter<'_> {
+    fn canvas(&mut self) -> Canvas<'_> {
+        Canvas::with_clip(self.pixels, self.stride, self.clip)
+    }
     fn point(&self, p: Point) -> Point {
         Point { x: p.x + self.origin.x, y: p.y + self.origin.y }
     }
     fn pixel(&mut self, x: i64, y: i64, color: u32) {
-        if x >= self.clip.x as i64
-            && y >= self.clip.y as i64
-            && x < (self.clip.x + self.clip.w) as i64
-            && y < (self.clip.y + self.clip.h) as i64
-        {
-            self.pixels[y as usize * self.stride + x as usize] = color;
-        }
+        self.canvas().pixel(x, y, color);
     }
     fn fill(&mut self, r: Rect, color: u32) {
         let a = self.point(Point { x: r.x as i64, y: r.y as i64 });
-        let x = a.x.max(self.clip.x as i64);
-        let y = a.y.max(self.clip.y as i64);
-        let right = (a.x + r.w as i64).min((self.clip.x + self.clip.w) as i64);
-        let bottom = (a.y + r.h as i64).min((self.clip.y + self.clip.h) as i64);
-        if x >= right || y >= bottom {
-            return;
-        }
-        for yy in y as usize..bottom as usize {
-            self.pixels[yy * self.stride + x as usize..yy * self.stride + right as usize].fill(color);
-        }
+        self.canvas().fill_signed(a.x, a.y, r.w, r.h, color);
     }
-    /// All layout routes are axis aligned. Bound traversal to the visible clip,
-    /// so scrolling past a million-pixel virtual path does not walk that path.
+    /// All layout routes are axis aligned.
     fn line(&mut self, a: Point, b: Point, color: u32, dashed: bool, thickness: usize) {
         let (a, b) = (self.point(a), self.point(b));
-        if a.x == b.x {
-            if a.x >= (self.clip.x + self.clip.w) as i64 || a.x + thickness as i64 <= self.clip.x as i64 {
-                return;
-            }
-            let lo = a.y.min(b.y).max(self.clip.y as i64);
-            let hi = a.y.max(b.y).min((self.clip.y + self.clip.h) as i64 - 1);
-            for y in lo..=hi {
-                if !dashed || (y - a.y.min(b.y)) / 5 % 2 == 0 {
-                    for dx in 0..thickness {
-                        self.pixel(a.x + dx as i64, y, color);
-                    }
-                }
-            }
-        } else if a.y == b.y {
-            if a.y >= (self.clip.y + self.clip.h) as i64 || a.y + thickness as i64 <= self.clip.y as i64 {
-                return;
-            }
-            let lo = a.x.min(b.x).max(self.clip.x as i64);
-            let hi = a.x.max(b.x).min((self.clip.x + self.clip.w) as i64 - 1);
-            for x in lo..=hi {
-                if !dashed || (x - a.x.min(b.x)) / 5 % 2 == 0 {
-                    for dy in 0..thickness {
-                        self.pixel(x, a.y + dy as i64, color);
-                    }
-                }
-            }
-        }
+        self.canvas().axis_line((a.x, a.y), (b.x, b.y), color, dashed, thickness);
     }
     fn arrow(&mut self, a: Point, b: Point, color: u32, size: usize) {
         let (dx, dy) = ((b.x - a.x).signum(), (b.y - a.y).signum());
@@ -682,7 +643,7 @@ pub(super) fn draw(
         return Ok(());
     }
     let c = desktop::Colors::new(theme);
-    let mut canvas = Canvas { pixels, stride, clip, origin: Point { x: origin.0, y: origin.1 } };
+    let mut canvas = Painter { pixels, stride, clip, origin: Point { x: origin.0, y: origin.1 } };
     canvas.fill(Rect { x: 0, y: 0, w: layout.width, h: layout.height }, c.sidebar);
     for &(a, b) in &layout.lifelines {
         canvas.line(a, b, c.faint, true, layout.line);
@@ -850,7 +811,7 @@ mod tests {
     fn clipped_primitives_touch_only_visible_pixels_with_signed_scroll_origin() {
         let mut pixels = vec![0xabcdef; 12 * 10 + 3];
         let clip = Rect { x: 3, y: 2, w: 4, h: 5 };
-        let mut c = Canvas { pixels: &mut pixels, stride: 12, clip, origin: Point { x: -10, y: -20 } };
+        let mut c = Painter { pixels: &mut pixels, stride: 12, clip, origin: Point { x: -10, y: -20 } };
         c.fill(Rect { x: 0, y: 0, w: 100, h: 100 }, 1);
         c.line(Point { x: 15, y: 0 }, Point { x: 15, y: 1_000_000 }, 2, false, 2);
         c.line(Point { x: 0, y: 24 }, Point { x: 1_000_000, y: 24 }, 3, true, 1);

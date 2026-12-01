@@ -10,6 +10,7 @@
 mod about;
 mod accessibility;
 mod binary_offer;
+mod canvas;
 mod chrome;
 mod clipboard;
 mod close_dialog;
@@ -80,6 +81,7 @@ pub fn repair_file_type_registrations_after_first_frame(hidden: bool) {
 }
 mod zoom;
 
+use crate::canvas::Canvas;
 use font::Font;
 use kwil_view_model::{CommandArgs, CommandStatus, Damage, Notify, View, Workspace};
 use notification::HostProxy;
@@ -2614,12 +2616,12 @@ impl App {
             let vr = Rect { x: bw.saturating_sub(bar), y: 0, w: bar.min(bw), h: vertical.length };
             let hr = Rect { x: 0, y: vertical.length, w: bw, h: bar.min(bh.saturating_sub(vertical.length)) };
             let track = chrome::mix(bg(), fg(), 0x0a);
-            fill(body_pixels, bw, vr, track);
-            fill(body_pixels, bw, hr, track);
+            Canvas::new(body_pixels, bw).fill(vr, track);
+            Canvas::new(body_pixels, bw).fill(hr, track);
             // Hairlines keep the bars distinct from text and from a signal strip.
             let edge = chrome::mix(bg(), fg(), 0x1c);
-            fill(body_pixels, bw, Rect { w: line.min(vr.w), ..vr }, edge);
-            fill(body_pixels, bw, Rect { h: line.min(hr.h), ..hr }, edge);
+            Canvas::new(body_pixels, bw).fill(Rect { w: line.min(vr.w), ..vr }, edge);
+            Canvas::new(body_pixels, bw).fill(Rect { h: line.min(hr.h), ..hr }, edge);
             let thumb = |active: bool, hovered: bool| {
                 let amount = if active {
                     0xa0
@@ -2634,7 +2636,7 @@ impl App {
                 let r =
                     Rect { x: vr.x + inset, y: vertical.thumb_start, w: vr.w - 2 * inset, h: vertical.thumb_length };
                 let color = thumb(dragging == Some(true), hover == chrome::Hover::VerticalThumb);
-                chrome::round_rect(body_pixels, bw, r, r.w / 2, color);
+                Canvas::new(body_pixels, bw).round_rect(r, r.w / 2, color);
             }
             if horizontal.maximum > 0 && hr.h > 2 * inset {
                 let r = Rect {
@@ -2644,7 +2646,7 @@ impl App {
                     h: hr.h - 2 * inset,
                 };
                 let color = thumb(dragging == Some(false), hover == chrome::Hover::HorizontalThumb);
-                chrome::round_rect(body_pixels, bw, r, r.h / 2, color);
+                Canvas::new(body_pixels, bw).round_rect(r, r.h / 2, color);
             }
             let signal =
                 Rect { x: vr.x.saturating_sub(self.ui.inset.max(2)), y: 0, w: self.ui.inset.max(2).min(vr.x), h: vr.h };
@@ -3154,8 +3156,8 @@ fn draw_row(
     let (cw, ch) = (font.cw, font.ch);
     let y = r * ch;
     let gutter = GUTTER_COLS * cw;
-    fill(buf, w, Rect { x: 0, y, w: gutter.min(w), h: ch }, gutter_bg());
-    fill(buf, w, Rect { x: gutter, y, w: w.saturating_sub(gutter), h: ch }, bg());
+    Canvas::new(buf, w).fill(Rect { x: 0, y, w: gutter.min(w), h: ch }, gutter_bg());
+    Canvas::new(buf, w).fill(Rect { x: gutter, y, w: w.saturating_sub(gutter), h: ch }, bg());
     if let Some(text) = view.line(r) {
         let num = format!("{:>7}{}", view.line_number(r), if view.log_marked(view.line_number(r)) { '*' } else { ' ' });
         draw_text(buf, w, font, 0, y, num.as_bytes(), GUTTER_COLS, gutter_fg(), gutter_bg());
@@ -3177,7 +3179,7 @@ fn draw_row(
                         continue;
                     }
                     let x = gutter + start * cw;
-                    fill(buf, w, Rect { x, y, w: (end - start) * cw, h: ch }, bg());
+                    Canvas::new(buf, w).fill(Rect { x, y, w: (end - start) * cw, h: ch }, bg());
                     draw_text(
                         buf,
                         w,
@@ -3204,7 +3206,7 @@ fn draw_row(
                     {
                         let color = theme_ui::syntax_rgb(span.class);
                         let x = gutter + cell.column * cw;
-                        fill(buf, w, Rect { x, y, w: cell.width * cw, h: ch }, bg());
+                        Canvas::new(buf, w).fill(Rect { x, y, w: cell.width * cw, h: ch }, bg());
                         draw_text(buf, w, font, x, y, cell.text.as_bytes(), cell.width, color, bg());
                     }
                 }
@@ -3239,7 +3241,7 @@ fn draw_editor_marks(buf: &mut [u32], w: usize, font: &Font, view: &View, row: u
             for y in row * font.ch..(row + 1) * font.ch {
                 for x in gutter + start * font.cw..gutter + end * font.cw {
                     let pixel = &mut buf[y * w + x];
-                    *pixel = font::blend(*pixel, selection, 100);
+                    *pixel = crate::canvas::blend(*pixel, selection, 100);
                 }
             }
         }
@@ -3256,7 +3258,8 @@ fn draw_editor_marks(buf: &mut [u32], w: usize, font: &Font, view: &View, row: u
             if column >= columns {
                 continue;
             }
-            fill(buf, w, Rect { x: gutter + column * font.cw, y: row * font.ch, w: 2, h: font.ch }, status_fg());
+            Canvas::new(buf, w)
+                .fill(Rect { x: gutter + column * font.cw, y: row * font.ch, w: 2, h: font.ch }, status_fg());
         }
     }
 }
@@ -3280,13 +3283,6 @@ impl Rect {
             width: NonZeroU32::new(self.w as u32)?,
             height: NonZeroU32::new(self.h as u32)?,
         })
-    }
-}
-
-fn fill(buf: &mut [u32], stride: usize, r: Rect, color: u32) {
-    for y in r.y..r.y + r.h {
-        let row = &mut buf[y * stride..y * stride + stride];
-        row[r.x.min(stride)..(r.x + r.w).min(stride)].fill(color);
     }
 }
 

@@ -3,6 +3,7 @@
 //! Editor drawing and glyph row coordinates remain relative to the body
 //! framebuffer; only composition/copy uses window origins.
 use super::*;
+use crate::canvas::Canvas;
 use chrome::{Hover, Metrics};
 use kwil_core_commands::settings::TabLayout;
 use kwil_view_model::{TabArea, TabGeometry};
@@ -113,14 +114,14 @@ pub(super) fn draw(
     let g = &frame.geometry;
     let strip = rect(g.chrome);
     let horizontal = frame.kind == TabLayout::Horizontal;
-    chrome::fill_clipped(pixels, stride, strip, strip_bg);
+    Canvas::new(pixels, stride).fill(strip, strip_bg);
     // Hairline between the strip and the editor; the active tab covers it.
     let edge = if horizontal {
         Rect { x: strip.x, y: (strip.y + strip.h).saturating_sub(m.line), w: strip.w, h: m.line.min(strip.h) }
     } else {
         Rect { x: (strip.x + strip.w).saturating_sub(m.line), y: strip.y, w: m.line.min(strip.w), h: strip.h }
     };
-    chrome::fill_clipped(pixels, stride, edge, chrome::mix(strip_bg, border, 0xa0));
+    Canvas::new(pixels, stride).fill(edge, chrome::mix(strip_bg, border, 0xa0));
     let mut font = font;
     for (index, (slot, title)) in g.slots.iter().zip(&frame.titles).enumerate() {
         let area = rect(slot.area);
@@ -145,7 +146,7 @@ pub(super) fn draw(
             // rounded top corners, square bottom, no hairline underneath.
             let sheet = Rect { x: area.x + gap, y: area.y + s.xs, w: area.w.saturating_sub(2 * gap), h: 0 };
             let sheet = Rect { h: (area.y + area.h).saturating_sub(sheet.y), ..sheet };
-            top_rounded(pixels, stride, sheet, s.card_radius, bg);
+            Canvas::new(pixels, stride).top_rounded(sheet, s.card_radius, bg);
         } else if horizontal && hovered {
             let inset = s.xs.min(area.h / 4);
             let pill = Rect {
@@ -154,7 +155,7 @@ pub(super) fn draw(
                 w: area.w.saturating_sub(2 * gap),
                 h: area.h.saturating_sub(2 * inset),
             };
-            chrome::round_rect(pixels, stride, pill, m.radius, bg);
+            Canvas::new(pixels, stride).round_rect(pill, m.radius, bg);
         } else if slot.active || hovered {
             let inset = m.inset;
             let pill = Rect {
@@ -163,11 +164,11 @@ pub(super) fn draw(
                 w: area.w.saturating_sub(2 * inset + m.line),
                 h: area.h.saturating_sub(inset),
             };
-            chrome::round_rect(pixels, stride, pill, m.radius, bg);
+            Canvas::new(pixels, stride).round_rect(pill, m.radius, bg);
             if slot.active {
                 let h = area.h / 2;
                 let bar = Rect { x: pill.x, y: area.y + (area.h - h) / 2, w: m.indicator, h };
-                chrome::round_rect(pixels, stride, bar, s.pill(m.indicator), accent);
+                Canvas::new(pixels, stride).round_rect(bar, s.pill(m.indicator), accent);
             }
         }
         if !slot.active && horizontal && !hovered {
@@ -176,9 +177,7 @@ pub(super) fn draw(
             let next_hovered = matches!(frame.hover, Hover::Tab(i) | Hover::Close(i) if i == index + 1);
             if !next_active && !next_hovered {
                 let inset = area.h / 4;
-                chrome::fill_clipped(
-                    pixels,
-                    stride,
+                Canvas::new(pixels, stride).fill(
                     Rect {
                         x: (area.x + area.w).saturating_sub(m.line),
                         y: area.y + inset,
@@ -210,10 +209,10 @@ pub(super) fn draw(
         let close_hovered = frame.hover == Hover::Close(index);
         if frame.dirty.get(index).copied().unwrap_or(false) && !close_hovered {
             let center = (close.x as f32 + close.width as f32 / 2.0, close.y as f32 + close.height as f32 / 2.0);
-            chrome::disc(pixels, stride, center, s.xs as f32, text_fg);
+            Canvas::new(pixels, stride).disc(center, s.xs as f32, text_fg);
         } else {
             if close_hovered {
-                chrome::round_rect(pixels, stride, rect(close), m.radius, chrome::pressed_color(bg, fg));
+                Canvas::new(pixels, stride).round_rect(rect(close), m.radius, chrome::pressed_color(bg, fg));
             }
             let mark = if slot.active || hovered { text_fg } else { chrome::mix(strip_bg, fg, chrome::ramp::FAINT) };
             icons::draw(
@@ -233,12 +232,10 @@ pub(super) fn draw(
             continue;
         }
         let r = rect(area);
-        chrome::fill_clipped(pixels, stride, r, strip_bg);
+        Canvas::new(pixels, stride).fill(r, strip_bg);
         if enabled && frame.hover == hover {
             let inset = s.xs.min(r.h / 4);
-            chrome::round_rect(
-                pixels,
-                stride,
+            Canvas::new(pixels, stride).round_rect(
                 Rect {
                     x: r.x + inset / 2,
                     y: r.y + inset,
@@ -259,19 +256,6 @@ pub(super) fn draw(
             mark,
         );
     }
-}
-
-/// Filled rectangle with anti-aliased top corners only. Stays inside `r`.
-fn top_rounded(buf: &mut [u32], stride: usize, r: Rect, radius: usize, color: u32) {
-    let radius = radius.min(r.w / 2).min(r.h / 2);
-    if radius == 0 {
-        chrome::fill_clipped(buf, stride, r, color);
-        return;
-    }
-    // Rounded cap of twice the radius, then the square remainder over its
-    // lower corners; every pixel written lies inside `r`.
-    chrome::round_rect(buf, stride, Rect { h: 2 * radius, ..r }, radius, color);
-    chrome::fill_clipped(buf, stride, Rect { y: r.y + radius, h: r.h - radius, ..r }, color);
 }
 
 pub(super) fn composite(
@@ -323,7 +307,7 @@ mod tests {
         let (w, h) = (60, 30);
         let mut pixels = vec![0; w * h];
         let r = Rect { x: 10, y: 5, w: 40, h: 20 };
-        top_rounded(&mut pixels, w, r, 6, 0xffffff);
+        Canvas::new(&mut pixels, w).top_rounded(r, 6, 0xffffff);
         assert_eq!(pixels[5 * w + 10], 0, "top-left corner is rounded off");
         assert_eq!(pixels[24 * w + 10], 0xffffff, "bottom-left corner is square to join the editor");
         for y in 0..h {

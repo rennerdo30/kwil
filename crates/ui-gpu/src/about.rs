@@ -286,7 +286,7 @@ pub(super) fn draw(
             let i = ((y * 32 / edge) * 32 + x * 32 / edge) * 4;
             let to = (pad + y) * size.0 + pad + x;
             let color = (u32::from(logo[i]) << 16) | (u32::from(logo[i + 1]) << 8) | u32::from(logo[i + 2]);
-            pixels[to] = font::blend(pixels[to], color, logo[i + 3]);
+            pixels[to] = crate::canvas::blend(pixels[to], color, logo[i + 3]);
         }
     }
     let text_x = pad + edge + sizes.lg;

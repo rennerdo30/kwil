@@ -4,6 +4,7 @@
 //! completion or exceptional document slot belongs to this adapter.
 
 use super::*;
+use crate::canvas::Canvas;
 use kwil_core_commands::theme::{Theme as UiTheme, UiRole};
 use kwil_view_model::{
     ChargedDamage,
@@ -1121,8 +1122,9 @@ fn paint_row(
     let gutter = (GUTTER_COLS * cw).min(stride);
     let background = theme_ui::rgb(theme, UiRole::Background);
     let foreground = theme_ui::rgb(theme, UiRole::Foreground);
-    fill(pixels, stride, Rect { x: 0, y, w: gutter, h: height }, theme_ui::rgb(theme, UiRole::GutterBackground));
-    fill(pixels, stride, Rect { x: gutter, y, w: stride - gutter, h: height }, background);
+    Canvas::new(pixels, stride)
+        .fill(Rect { x: 0, y, w: gutter, h: height }, theme_ui::rgb(theme, UiRole::GutterBackground));
+    Canvas::new(pixels, stride).fill(Rect { x: gutter, y, w: stride - gutter, h: height }, background);
     let Some(page) = page else { return };
     let Some(visual) = page.rows().get(row) else {
         return;
@@ -1231,9 +1233,7 @@ fn paint_row(
                 && columns != 0
             {
                 let x = (gutter + usize::from(point.cell) * cw).min(right.saturating_sub(2));
-                fill(
-                    pixels,
-                    stride,
+                Canvas::new(pixels, stride).fill(
                     Rect { x, y, w: 2.min(right.saturating_sub(x)), h: height },
                     theme_ui::rgb(theme, UiRole::Cursor),
                 );
@@ -1281,7 +1281,7 @@ fn tint_cells(
     let end = (gutter + usize::from(cells.end).min(columns) * cw).min(stride);
     for line in y..y + height {
         for pixel in &mut pixels[line * stride + start..line * stride + end] {
-            *pixel = font::blend(*pixel, color, 100);
+            *pixel = crate::canvas::blend(*pixel, color, 100);
         }
     }
 }
@@ -1855,8 +1855,11 @@ mod tests {
         assert_eq!(app.view.editor().unwrap().primary_cursor().anchor, 0);
         assert_eq!(app.view.editor().unwrap().primary_cursor().head, "界".len() as u64);
         let theme = &theme_ui::chrome();
-        let selected =
-            font::blend(theme_ui::rgb(theme, UiRole::Background), theme_ui::rgb(theme, UiRole::Selection), 100);
+        let selected = crate::canvas::blend(
+            theme_ui::rgb(theme, UiRole::Background),
+            theme_ui::rgb(theme, UiRole::Selection),
+            100,
+        );
         assert_eq!(app.body_pixels[GUTTER_COLS * 8], selected);
         assert_eq!(app.body_pixels[(GUTTER_COLS + 1) * 8], selected, "both wide-glyph cells selected");
         assert_eq!(app.wrap_damage_source(0..3).rows, vec![0]);

@@ -8,6 +8,7 @@
 //! fingerprint and is re-checked before it acts; a click that arrives after the
 //! model changed is dropped and the window redrawn.
 use super::*;
+use crate::canvas::Canvas;
 use chrome::Metrics;
 use desktop::{Colors, Field, Hits, Icon, Paint, Sizes, Style, Surface, inset};
 use kwil_core_commands::settings_ui::{CATEGORIES, Category, SettingKind, SettingValue, SettingsDocument, SettingsRow};
@@ -800,7 +801,7 @@ pub(super) fn draw(
     };
     view.area = Some(f.card);
     let stride = size.0;
-    chrome::fill_clipped(pixels, stride, f.card, c.surface);
+    Canvas::new(pixels, stride).fill(f.card, c.surface);
     let hover = view.hover;
     let mut hosted = hosted;
     let hosted_open = view.hosted && hosted.is_some();
@@ -810,7 +811,7 @@ pub(super) fn draw(
     let editing = source.draft().is_some() || source.panel_editing();
     // Search and categories.
     if let Some(nav) = f.nav {
-        chrome::fill_clipped(pixels, stride, nav, c.sidebar);
+        Canvas::new(pixels, stride).fill(nav, c.sidebar);
         desktop::vline(pixels, stride, nav.x + nav.w, nav.y, nav.h, &c, &s);
         let p = s.gap + s.gap / 2;
         let mut y = f.search.y + f.search.h + p;
@@ -861,9 +862,9 @@ pub(super) fn draw(
     }
     if let Some(stepper) = f.stepper {
         let title = source.category().map_or("All settings", Category::title);
-        chrome::fill_clipped(pixels, stride, stepper, c.surface);
-        chrome::round_rect(pixels, stride, stepper, s.radius, c.border);
-        chrome::round_rect(pixels, stride, inset(stepper, s.hairline), s.radius, c.control);
+        Canvas::new(pixels, stride).fill(stepper, c.surface);
+        Canvas::new(pixels, stride).round_rect(stepper, s.radius, c.border);
+        Canvas::new(pixels, stride).round_rect(inset(stepper, s.hairline), s.radius, c.control);
         let arrow = s.control.min(stepper.w / 3);
         let left = Rect { w: arrow, ..stepper };
         let right = Rect { x: stepper.x + stepper.w - arrow, w: arrow, ..stepper };
@@ -872,7 +873,7 @@ pub(super) fn draw(
             let hot = hover == Some(target) && !editing;
             let center = (rect.x as f32 + rect.w as f32 / 2.0, rect.y as f32 + rect.h as f32 / 2.0);
             if hot {
-                chrome::round_rect(pixels, stride, inset(rect, s.hairline * 2), s.radius, c.control_hover);
+                Canvas::new(pixels, stride).round_rect(inset(rect, s.hairline * 2), s.radius, c.control_hover);
             }
             desktop::icon(
                 pixels,
@@ -893,7 +894,7 @@ pub(super) fn draw(
         font.draw(pixels, stride, text, text.x + (text.w - width) / 2, baseline, &fitted, c.fg);
     }
     // Content.
-    chrome::fill_clipped(pixels, stride, f.content, c.surface);
+    Canvas::new(pixels, stride).fill(f.content, c.surface);
     let caret = if !source.loaded() {
         loading_page(pixels, stride, font, f.content, source, hover, &c, &s, &mut view.hits);
         None
@@ -1042,7 +1043,7 @@ fn footer(
     view: &mut View,
 ) {
     let r = f.footer;
-    chrome::fill_clipped(pixels, stride, r, c.sidebar);
+    Canvas::new(pixels, stride).fill(r, c.sidebar);
     desktop::hline(pixels, stride, r.x, r.y, r.w, c, s);
     let editing = source.draft().is_some() || source.panel_editing();
     let label = "Open settings file";
@@ -1376,7 +1377,7 @@ fn scalar_row(
     if modified {
         // A modified value carries an accent dot in front of its title.
         let center = ((r.x + s.pad) as f32, (r.y + v + s.text / 2) as f32);
-        chrome::disc(pixels, stride, center, m.dip(3.0) as f32, c.accent);
+        Canvas::new(pixels, stride).disc(center, m.dip(3.0) as f32, c.accent);
     }
     let title = Rect { x: left, y: r.y + v, w: text_w, h: s.text };
     let pen = desktop::label(pixels, stride, font, title, row.spec.title, c.fg);
@@ -2107,9 +2108,9 @@ fn capture_sheet(
     }
     // The capture box shows focus like a field; every key goes to it.
     let field = plan.keys;
-    chrome::fill_clipped(pixels, stride, field, c.surface);
-    chrome::round_rect(pixels, stride, field, s.radius, c.accent);
-    chrome::round_rect(pixels, stride, inset(field, s.focus), s.radius, c.control);
+    Canvas::new(pixels, stride).fill(field, c.surface);
+    Canvas::new(pixels, stride).round_rect(field, s.radius, c.accent);
+    Canvas::new(pixels, stride).round_rect(inset(field, s.focus), s.radius, c.control);
     // Text and keycaps centre vertically, so a compact box keeps them visible.
     let inner = Rect { x: field.x + s.pad, y: field.y, w: field.w.saturating_sub(2 * s.pad), h: field.h };
     if keys.is_empty() {
@@ -2154,9 +2155,9 @@ fn confirm_sheet(
     let buttons = s.control + s.pad;
     let box_h = area.h.saturating_sub(controls + buttons).max(s.text + 2 * s.inner);
     let frame = Rect { x: area.x, y: area.y, w, h: box_h };
-    chrome::fill_clipped(pixels, stride, frame, c.surface);
-    chrome::round_rect(pixels, stride, frame, s.radius, c.border);
-    chrome::round_rect(pixels, stride, inset(frame, s.hairline), s.radius, c.control);
+    Canvas::new(pixels, stride).fill(frame, c.surface);
+    Canvas::new(pixels, stride).round_rect(frame, s.radius, c.border);
+    Canvas::new(pixels, stride).round_rect(inset(frame, s.hairline), s.radius, c.control);
     let inner = inset(frame, s.inner);
     let columns = (inner.w / font.width("M").max(1)).max(1);
     let rows = (inner.h / s.text.max(1)).max(1);

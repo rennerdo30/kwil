@@ -1,5 +1,6 @@
 //! Side-by-side read-only body; all source reads and refinement are worker-owned.
 use super::*;
+use crate::canvas::Canvas;
 use chrome::{Metrics, tok};
 use kwil_core_commands::theme::UiRole;
 use kwil_view_model::compare_session::{Action, Kind, Session};
@@ -243,7 +244,7 @@ pub(super) fn draw_header(
     let c = desktop::Colors::new(theme);
     let s = desktop::Sizes::new(m);
     let ground = c.sidebar;
-    chrome::fill_clipped(pixels, stride, area, ground);
+    Canvas::new(pixels, stride).fill(area, ground);
     let (summary_h, sides_h) = bands(m);
     let band = Rect { h: summary_h.min(area.h), ..area };
     let right_edge = band.x + band.w.saturating_sub(s.lg);
@@ -338,8 +339,8 @@ fn draw_chip(
     let radius = s.pill(chip.h);
     let fill = if on { chrome::selected_color(ground, c.selection) } else { ground };
     let fill = if hovered { chrome::hover_color(fill, c.fg) } else { fill };
-    chrome::round_rect(pixels, stride, chip, radius, if on { fill } else { c.border });
-    chrome::round_rect(pixels, stride, desktop::inset(chip, s.hairline), radius.saturating_sub(s.hairline), fill);
+    Canvas::new(pixels, stride).round_rect(chip, radius, if on { fill } else { c.border });
+    Canvas::new(pixels, stride).round_rect(desktop::inset(chip, s.hairline), radius.saturating_sub(s.hairline), fill);
     let mut x = chip.x + s.md;
     if on {
         let center = ((x + s.sm) as f32, (chip.y + chip.h / 2) as f32);
@@ -364,7 +365,7 @@ fn draw_collapsed(
     gutter: usize,
 ) {
     let band = chrome::mix(bg(), fg(), chrome::ramp::HOVER);
-    fill(pixels, width, row, band);
+    Canvas::new(pixels, width).fill(row, band);
     let Some(font) = ui else { return };
     let size = (font.px as usize).min(row.h).max(1);
     let muted = chrome::mix(band, fg(), 0xa8);
@@ -394,7 +395,7 @@ pub(super) fn draw(
     }
     let rows = pixels.len() / width / font.ch;
     for row in (0..rows).filter(|&row| dirty(row)) {
-        fill(pixels, width, Rect { x: 0, y: row * font.ch, w: width, h: font.ch }, bg());
+        Canvas::new(pixels, width).fill(Rect { x: 0, y: row * font.ch, w: width, h: font.ch }, bg());
     }
     // Before the first page the header says "Comparing…"; the body stays empty.
     let Some(page) = &session.page else { return };
@@ -420,7 +421,7 @@ pub(super) fn draw(
                 (Kind::Insert | Kind::Modify, 1) => added,
                 _ => bg(),
             };
-            fill(pixels, width, Rect { x, y, w: half, h: font.ch }, color);
+            Canvas::new(pixels, width).fill(Rect { x, y, w: half, h: font.ch }, color);
             let number = if side == 0 { row.left } else { row.right };
             let label = number.map_or_else(|| "      ".into(), |n| format!("{:>5} ", n + 1));
             draw_text(pixels, width, font, x, y, label.as_bytes(), half / font.cw, gutter_fg(), color);
@@ -434,12 +435,12 @@ pub(super) fn draw(
                 {
                     let word_bg = word_fill(color);
                     let cx = x + gutter + cell.column * font.cw;
-                    fill(pixels, width, Rect { x: cx, y, w: cell.width * font.cw, h: font.ch }, word_bg);
+                    Canvas::new(pixels, width).fill(Rect { x: cx, y, w: cell.width * font.cw, h: font.ch }, word_bg);
                     draw_text(pixels, width, font, cx, y, cell.text.as_bytes(), cell.width, fg(), word_bg);
                 }
             }
         }
-        fill(pixels, width, Rect { x: half, y, w: 1, h: font.ch }, gutter_fg());
+        Canvas::new(pixels, width).fill(Rect { x: half, y, w: 1, h: font.ch }, gutter_fg());
     }
 }
 
