@@ -29,4 +29,5 @@ Read `E:/Development/AGENTS.md` and `E:/Development/general-agent-rules.md` firs
 - `docs/decisions/0001-renderer.md` (path B: winit + softbuffer CPU first frame, wgpu DX12-only later) and `0002-text-engine.md` (own `core-text`).
 - `spike/`: M0 measurement code (`textbench`, `renderer-a`, `renderer-b`, `spiketrace`, `compile_times.sh`). Reference only; production code goes into `crates/*`.
 - Work packages: Pair Desk `kwil`, one item per feature area grouped by milestone; owner wishes are `source: owner` and their plans are binding.
+- **GUI iteration:** `scripts/ui-shot.py [probe]` builds with `frame-harness` through the machine queue, runs a cloaked probe and writes PNGs plus SHA-256s (`--list` for probes; warm loop ~15 s). Use it to look at every changed screen and to prove pixel-identical refactors.
 - **Agent-launched windows:** DWM-cloaked or off-screen, unfocused, no taskbar entry (see `spike/renderer-b`, `cloak_and_show`). Never on the owner's screen.
