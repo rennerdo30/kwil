@@ -282,593 +282,238 @@ fn run_workspace_with_terminal_init(
         let mut raw_body = view.hex_active();
         let mut exiting = false;
         binary_offer.sync(view, &mut keys);
-        loop {
-            let Ok(msg) = rx.recv() else {
+        'events: loop {
+            let Ok(mut msg) = rx.recv() else {
                 document.begin_shutdown(Duration::from_secs(35)).map_err(std::io::Error::other)?;
                 break;
             };
-            let user_input = matches!(&msg, Msg::Input(_));
-            let size = terminal.size()?;
-            let body = content.source_body(wrap_body_rect(view, size.width, size.height, settings.tabs.layout), view);
-            let blocked = wrap_modal(
-                view,
-                search,
-                palette.as_ref(),
-                settings_panel.as_ref(),
-                language_menu.is_some() || themes.is_open(),
-            );
-            let wrap_changed = wrap.as_mut().is_some_and(|host| host.sync(view, body, blocked));
-            if view.hex_active() || view.wrap_input_blocked() {
-                if let Some(host) = highlighting {
-                    host.suspend_prepared();
+            let mut size = terminal.size()?;
+            let mut user_input = false;
+            let mut changed = false;
+            let mut exit_ready = false;
+            let mut batch = 0usize;
+            loop {
+                user_input |= matches!(&msg, Msg::Input(_));
+                if matches!(&msg, Msg::Input(Event::Resize(_, _))) {
+                    size = terminal.size()?;
                 }
-                if let Some(runtime) = wrap {
-                    runtime.suspend_syntax();
+                let body =
+                    content.source_body(wrap_body_rect(view, size.width, size.height, settings.tabs.layout), view);
+                let blocked = wrap_modal(
+                    view,
+                    search,
+                    palette.as_ref(),
+                    settings_panel.as_ref(),
+                    language_menu.is_some() || themes.is_open(),
+                );
+                let wrap_changed = wrap.as_mut().is_some_and(|host| host.sync(view, body, blocked));
+                if view.hex_active() || view.wrap_input_blocked() {
+                    if let Some(host) = highlighting {
+                        host.suspend_prepared();
+                    }
+                    if let Some(runtime) = wrap {
+                        runtime.suspend_syntax();
+                    }
                 }
-            }
-            if let Some(host) = &wrap {
-                search.body_gate(host.gate(), host.closed() || view.wrap_input_blocked());
-            }
-            let mut changed = wrap_changed
-                | match msg {
-                    Msg::DocumentReady => {
-                        let update = document.receive(view, search, &mut keys, true).map_err(std::io::Error::other)?;
-                        if let (Some(update), Some(highlighting)) = (&update, highlighting.as_mut()) {
-                            // The update keeps the damage reservation alive for
-                            // this borrow. Never clone rows into retained UI data.
-                            highlighting.invalidate_painted(view, update.damage());
-                        }
-                        hex_ui::copy_ready(view);
-                        update.is_some() || document.wrap_failed()
-                    }
-                    Msg::ContentReady => true,
-                    Msg::WrapReady => wrap.as_mut().is_some_and(|host| host.ready(view)),
-                    Msg::SearchReady => !exiting && search.ready(view, &mut keys),
-                    Msg::HighlightsReady => {
-                        !view.hex_active()
-                            && highlighting
-                                .as_mut()
-                                .is_some_and(|host| highlighting_ready_wrapped(host, view, wrap.as_ref()))
-                    }
-                    Msg::PaletteRoot(root) => {
-                        let search_changed = match &root {
-                            Ok(root) => search.root_ready(view, &mut keys, root.clone()),
-                            Err(_) => false,
-                        };
-                        match root.and_then(|root| {
-                            let sender = tx.clone();
-                            let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
-                                let _ = sender.send(Msg::PaletteReady);
-                            });
-                            if let Some(host) = &mut palette {
-                                host.set_root(root, wake).map(|_| None)
-                            } else {
-                                kwil_view_model::palette_session::PaletteSession::new(root, wake).map(Some)
+                if let Some(host) = &wrap {
+                    search.body_gate(host.gate(), host.closed() || view.wrap_input_blocked());
+                }
+                changed |= wrap_changed
+                    | match msg {
+                        Msg::DocumentReady => {
+                            let update =
+                                document.receive(view, search, &mut keys, true).map_err(std::io::Error::other)?;
+                            if let (Some(update), Some(highlighting)) = (&update, highlighting.as_mut()) {
+                                // The update keeps the damage reservation alive for
+                                // this borrow. Never clone rows into retained UI data.
+                                highlighting.invalidate_painted(view, update.damage());
                             }
-                            .map_err(|error| error.to_string())
-                        }) {
-                            Ok(Some(host)) => {
-                                palette = Some(host);
-                                search_changed
-                            }
-                            Ok(None) => true,
-                            Err(error) => {
-                                view.set_notice(format!("Palette: {error}"));
-                                true
-                            }
+                            hex_ui::copy_ready(view);
+                            update.is_some() || document.wrap_failed()
                         }
-                    }
-                    Msg::PaletteReady => {
-                        let mut changed = false;
-                        if let Some(host) = &mut palette {
-                            changed |= host.worker_ready();
-                            if let Some(report) = host.take_discovery_report()
-                                && (report.errors > 0
-                                    || report.end != kwil_core_workspace::catalogue::WalkEnd::Complete)
-                            {
-                                view.set_notice(format!(
-                                    "File catalogue: {} files, {} skipped; {:?}",
-                                    report.files, report.errors, report.end
-                                ));
-                                changed = true;
-                            }
+                        Msg::ContentReady => true,
+                        Msg::WrapReady => wrap.as_mut().is_some_and(|host| host.ready(view)),
+                        Msg::SearchReady => !exiting && search.ready(view, &mut keys),
+                        Msg::HighlightsReady => {
+                            !view.hex_active()
+                                && highlighting
+                                    .as_mut()
+                                    .is_some_and(|host| highlighting_ready_wrapped(host, view, wrap.as_ref()))
                         }
-                        changed
-                    }
-                    Msg::InputClosed => {
-                        document.begin_shutdown(Duration::from_secs(35)).map_err(std::io::Error::other)?;
-                        view.cancel_hex_input();
-                        view.begin_wrap_shutdown();
-                        break;
-                    }
-                    Msg::SettingsPath(path) => {
-                        let sender = tx.clone();
-                        match path.and_then(|path| {
-                            kwil_view_model::settings_session::SettingsSession::start(
-                                path,
-                                std::sync::Arc::new(move || {
-                                    let _ = sender.send(Msg::SettingsPanelReady);
-                                }),
-                            )
-                            .map_err(|error| error.to_string())
-                        }) {
-                            Ok(panel) => settings_panel = Some(panel),
-                            Err(error) => {
-                                view.set_notice(format!("Settings: {error}"));
-                            }
-                        }
-                        true
-                    }
-                    Msg::SettingsPanelReady => {
-                        let mut open_path = None;
-                        let mut theme_error = false;
-                        if let Some(panel) = &mut settings_panel {
-                            panel.worker_ready();
-                            theme_error = themes.settings_progress(panel);
-                            if let Some(applied) = panel.take_applied() {
-                                let _ = tx.send(Msg::Settings(Box::new(applied.settings), applied.language_mappings));
-                            }
-                            if settings_file_pending && panel.source_exists() && !panel.is_saving() && !panel.is_dirty()
-                            {
-                                open_path = Some(panel.path().to_path_buf());
-                                panel.close();
-                                settings_file_pending = false;
-                            } else if panel.last_error().is_some() {
-                                settings_file_pending = false;
-                            }
-                        }
-                        let opened = open_path.is_some();
-                        if let Some(path) = open_path
-                            && let Err(error) = view.open_path(path)
-                        {
-                            view.set_notice(format!("Open settings: {error}"));
-                        }
-                        if theme_error {
-                            view.set_notice(themes.status.clone());
-                        }
-                        opened || theme_error || settings_panel.as_ref().is_some_and(|panel| panel.is_open())
-                    }
-                    Msg::ThemeReady => {
-                        themes.worker_ready();
-                        if !themes.status.is_empty() {
-                            view.set_notice(themes.status.clone());
-                        }
-                        true
-                    }
-                    Msg::Settings(next, mappings) => {
-                        let accepted = if next.keymap == settings.keymap && next.bindings == settings.bindings {
-                            settings = *next;
-                            true
-                        } else if let Ok(next_keys) = KeymapEngine::new(next.keymap, &next.bindings) {
-                            keys = next_keys;
-                            settings = *next;
-                            true
-                        } else {
-                            false
-                        };
-                        if accepted && let Some(host) = highlighting {
-                            host.configure(&settings.syntax);
-                            host.apply_mappings(mappings);
-                            if !view.hex_active() {
-                                prepare_highlighting_for_draw(host, view);
-                            }
-                        }
-                        content.configure(&settings.log);
-                        view.set_session_restore(settings.files.restore_session);
-                        themes.settings_ready(&settings.theme);
-                        if !themes.is_started()
-                            && let Some(panel) = &settings_panel
-                        {
-                            let sender = tx.clone();
-                            if let Err(error) = themes.start(panel.path(), move || {
-                                let _ = sender.send(Msg::ThemeReady);
+                        Msg::PaletteRoot(root) => {
+                            let search_changed = match &root {
+                                Ok(root) => search.root_ready(view, &mut keys, root.clone()),
+                                Err(_) => false,
+                            };
+                            match root.and_then(|root| {
+                                let sender = tx.clone();
+                                let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
+                                    let _ = sender.send(Msg::PaletteReady);
+                                });
+                                if let Some(host) = &mut palette {
+                                    host.set_root(root, wake).map(|_| None)
+                                } else {
+                                    kwil_view_model::palette_session::PaletteSession::new(root, wake).map(Some)
+                                }
+                                .map_err(|error| error.to_string())
                             }) {
-                                view.set_notice(format!("Themes: {error}"));
-                            }
-                            themes.refresh_system();
-                        }
-                        if settings.editor.word_wrap && !view.hex_active() {
-                            view.set_body_policy(kwil_view_model::ViewBodyPolicy::Prepared);
-                        }
-                        view.set_editor_settings(&settings);
-                        search.settings(view, &mut keys, &settings);
-                        true
-                    }
-                    Msg::Input(Event::Key(key))
-                        if exiting
-                            && (document.wrap_failed()
-                                || view.wrap_settlement_state()
-                                    == kwil_view_model::workspace_wrap::WorkspaceWrapSettlementState::Failed) =>
-                    {
-                        let intent = if let Some(host) = palette.as_mut().filter(|host| host.model().is_open()) {
-                            palette_ui::key(view, host, key, &mut keys, started.elapsed(), settings.keymap)
-                        } else {
-                            keys.set_context(kwil_core_commands::Context::Editor);
-                            // Decode only chrome/retry while failed shutdown
-                            // owns input. Never run View's insertion fallback.
-                            match chord(key).map(|chord| keys.feed_with_selection(chord)) {
-                                Some(VimResult::Command(call)) if call.id == "view.retryWrap" => KeyResult::RetryWrap,
-                                Some(VimResult::Command(call)) if call.id == "view.commandPalette" => {
-                                    KeyResult::Palette(">")
+                                Ok(Some(host)) => {
+                                    palette = Some(host);
+                                    search_changed
                                 }
-                                _ => KeyResult::Changed(false),
-                            }
-                        };
-                        let intent = resolve_bounded_wrap(
-                            document,
-                            view,
-                            wrap.as_mut(),
-                            intent,
-                            started.elapsed(),
-                            settings.keymap,
-                        );
-                        match intent {
-                            KeyResult::Palette(query) => {
-                                palette_ui::open(view, palette.as_mut(), &mut keys, query);
-                                true
-                            }
-                            KeyResult::Changed(changed) => changed,
-                            _ => {
-                                view.set_notice("Wrap shutdown failed; use Retry Wrap in the command palette".into());
-                                true
+                                Ok(None) => true,
+                                Err(error) => {
+                                    view.set_notice(format!("Palette: {error}"));
+                                    true
+                                }
                             }
                         }
-                    }
-                    Msg::Input(_) if exiting || view.wrap_input_blocked() => false,
-                    Msg::OpenExternal => external_gate.wake(
-                        view,
-                        &external_inbox,
-                        settings_panel.as_ref().is_some_and(|panel| panel.is_open()),
-                    ),
-                    Msg::Notice(n) => {
-                        view.poll_compare();
-                        view.set_notice(n);
-                        true
-                    }
-                    Msg::Input(event)
-                        if binary_offer::Host::captures(
-                            view,
-                            &event,
-                            settings_panel.as_ref().is_some_and(|panel| panel.is_open()),
-                        ) =>
-                    {
-                        let size = terminal.size()?;
-                        binary_offer.input(view, &mut keys, &event, Rect::new(0, 0, size.width, size.height))
-                    }
-                    Msg::Input(Event::Resize(_, _)) => {
-                        view.cancel_hex_input();
-                        true
-                    }
-                    Msg::Input(Event::FocusLost | Event::FocusGained) => {
-                        themes.refresh_system();
-                        view.cancel_hex_input();
-                        keys.cancel_pending();
-                        true
-                    }
-                    Msg::Input(Event::Key(k)) if k.kind != KeyEventKind::Release => {
-                        let wrap_cancelled = k.code == KeyCode::Esc
-                            && !blocked
-                            && wrap.as_ref().is_some_and(|host| {
-                                host.gate() != kwil_view_model::wrap_session::MutationGate::Allowed
-                            });
-                        if wrap_cancelled {
-                            if let Some(host) = wrap {
-                                host.cancel();
-                            }
-                            keys.cancel_pending();
-                            view.set_notice("Wrapped movement cancelled".into());
-                        }
-                        let intent = if wrap_cancelled {
-                            KeyResult::Changed(true)
-                        } else if themes.is_open() {
-                            theme_ui::key(&mut themes, k, settings_panel.as_mut());
-                            view.set_notice(themes.status.clone());
-                            KeyResult::Changed(true)
-                        } else if let Some(panel) = settings_panel.as_mut().filter(|panel| panel.is_open()) {
-                            if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
-                                && matches!(k.code, KeyCode::Char('o' | 'O'))
-                                && !panel.panel_is_capturing()
-                            {
-                                KeyResult::SettingsFile
-                            } else {
-                                let size = terminal.size()?;
-                                KeyResult::Changed(settings_ui::key(panel, k, (size.width, size.height)))
-                            }
-                        } else if view.file_prompt().is_some() {
-                            file_prompt::key(view, k)
-                        } else if language_menu.is_some() {
-                            language_key(
-                                &mut language_menu,
-                                highlighting.as_mut(),
-                                view,
-                                &mut keys,
-                                k,
-                                started.elapsed(),
-                                settings.keymap,
-                            )
-                        } else if let Some(host) = palette.as_mut().filter(|host| host.model().is_open()) {
-                            palette_ui::key(view, host, k, &mut keys, started.elapsed(), settings.keymap)
-                        } else if content.prepared_key(view, k, wrap.as_mut()) || content.key(view, k) {
-                            KeyResult::Changed(true)
-                        } else if content.captures_body(view) {
-                            content_ui::chrome_key(view, k, &mut keys, started.elapsed(), settings.keymap)
-                        } else if view.compare.open
-                            && !(k.modifiers.contains(KeyModifiers::CONTROL)
-                                && matches!(k.code, KeyCode::Char('p' | 'P')))
-                        {
-                            compare_ui::key(view, &mut keys, k)
-                        } else if view.close_pending() && k.code == KeyCode::Esc {
-                            KeyResult::Cancel
-                        } else if search.is_open() {
-                            search_ui::key(search, view, k, &mut keys, &settings, started.elapsed())
-                        } else if view.hex_active() {
-                            hex_ui::host_key(view, k, &mut keys, started.elapsed(), settings.keymap)
-                        } else {
-                            search_ui::key(search, view, k, &mut keys, &settings, started.elapsed())
-                        };
-                        if matches!(&intent, KeyResult::Search(_)) {
-                            content.close();
-                        }
-                        let intent = hex_ui::resolve(view, &mut keys, intent);
-                        let intent = search_ui::resolve(search, view, &mut keys, &settings, intent);
-                        let blocked = wrap_modal(
-                            view,
-                            search,
-                            palette.as_ref(),
-                            settings_panel.as_ref(),
-                            language_menu.is_some(),
-                        );
-                        if let Some(host) = wrap {
-                            host.sync(view, body, blocked);
-                        }
-                        let intent = if content.captures_body(view)
-                            && matches!(
-                                &intent,
-                                KeyResult::BodyExecute(_, _, _) | KeyResult::BodyInvoke(_, _) | KeyResult::Format(_)
-                            ) {
-                            view.set_notice("Close the read-only content view to edit".into());
-                            KeyResult::Changed(true)
-                        } else {
-                            intent
-                        };
-                        let intent = resolve_bounded_wrap(
-                            document,
-                            view,
-                            wrap.as_mut(),
-                            intent,
-                            started.elapsed(),
-                            settings.keymap,
-                        );
-                        match intent {
-                            KeyResult::Content(command) => {
-                                if matches!(command, "log.toggleMark" | "log.nextMark" | "log.previousMark") {
-                                    let line = content.mark_line(view);
-                                    if content.captures_body(view) && line.is_none() {
-                                        view.set_notice(
-                                            "Wait for filtered log lines before marking or navigating".into(),
-                                        );
-                                    } else {
-                                        if command != "log.toggleMark" {
-                                            content.close_logs();
-                                        }
-                                        if let Err(e) = view.log_mark_command(command, line) {
-                                            view.set_notice(e.to_string());
-                                        }
-                                    }
-                                } else {
-                                    content.command(view, command);
-                                }
-                                true
-                            }
-                            KeyResult::RetryWrap | KeyResult::BodyInvoke(_, _) | KeyResult::BodyExecute(_, _, _) => {
-                                unreachable!("body intent resolved")
-                            }
-                            KeyResult::Format(selection) => {
-                                format_document(view, highlighting.as_ref(), selection);
-                                true
-                            }
-                            KeyResult::Search(_) => unreachable!("search intent resolved above"),
-                            KeyResult::Hex(_, _) => unreachable!("hex intent resolved above"),
-                            KeyResult::Language => {
-                                if let Some(host) = &highlighting {
-                                    if let Some(palette) = &mut palette {
-                                        let _ = palette.input(kwil_view_model::palette_session::PaletteInput::Cancel);
-                                    }
-                                    keys.cancel_pending();
-                                    keys.set_context(kwil_core_commands::Context::Palette);
-                                    language_menu = Some(LanguageMenu::new(host, view));
-                                } else {
-                                    view.set_notice("Language highlighting is unavailable".into());
-                                }
-                                true
-                            }
-                            KeyResult::CommandLine(request) => {
-                                use kwil_core_commands::command_line as cl;
-                                // The GUI's code path; refused in tests and isolated runs.
-                                let sender = tx.clone();
-                                let started = cl::spawn(request, cl::gate(false, cfg!(test)), move |result| {
-                                    let _ = sender.send(Msg::Notice(result.map_or_else(|e| e, |r| r.message)));
-                                });
-                                view.set_notice(started.map_or_else(|why| why, |()| "Updating your PATH…".into()));
-                                true
-                            }
-                            KeyResult::CheckUpdate => {
-                                let sender = tx.clone();
-                                let started = kwil_update::spawn_check(env!("CARGO_PKG_VERSION"), move |message| {
-                                    let _ = sender.send(Msg::Notice(message));
-                                });
-                                view.set_notice(
-                                    if started {
-                                        "Checking for updates…"
-                                    } else {
-                                        "An update check is already running"
-                                    }
-                                    .into(),
-                                );
-                                true
-                            }
-                            KeyResult::Theme(command) => {
-                                if let Some(host) = &mut palette {
-                                    let _ = host.input(kwil_view_model::palette_session::PaletteInput::Cancel);
-                                }
-                                close_language(&mut language_menu, &mut keys);
-                                themes.command(command, settings_panel.as_mut());
-                                view.set_notice(themes.status.clone());
-                                true
-                            }
-                            KeyResult::SettingsFile => {
-                                if let Some(panel) = &mut settings_panel {
-                                    panel.open();
-                                    panel.clear_error();
-                                    if panel.menu().is_none() || panel.source_exists() || panel.has_conflict() {
-                                        let path = panel.path().to_path_buf();
-                                        panel.close();
-                                        settings_file_pending = false;
-                                        if let Err(error) = view.open_path(path) {
-                                            view.set_notice(format!("Open settings: {error}"));
-                                        }
-                                    } else {
-                                        settings_file_pending = true;
-                                        if let Err(error) =
-                                            panel.input(kwil_view_model::settings_session::SettingsInput::Save)
-                                        {
-                                            view.set_notice(format!("Settings: {error}"));
-                                            settings_file_pending = false;
-                                        }
-                                    }
-                                }
-                                true
-                            }
-                            KeyResult::KeymapPreset(preset) => {
-                                if let Some(panel) = &mut settings_panel {
-                                    if let Err(error) = panel.select_keymap_preset(preset) {
-                                        view.set_notice(error);
-                                    }
-                                } else {
-                                    view.set_notice("Settings are starting; try again shortly".into());
-                                }
-                                true
-                            }
-                            KeyResult::Settings | KeyResult::LogHighlights => {
-                                let log_highlights = matches!(intent, KeyResult::LogHighlights);
-                                if log_highlights {
-                                    content.close_logs();
-                                }
-                                if let Some(host) = &mut palette {
-                                    let _ = host.input(kwil_view_model::palette_session::PaletteInput::Cancel);
-                                }
-                                keys.set_context(kwil_core_commands::Context::Editor);
-                                keys.cancel_pending();
-                                if let Some(panel) = &mut settings_panel {
-                                    panel.open();
-                                    if log_highlights && let Err(error) = panel.open_log_highlights() {
-                                        view.set_notice(error);
-                                    }
-                                } else {
-                                    view.set_notice("Settings are starting; try again shortly".into());
-                                }
-                                true
-                            }
-                            KeyResult::Palette(query) => {
-                                palette_ui::open(view, palette.as_mut(), &mut keys, query);
-                                true
-                            }
-                            KeyResult::Quit => {
-                                let discard = view.close_pending() && k.modifiers.contains(KeyModifiers::SHIFT);
-                                if let Err(error) = view.request_window_close(discard) {
-                                    view.set_notice(error.to_string());
-                                }
-                                if view.wants_exit() {
-                                    exiting = true;
-                                }
-                                true
-                            }
-                            KeyResult::Save(_) | KeyResult::SaveAndQuit => {
-                                let (path, quit) = match intent {
-                                    KeyResult::Save(path) => (path, false),
-                                    KeyResult::SaveAndQuit => (None, true),
-                                    _ => unreachable!(),
-                                };
-                                let result = if quit {
-                                    view.file_command("file.saveAndQuit").map(|_| ())
-                                } else {
-                                    let id = view.active_id();
-                                    if path.is_none() {
-                                        view.file_command("file.save").map(|_| ())
-                                    } else {
-                                        view.save_document(id, path)
-                                    }
-                                };
-                                if let Err(error) = result {
-                                    view.set_notice(format!("Save failed: {error}"));
-                                }
-                                true
-                            }
-                            KeyResult::File(command) => {
-                                if !view.compare_command(command)
-                                    && let Err(error) = view.file_command(command)
+                        Msg::PaletteReady => {
+                            let mut changed = false;
+                            if let Some(host) = &mut palette {
+                                changed |= host.worker_ready();
+                                if let Some(report) = host.take_discovery_report()
+                                    && (report.errors > 0
+                                        || report.end != kwil_core_workspace::catalogue::WalkEnd::Complete)
                                 {
-                                    view.set_notice(error.to_string());
+                                    view.set_notice(format!(
+                                        "File catalogue: {} files, {} skipped; {:?}",
+                                        report.files, report.errors, report.end
+                                    ));
+                                    changed = true;
                                 }
-                                if view.wants_exit() {
-                                    exiting = true;
+                            }
+                            changed
+                        }
+                        Msg::InputClosed => {
+                            if user_input && changed {
+                                view.checkpoint_session();
+                            }
+                            document.begin_shutdown(Duration::from_secs(35)).map_err(std::io::Error::other)?;
+                            view.cancel_hex_input();
+                            view.begin_wrap_shutdown();
+                            break 'events;
+                        }
+                        Msg::SettingsPath(path) => {
+                            let sender = tx.clone();
+                            match path.and_then(|path| {
+                                kwil_view_model::settings_session::SettingsSession::start(
+                                    path,
+                                    std::sync::Arc::new(move || {
+                                        let _ = sender.send(Msg::SettingsPanelReady);
+                                    }),
+                                )
+                                .map_err(|error| error.to_string())
+                            }) {
+                                Ok(panel) => settings_panel = Some(panel),
+                                Err(error) => {
+                                    view.set_notice(format!("Settings: {error}"));
                                 }
-                                true
                             }
-                            KeyResult::Cancel => {
-                                view.cancel_file_prompt();
-                                view.set_notice(String::new());
-                                true
-                            }
-                            KeyResult::Changed(c) => c,
+                            true
                         }
-                    }
-                    Msg::Input(Event::Paste(text)) => {
-                        if view.compare.open {
-                            continue;
-                        }
-                        if themes.is_open() {
-                            themes.input(
-                                kwil_view_model::palette_session::PaletteInput::Text(&text),
-                                settings_panel.as_mut(),
-                            );
-                            true
-                        } else if let Some(panel) = settings_panel.as_mut().filter(|panel| panel.is_open()) {
-                            let _ = panel.input(kwil_view_model::settings_session::SettingsInput::Text(&text));
-                            true
-                        } else if let Some(prompt) = view.file_prompt_mut() {
-                            if !text.chars().any(char::is_control) {
-                                prompt.text.push_str(&text);
+                        Msg::SettingsPanelReady => {
+                            let mut open_path = None;
+                            let mut theme_error = false;
+                            if let Some(panel) = &mut settings_panel {
+                                panel.worker_ready();
+                                theme_error = themes.settings_progress(panel);
+                                if let Some(applied) = panel.take_applied() {
+                                    let _ =
+                                        tx.send(Msg::Settings(Box::new(applied.settings), applied.language_mappings));
+                                }
+                                if settings_file_pending
+                                    && panel.source_exists()
+                                    && !panel.is_saving()
+                                    && !panel.is_dirty()
+                                {
+                                    open_path = Some(panel.path().to_path_buf());
+                                    panel.close();
+                                    settings_file_pending = false;
+                                } else if panel.last_error().is_some() {
+                                    settings_file_pending = false;
+                                }
                             }
-                            view.prompt_notice();
+                            let opened = open_path.is_some();
+                            if let Some(path) = open_path
+                                && let Err(error) = view.open_path(path)
+                            {
+                                view.set_notice(format!("Open settings: {error}"));
+                            }
+                            if theme_error {
+                                view.set_notice(themes.status.clone());
+                            }
+                            opened || theme_error || settings_panel.as_ref().is_some_and(|panel| panel.is_open())
+                        }
+                        Msg::ThemeReady => {
+                            themes.worker_ready();
+                            if !themes.status.is_empty() {
+                                view.set_notice(themes.status.clone());
+                            }
                             true
-                        } else if content.editing() {
-                            content.paste(&text);
+                        }
+                        Msg::Settings(next, mappings) => {
+                            let accepted = if next.keymap == settings.keymap && next.bindings == settings.bindings {
+                                settings = *next;
+                                true
+                            } else if let Ok(next_keys) = KeymapEngine::new(next.keymap, &next.bindings) {
+                                keys = next_keys;
+                                settings = *next;
+                                true
+                            } else {
+                                false
+                            };
+                            if accepted && let Some(host) = highlighting {
+                                host.configure(&settings.syntax);
+                                host.apply_mappings(mappings);
+                                if !view.hex_active() {
+                                    prepare_highlighting_for_draw(host, view);
+                                }
+                            }
+                            content.configure(&settings.log);
+                            view.set_session_restore(settings.files.restore_session);
+                            themes.settings_ready(&settings.theme);
+                            if !themes.is_started()
+                                && let Some(panel) = &settings_panel
+                            {
+                                let sender = tx.clone();
+                                if let Err(error) = themes.start(panel.path(), move || {
+                                    let _ = sender.send(Msg::ThemeReady);
+                                }) {
+                                    view.set_notice(format!("Themes: {error}"));
+                                }
+                                themes.refresh_system();
+                            }
+                            if settings.editor.word_wrap && !view.hex_active() {
+                                view.set_body_policy(kwil_view_model::ViewBodyPolicy::Prepared);
+                            }
+                            view.set_editor_settings(&settings);
+                            search.settings(view, &mut keys, &settings);
                             true
-                        } else if content.captures_body(view) {
-                            true
-                        } else if let Some(menu) = &mut language_menu {
-                            menu.text(view, &text);
-                            true
-                        } else if let Some(host) = palette.as_mut().filter(|host| host.model().is_open()) {
-                            let intent = palette_ui::input(
-                                view,
-                                host,
-                                &mut keys,
-                                kwil_view_model::palette_session::PaletteInput::Text(&text),
-                                started.elapsed(),
-                                settings.keymap,
-                            );
-                            let intent = hex_ui::resolve(view, &mut keys, intent);
-                            let _ = search_ui::resolve(search, view, &mut keys, &settings, intent);
-                            true
-                        } else if search.is_open() {
-                            search.input(view, &mut keys, kwil_view_model::search_panel::SearchInput::Text(&text))
-                        } else if view.hex_active() {
-                            hex_ui::host_paste(view, &text)
-                        } else if keys.mode() == kwil_core_commands::Mode::Insert {
-                            let intent = body_execute(view, "edit.insert", Some(text), false, started.elapsed());
-                            let _ = resolve_bounded_wrap(
+                        }
+                        Msg::Input(Event::Key(key))
+                            if exiting
+                                && (document.wrap_failed()
+                                    || view.wrap_settlement_state()
+                                        == kwil_view_model::workspace_wrap::WorkspaceWrapSettlementState::Failed) =>
+                        {
+                            let intent = if let Some(host) = palette.as_mut().filter(|host| host.model().is_open()) {
+                                palette_ui::key(view, host, key, &mut keys, started.elapsed(), settings.keymap)
+                            } else {
+                                keys.set_context(kwil_core_commands::Context::Editor);
+                                // Decode only chrome/retry while failed shutdown
+                                // owns input. Never run View's insertion fallback.
+                                match chord(key).map(|chord| keys.feed_with_selection(chord)) {
+                                    Some(VimResult::Command(call)) if call.id == "view.retryWrap" => {
+                                        KeyResult::RetryWrap
+                                    }
+                                    Some(VimResult::Command(call)) if call.id == "view.commandPalette" => {
+                                        KeyResult::Palette(">")
+                                    }
+                                    _ => KeyResult::Changed(false),
+                                }
+                            };
+                            let intent = resolve_bounded_wrap(
                                 document,
                                 view,
                                 wrap.as_mut(),
@@ -876,159 +521,549 @@ fn run_workspace_with_terminal_init(
                                 started.elapsed(),
                                 settings.keymap,
                             );
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                    Msg::Input(Event::Mouse(_))
-                        if themes.is_open() || settings_panel.as_ref().is_some_and(|panel| panel.is_open()) =>
-                    {
-                        true
-                    }
-                    Msg::Input(Event::Mouse(m)) if language_menu.is_some() && view.file_prompt().is_none() => {
-                        let size = terminal.size()?;
-                        language_mouse(
-                            &mut language_menu,
-                            highlighting.as_mut(),
-                            view,
-                            &mut keys,
-                            &m,
-                            Rect::new(0, 0, size.width, size.height),
-                        );
-                        true
-                    }
-                    Msg::Input(Event::Mouse(m)) if palette.as_ref().is_some_and(|host| host.model().is_open()) => {
-                        let size = terminal.size()?;
-                        palette_ui::mouse(
-                            view,
-                            palette.as_mut().unwrap(),
-                            &mut keys,
-                            &m,
-                            Rect::new(0, 0, size.width, size.height),
-                        )
-                    }
-                    Msg::Input(Event::Mouse(m)) if search.is_open() && view.file_prompt().is_none() => {
-                        let size = terminal.size()?;
-                        search_ui::mouse(search, view, &mut keys, &m, Rect::new(0, 0, size.width, size.height))
-                    }
-                    Msg::Input(Event::Mouse(m))
-                        if (content.captures_body(view)
-                            || content.preview_point(
-                                view,
-                                &m,
-                                wrap_body_rect(view, size.width, size.height, settings.tabs.layout),
-                            ))
-                            && view.file_prompt().is_none() =>
-                    {
-                        tabs::mouse(view, &m, size.width, size.height, settings.tabs.layout)
-                            || content.prepared_mouse(view, &m, wrap.as_mut())
-                            || content.mouse(view, &m)
-                    }
-                    Msg::Input(Event::Mouse(m)) if view.compare.open => {
-                        let size = terminal.size()?;
-                        compare_ui::mouse(view, &m, Rect::new(0, 0, size.width, size.height), settings.tabs.layout);
-                        true
-                    }
-                    Msg::Input(Event::Mouse(m))
-                        if {
-                            let size = terminal.size()?;
-                            tabs::mouse(view, &m, size.width, size.height, settings.tabs.layout)
-                        } =>
-                    {
-                        true
-                    }
-                    Msg::Input(Event::Mouse(m)) => match m.kind {
-                        _ if view.hex_active() => {
-                            let size = terminal.size()?;
-                            hex_ui::host_mouse(view, m, size.width, size.height, settings.tabs.layout)
-                        }
-                        _ if wrap.as_mut().is_some_and(|host| match host.mouse(m) {
-                            wrap_ui::Input::Pass => host.owns_body(view),
-                            input => {
-                                if let Some(message) = input.notice() {
-                                    view.set_notice(message.into());
+                            match intent {
+                                KeyResult::Palette(query) => {
+                                    palette_ui::open(view, palette.as_mut(), &mut keys, query);
+                                    true
                                 }
-                                true
+                                KeyResult::Changed(changed) => changed,
+                                _ => {
+                                    view.set_notice(
+                                        "Wrap shutdown failed; use Retry Wrap in the command palette".into(),
+                                    );
+                                    true
+                                }
                             }
-                        }) =>
+                        }
+                        Msg::Input(_) if exiting || view.wrap_input_blocked() => false,
+                        Msg::OpenExternal => external_gate.wake(
+                            view,
+                            &external_inbox,
+                            settings_panel.as_ref().is_some_and(|panel| panel.is_open()),
+                        ),
+                        Msg::Notice(n) => {
+                            view.poll_compare();
+                            view.set_notice(n);
+                            true
+                        }
+                        Msg::Input(event)
+                            if binary_offer::Host::captures(
+                                view,
+                                &event,
+                                settings_panel.as_ref().is_some_and(|panel| panel.is_open()),
+                            ) =>
+                        {
+                            binary_offer.input(view, &mut keys, &event, Rect::new(0, 0, size.width, size.height))
+                        }
+                        Msg::Input(Event::Resize(_, _)) => {
+                            view.cancel_hex_input();
+                            true
+                        }
+                        Msg::Input(Event::FocusLost | Event::FocusGained) => {
+                            themes.refresh_system();
+                            view.cancel_hex_input();
+                            keys.cancel_pending();
+                            true
+                        }
+                        Msg::Input(Event::Key(k)) if k.kind != KeyEventKind::Release => {
+                            let wrap_cancelled = k.code == KeyCode::Esc
+                                && !blocked
+                                && wrap.as_ref().is_some_and(|host| {
+                                    host.gate() != kwil_view_model::wrap_session::MutationGate::Allowed
+                                });
+                            if wrap_cancelled {
+                                if let Some(host) = wrap {
+                                    host.cancel();
+                                }
+                                keys.cancel_pending();
+                                view.set_notice("Wrapped movement cancelled".into());
+                            }
+                            let intent = if wrap_cancelled {
+                                KeyResult::Changed(true)
+                            } else if themes.is_open() {
+                                theme_ui::key(&mut themes, k, settings_panel.as_mut());
+                                view.set_notice(themes.status.clone());
+                                KeyResult::Changed(true)
+                            } else if let Some(panel) = settings_panel.as_mut().filter(|panel| panel.is_open()) {
+                                if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+                                    && matches!(k.code, KeyCode::Char('o' | 'O'))
+                                    && !panel.panel_is_capturing()
+                                {
+                                    KeyResult::SettingsFile
+                                } else {
+                                    let size = terminal.size()?;
+                                    KeyResult::Changed(settings_ui::key(panel, k, (size.width, size.height)))
+                                }
+                            } else if view.file_prompt().is_some() {
+                                file_prompt::key(view, k)
+                            } else if language_menu.is_some() {
+                                language_key(
+                                    &mut language_menu,
+                                    highlighting.as_mut(),
+                                    view,
+                                    &mut keys,
+                                    k,
+                                    started.elapsed(),
+                                    settings.keymap,
+                                )
+                            } else if let Some(host) = palette.as_mut().filter(|host| host.model().is_open()) {
+                                palette_ui::key(view, host, k, &mut keys, started.elapsed(), settings.keymap)
+                            } else if content.prepared_key(view, k, wrap.as_mut()) || content.key(view, k) {
+                                KeyResult::Changed(true)
+                            } else if content.captures_body(view) {
+                                content_ui::chrome_key(view, k, &mut keys, started.elapsed(), settings.keymap)
+                            } else if view.compare.open
+                                && !(k.modifiers.contains(KeyModifiers::CONTROL)
+                                    && matches!(k.code, KeyCode::Char('p' | 'P')))
+                            {
+                                compare_ui::key(view, &mut keys, k)
+                            } else if view.close_pending() && k.code == KeyCode::Esc {
+                                KeyResult::Cancel
+                            } else if search.is_open() {
+                                search_ui::key(search, view, k, &mut keys, &settings, started.elapsed())
+                            } else if view.hex_active() {
+                                hex_ui::host_key(view, k, &mut keys, started.elapsed(), settings.keymap)
+                            } else {
+                                search_ui::key(search, view, k, &mut keys, &settings, started.elapsed())
+                            };
+                            if matches!(&intent, KeyResult::Search(_)) {
+                                content.close();
+                            }
+                            let intent = hex_ui::resolve(view, &mut keys, intent);
+                            let intent = search_ui::resolve(search, view, &mut keys, &settings, intent);
+                            let blocked = wrap_modal(
+                                view,
+                                search,
+                                palette.as_ref(),
+                                settings_panel.as_ref(),
+                                language_menu.is_some(),
+                            );
+                            if let Some(host) = wrap {
+                                host.sync(view, body, blocked);
+                            }
+                            let intent = if content.captures_body(view)
+                                && matches!(
+                                    &intent,
+                                    KeyResult::BodyExecute(_, _, _)
+                                        | KeyResult::BodyInvoke(_, _)
+                                        | KeyResult::Format(_)
+                                ) {
+                                view.set_notice("Close the read-only content view to edit".into());
+                                KeyResult::Changed(true)
+                            } else {
+                                intent
+                            };
+                            let intent = resolve_bounded_wrap(
+                                document,
+                                view,
+                                wrap.as_mut(),
+                                intent,
+                                started.elapsed(),
+                                settings.keymap,
+                            );
+                            match intent {
+                                KeyResult::Content(command) => {
+                                    if matches!(command, "log.toggleMark" | "log.nextMark" | "log.previousMark") {
+                                        let line = content.mark_line(view);
+                                        if content.captures_body(view) && line.is_none() {
+                                            view.set_notice(
+                                                "Wait for filtered log lines before marking or navigating".into(),
+                                            );
+                                        } else {
+                                            if command != "log.toggleMark" {
+                                                content.close_logs();
+                                            }
+                                            if let Err(e) = view.log_mark_command(command, line) {
+                                                view.set_notice(e.to_string());
+                                            }
+                                        }
+                                    } else {
+                                        content.command(view, command);
+                                    }
+                                    true
+                                }
+                                KeyResult::RetryWrap
+                                | KeyResult::BodyInvoke(_, _)
+                                | KeyResult::BodyExecute(_, _, _) => {
+                                    unreachable!("body intent resolved")
+                                }
+                                KeyResult::Format(selection) => {
+                                    format_document(view, highlighting.as_ref(), selection);
+                                    true
+                                }
+                                KeyResult::Search(_) => unreachable!("search intent resolved above"),
+                                KeyResult::Hex(_, _) => unreachable!("hex intent resolved above"),
+                                KeyResult::Language => {
+                                    if let Some(host) = &highlighting {
+                                        if let Some(palette) = &mut palette {
+                                            let _ =
+                                                palette.input(kwil_view_model::palette_session::PaletteInput::Cancel);
+                                        }
+                                        keys.cancel_pending();
+                                        keys.set_context(kwil_core_commands::Context::Palette);
+                                        language_menu = Some(LanguageMenu::new(host, view));
+                                    } else {
+                                        view.set_notice("Language highlighting is unavailable".into());
+                                    }
+                                    true
+                                }
+                                KeyResult::CommandLine(request) => {
+                                    use kwil_core_commands::command_line as cl;
+                                    // The GUI's code path; refused in tests and isolated runs.
+                                    let sender = tx.clone();
+                                    let started = cl::spawn(request, cl::gate(false, cfg!(test)), move |result| {
+                                        let _ = sender.send(Msg::Notice(result.map_or_else(|e| e, |r| r.message)));
+                                    });
+                                    view.set_notice(started.map_or_else(|why| why, |()| "Updating your PATH…".into()));
+                                    true
+                                }
+                                KeyResult::CheckUpdate => {
+                                    let sender = tx.clone();
+                                    let started = kwil_update::spawn_check(env!("CARGO_PKG_VERSION"), move |message| {
+                                        let _ = sender.send(Msg::Notice(message));
+                                    });
+                                    view.set_notice(
+                                        if started {
+                                            "Checking for updates…"
+                                        } else {
+                                            "An update check is already running"
+                                        }
+                                        .into(),
+                                    );
+                                    true
+                                }
+                                KeyResult::Theme(command) => {
+                                    if let Some(host) = &mut palette {
+                                        let _ = host.input(kwil_view_model::palette_session::PaletteInput::Cancel);
+                                    }
+                                    close_language(&mut language_menu, &mut keys);
+                                    themes.command(command, settings_panel.as_mut());
+                                    view.set_notice(themes.status.clone());
+                                    true
+                                }
+                                KeyResult::SettingsFile => {
+                                    if let Some(panel) = &mut settings_panel {
+                                        panel.open();
+                                        panel.clear_error();
+                                        if panel.menu().is_none() || panel.source_exists() || panel.has_conflict() {
+                                            let path = panel.path().to_path_buf();
+                                            panel.close();
+                                            settings_file_pending = false;
+                                            if let Err(error) = view.open_path(path) {
+                                                view.set_notice(format!("Open settings: {error}"));
+                                            }
+                                        } else {
+                                            settings_file_pending = true;
+                                            if let Err(error) =
+                                                panel.input(kwil_view_model::settings_session::SettingsInput::Save)
+                                            {
+                                                view.set_notice(format!("Settings: {error}"));
+                                                settings_file_pending = false;
+                                            }
+                                        }
+                                    }
+                                    true
+                                }
+                                KeyResult::KeymapPreset(preset) => {
+                                    if let Some(panel) = &mut settings_panel {
+                                        if let Err(error) = panel.select_keymap_preset(preset) {
+                                            view.set_notice(error);
+                                        }
+                                    } else {
+                                        view.set_notice("Settings are starting; try again shortly".into());
+                                    }
+                                    true
+                                }
+                                KeyResult::Settings | KeyResult::LogHighlights => {
+                                    let log_highlights = matches!(intent, KeyResult::LogHighlights);
+                                    if log_highlights {
+                                        content.close_logs();
+                                    }
+                                    if let Some(host) = &mut palette {
+                                        let _ = host.input(kwil_view_model::palette_session::PaletteInput::Cancel);
+                                    }
+                                    keys.set_context(kwil_core_commands::Context::Editor);
+                                    keys.cancel_pending();
+                                    if let Some(panel) = &mut settings_panel {
+                                        panel.open();
+                                        if log_highlights && let Err(error) = panel.open_log_highlights() {
+                                            view.set_notice(error);
+                                        }
+                                    } else {
+                                        view.set_notice("Settings are starting; try again shortly".into());
+                                    }
+                                    true
+                                }
+                                KeyResult::Palette(query) => {
+                                    palette_ui::open(view, palette.as_mut(), &mut keys, query);
+                                    true
+                                }
+                                KeyResult::Quit => {
+                                    let discard = view.close_pending() && k.modifiers.contains(KeyModifiers::SHIFT);
+                                    if let Err(error) = view.request_window_close(discard) {
+                                        view.set_notice(error.to_string());
+                                    }
+                                    if view.wants_exit() {
+                                        exiting = true;
+                                    }
+                                    true
+                                }
+                                KeyResult::Save(_) | KeyResult::SaveAndQuit => {
+                                    let (path, quit) = match intent {
+                                        KeyResult::Save(path) => (path, false),
+                                        KeyResult::SaveAndQuit => (None, true),
+                                        _ => unreachable!(),
+                                    };
+                                    let result = if quit {
+                                        view.file_command("file.saveAndQuit").map(|_| ())
+                                    } else {
+                                        let id = view.active_id();
+                                        if path.is_none() {
+                                            view.file_command("file.save").map(|_| ())
+                                        } else {
+                                            view.save_document(id, path)
+                                        }
+                                    };
+                                    if let Err(error) = result {
+                                        view.set_notice(format!("Save failed: {error}"));
+                                    }
+                                    true
+                                }
+                                KeyResult::File(command) => {
+                                    if !view.compare_command(command)
+                                        && let Err(error) = view.file_command(command)
+                                    {
+                                        view.set_notice(error.to_string());
+                                    }
+                                    if view.wants_exit() {
+                                        exiting = true;
+                                    }
+                                    true
+                                }
+                                KeyResult::Cancel => {
+                                    view.cancel_file_prompt();
+                                    view.set_notice(String::new());
+                                    true
+                                }
+                                KeyResult::Changed(c) => c,
+                            }
+                        }
+                        Msg::Input(Event::Paste(text)) => {
+                            if view.compare.open {
+                                false
+                            } else if themes.is_open() {
+                                themes.input(
+                                    kwil_view_model::palette_session::PaletteInput::Text(&text),
+                                    settings_panel.as_mut(),
+                                );
+                                true
+                            } else if let Some(panel) = settings_panel.as_mut().filter(|panel| panel.is_open()) {
+                                let _ = panel.input(kwil_view_model::settings_session::SettingsInput::Text(&text));
+                                true
+                            } else if let Some(prompt) = view.file_prompt_mut() {
+                                if !text.chars().any(char::is_control) {
+                                    prompt.text.push_str(&text);
+                                }
+                                view.prompt_notice();
+                                true
+                            } else if content.editing() {
+                                content.paste(&text);
+                                true
+                            } else if content.captures_body(view) {
+                                true
+                            } else if let Some(menu) = &mut language_menu {
+                                menu.text(view, &text);
+                                true
+                            } else if let Some(host) = palette.as_mut().filter(|host| host.model().is_open()) {
+                                let intent = palette_ui::input(
+                                    view,
+                                    host,
+                                    &mut keys,
+                                    kwil_view_model::palette_session::PaletteInput::Text(&text),
+                                    started.elapsed(),
+                                    settings.keymap,
+                                );
+                                let intent = hex_ui::resolve(view, &mut keys, intent);
+                                let _ = search_ui::resolve(search, view, &mut keys, &settings, intent);
+                                true
+                            } else if search.is_open() {
+                                search.input(view, &mut keys, kwil_view_model::search_panel::SearchInput::Text(&text))
+                            } else if view.hex_active() {
+                                hex_ui::host_paste(view, &text)
+                            } else if keys.mode() == kwil_core_commands::Mode::Insert {
+                                let intent = body_execute(view, "edit.insert", Some(text), false, started.elapsed());
+                                let _ = resolve_bounded_wrap(
+                                    document,
+                                    view,
+                                    wrap.as_mut(),
+                                    intent,
+                                    started.elapsed(),
+                                    settings.keymap,
+                                );
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        Msg::Input(Event::Mouse(_))
+                            if themes.is_open() || settings_panel.as_ref().is_some_and(|panel| panel.is_open()) =>
                         {
                             true
                         }
-                        MouseEventKind::ScrollDown => view.scroll(3) != Default::default(),
-                        MouseEventKind::ScrollUp => view.scroll(-3) != Default::default(),
-                        _ => false,
-                    },
-                    Msg::Input(_) => false,
-                };
-            if let Some(root) = view.take_workspace_folder() {
-                let _ = tx.send(Msg::PaletteRoot(Ok(root)));
-                changed = true;
-            }
-            if view.wants_exit() {
-                exiting = true;
-            }
-            if exiting {
-                let deadline = document.begin_shutdown(Duration::from_secs(35)).map_err(std::io::Error::other)?;
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
-                    return Err(std::io::Error::other("TUI accepted-exit deadline reached; exact owners retained"));
-                }
-                if let Some(host) = wrap {
-                    changed |= host.shutdown_step(view, remaining);
-                    if host.shutdown_ready(view) {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            if let Some(host) = &wrap {
-                search.body_gate(host.gate(), host.closed() || view.wrap_input_blocked());
-            }
-            changed |= binary_offer.sync(view, &mut keys);
-            external_gate.replay(view, settings_panel.as_ref().is_some_and(|panel| panel.is_open()), &tx);
-            if raw_body != view.hex_active() {
-                raw_body = view.hex_active();
-                view.cancel_hex_input();
-                keys.cancel_pending();
-                keys.set_context(if raw_body {
-                    kwil_core_commands::Context::Hex
-                } else {
-                    kwil_core_commands::Context::Editor
-                });
-            }
-            if exiting {
-                // Search source owners remain retained for its explicit input
-                // release phase; accepted exit must not start a fresh snapshot.
-            } else if view.hex_active() {
-                if !search.files_mode() {
-                    search.close(view, &mut keys);
-                }
-                if language_menu.take().is_some() {
+                        Msg::Input(Event::Mouse(m)) if language_menu.is_some() && view.file_prompt().is_none() => {
+                            language_mouse(
+                                &mut language_menu,
+                                highlighting.as_mut(),
+                                view,
+                                &mut keys,
+                                &m,
+                                Rect::new(0, 0, size.width, size.height),
+                            );
+                            true
+                        }
+                        Msg::Input(Event::Mouse(m)) if palette.as_ref().is_some_and(|host| host.model().is_open()) => {
+                            palette_ui::mouse(
+                                view,
+                                palette.as_mut().unwrap(),
+                                &mut keys,
+                                &m,
+                                Rect::new(0, 0, size.width, size.height),
+                            )
+                        }
+                        Msg::Input(Event::Mouse(m)) if search.is_open() && view.file_prompt().is_none() => {
+                            search_ui::mouse(search, view, &mut keys, &m, Rect::new(0, 0, size.width, size.height))
+                        }
+                        Msg::Input(Event::Mouse(m))
+                            if (content.captures_body(view)
+                                || content.preview_point(
+                                    view,
+                                    &m,
+                                    wrap_body_rect(view, size.width, size.height, settings.tabs.layout),
+                                ))
+                                && view.file_prompt().is_none() =>
+                        {
+                            tabs::mouse(view, &m, size.width, size.height, settings.tabs.layout)
+                                || content.prepared_mouse(view, &m, wrap.as_mut())
+                                || content.mouse(view, &m)
+                        }
+                        Msg::Input(Event::Mouse(m)) if view.compare.open => {
+                            compare_ui::mouse(view, &m, Rect::new(0, 0, size.width, size.height), settings.tabs.layout);
+                            true
+                        }
+                        Msg::Input(Event::Mouse(m))
+                            if tabs::mouse(view, &m, size.width, size.height, settings.tabs.layout) =>
+                        {
+                            true
+                        }
+                        Msg::Input(Event::Mouse(m)) => match m.kind {
+                            _ if view.hex_active() => {
+                                hex_ui::host_mouse(view, m, size.width, size.height, settings.tabs.layout)
+                            }
+                            _ if wrap.as_mut().is_some_and(|host| match host.mouse(m) {
+                                wrap_ui::Input::Pass => host.owns_body(view),
+                                input => {
+                                    if let Some(message) = input.notice() {
+                                        view.set_notice(message.into());
+                                    }
+                                    true
+                                }
+                            }) =>
+                            {
+                                true
+                            }
+                            MouseEventKind::ScrollDown => view.scroll(3) != Default::default(),
+                            MouseEventKind::ScrollUp => view.scroll(-3) != Default::default(),
+                            _ => false,
+                        },
+                        Msg::Input(_) => false,
+                    };
+                if let Some(root) = view.take_workspace_folder() {
+                    let _ = tx.send(Msg::PaletteRoot(Ok(root)));
                     changed = true;
                 }
-            } else {
-                changed |= search.sync(view, &mut keys);
+                if view.wants_exit() {
+                    exiting = true;
+                }
+                if exiting {
+                    let deadline = document.begin_shutdown(Duration::from_secs(35)).map_err(std::io::Error::other)?;
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remaining.is_zero() {
+                        return Err(std::io::Error::other("TUI accepted-exit deadline reached; exact owners retained"));
+                    }
+                    if let Some(host) = wrap {
+                        changed |= host.shutdown_step(view, remaining);
+                        if host.shutdown_ready(view) {
+                            exit_ready = true;
+                            break;
+                        }
+                    } else {
+                        exit_ready = true;
+                        break;
+                    }
+                }
+                if let Some(host) = &wrap {
+                    search.body_gate(host.gate(), host.closed() || view.wrap_input_blocked());
+                }
+                changed |= binary_offer.sync(view, &mut keys);
+                external_gate.replay(view, settings_panel.as_ref().is_some_and(|panel| panel.is_open()), &tx);
+                if raw_body != view.hex_active() {
+                    raw_body = view.hex_active();
+                    view.cancel_hex_input();
+                    keys.cancel_pending();
+                    keys.set_context(if raw_body {
+                        kwil_core_commands::Context::Hex
+                    } else {
+                        kwil_core_commands::Context::Editor
+                    });
+                }
+                if exiting {
+                    // Search source owners remain retained for its explicit input
+                    // release phase; accepted exit must not start a fresh snapshot.
+                } else if view.hex_active() {
+                    if !search.files_mode() {
+                        search.close(view, &mut keys);
+                    }
+                    if language_menu.take().is_some() {
+                        changed = true;
+                    }
+                } else {
+                    changed |= search.sync(view, &mut keys);
+                }
+                if language_menu.as_ref().is_some_and(|menu| !menu.ticket.is_current(view)) {
+                    language_menu = None;
+                    keys.set_context(kwil_core_commands::Context::Editor);
+                    keys.cancel_pending();
+                    changed = true;
+                }
+                palette_ui::sync_input_identity(view, &mut keys, &mut input_identity);
+                if let Some(host) = palette.as_mut().filter(|host| host.model().is_open())
+                    && let Err(error) = host.refresh_tabs(view)
+                {
+                    view.set_notice(format!("Palette: {error:?}"));
+                }
+                changed |= view.poll_compare();
+                if changed {
+                    let geometry = tabs::geometry(view, size.width, size.height, settings.tabs.layout);
+                    if view.rows() != geometry.body.height {
+                        view.set_rows(geometry.body.height);
+                    }
+                }
+                batch += 1;
+                if exiting || batch >= 64 {
+                    break;
+                }
+                match rx.try_recv() {
+                    Ok(next) => msg = next,
+                    Err(_) => break,
+                }
             }
-            if language_menu.as_ref().is_some_and(|menu| !menu.ticket.is_current(view)) {
-                language_menu = None;
-                keys.set_context(kwil_core_commands::Context::Editor);
-                keys.cancel_pending();
-                changed = true;
+            if exit_ready {
+                break 'events;
             }
-            palette_ui::sync_input_identity(view, &mut keys, &mut input_identity);
-            if let Some(host) = palette.as_mut().filter(|host| host.model().is_open())
-                && let Err(error) = host.refresh_tabs(view)
-            {
-                view.set_notice(format!("Palette: {error:?}"));
-            }
-            changed |= view.poll_compare();
             if changed {
                 if user_input {
                     view.checkpoint_session();
                 }
-                let size = terminal.size()?;
                 let geometry = tabs::geometry(view, size.width, size.height, settings.tabs.layout);
                 if view.rows() != geometry.body.height {
                     view.set_rows(geometry.body.height);
@@ -1068,7 +1103,7 @@ fn run_workspace_with_terminal_init(
                 }
                 content.sync(view, body.height.saturating_sub(1) as usize);
                 let prepared = wrap.as_ref().is_some_and(|host| host.owns_body(view));
-                let spans: Vec<_> = if prepared {
+                let mut spans: Vec<_> = if prepared {
                     if let Some((page, context)) = wrap
                         .as_ref()
                         .and_then(|runtime| runtime.host())
@@ -1085,6 +1120,7 @@ fn run_workspace_with_terminal_init(
                 } else {
                     highlighting.as_ref().into_iter().flat_map(|host| host.spans(view)).collect()
                 };
+                spans.sort_unstable_by_key(|span| span.range.start);
                 let prepared_status = wrap.as_ref().filter(|_| prepared).map(|host| {
                     let mut status = host.status(view);
                     if let Some(error) = highlighting.as_ref().and_then(|syntax| syntax.prepared_error()) {
@@ -2801,47 +2837,140 @@ fn draw_area_highlighted(
         return;
     }
     let view = target.text_view();
-    let gutter_style = Style::default()
-        .fg(theme_ui::color(kwil_core_commands::theme::UiRole::GutterForeground, Color::Rgb(0x5b, 0x6b, 0x85)));
-    for row in 0..view.rows().min(area.height.saturating_sub(u16::from(status)) as usize) {
-        let y = area.y + row as u16;
-        let Some(text) = view.line(row) else { continue };
-        let tab = view.editor().map_or(4, |editor| editor.settings.editor.tab_size as usize);
-        let cells = kwil_view_model::grid::cells(text, area.width.saturating_sub(8) as usize, tab);
-        let source = view
-            .editor()
-            .and_then(|editor| editor.line_range(view.top() + row as u64).ok())
-            .map_or(0, |range| range.start)
-            + view.line_offset(row);
-        let selections =
-            view.editor().and_then(|editor| editor.selection_ranges(view.top() + row as u64).ok()).unwrap_or_default();
-        let mut spans = vec![Span::styled(
-            format!("{:>7}{}", view.line_number(row), if view.log_marked(view.line_number(row)) { '*' } else { ' ' }),
-            gutter_style,
-        )];
-        for cell in cells {
-            let selected = selections.iter().any(|range| {
-                range.start < source + cell.bytes.end as u64 && source + (cell.bytes.start as u64) < range.end
-            });
-            let mut style = if selected {
-                theme_ui::base()
-                    .bg(theme_ui::color(kwil_core_commands::theme::UiRole::Selection, Color::Rgb(0x30, 0x58, 0x80)))
-            } else {
-                theme_ui::base()
-            };
-            let offset = source as usize + cell.bytes.start;
-            let index = highlights.partition_point(|span| span.range.end <= offset);
-            if let Some(span) = highlights.get(index).filter(|span| span.range.start <= offset) {
-                let rgb = theme_ui::syntax(span.class);
-                style = style.fg(Color::Rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8));
+    let base = theme_ui::base();
+    let gutter_style = base.patch(
+        Style::default()
+            .fg(theme_ui::color(kwil_core_commands::theme::UiRole::GutterForeground, Color::Rgb(0x5b, 0x6b, 0x85))),
+    );
+    let selection_style =
+        base.bg(theme_ui::color(kwil_core_commands::theme::UiRole::Selection, Color::Rgb(0x30, 0x58, 0x80)));
+    let sorted = highlights.windows(2).all(|w| w[0].range.end <= w[1].range.start);
+    let tab = view.editor().map_or(4, |editor| editor.settings.editor.tab_size as usize);
+    let max_cols = area.width.saturating_sub(8) as usize;
+    {
+        let buf = f.buffer_mut();
+        for row in 0..area.height.saturating_sub(u16::from(status)) as usize {
+            let y = area.y + row as u16;
+            for x in area.x..area.right() {
+                if let Some(cell) = buf.cell_mut((x, y)) {
+                    cell.reset();
+                    cell.set_style(base);
+                }
             }
-            spans.push(Span::styled(if cell.text == "\t" { " ".repeat(cell.width) } else { cell.text }, style));
+            if row >= view.rows() {
+                continue;
+            }
+            let Some(text) = view.line(row) else { continue };
+            let mut gutter_buf = [b' '; 32];
+            let gutter_len = {
+                let mut cursor = std::io::Cursor::new(&mut gutter_buf[..]);
+                let _ = std::io::Write::write_fmt(
+                    &mut cursor,
+                    format_args!(
+                        "{:>7}{}",
+                        view.line_number(row),
+                        if view.log_marked(view.line_number(row)) { '*' } else { ' ' }
+                    ),
+                );
+                cursor.position() as usize
+            };
+            let gutter_cols = gutter_len.min(area.width as usize);
+            for (dx, &b) in gutter_buf[..gutter_cols].iter().enumerate() {
+                if let Some(cell) = buf.cell_mut((area.x + dx as u16, y)) {
+                    cell.set_char(b as char).set_style(gutter_style);
+                }
+            }
+            let text_x = area.x.saturating_add(gutter_cols as u16);
+            let limit = text.len().min(max_cols.saturating_mul(256).min(64 * 1024));
+            let slice = &text[..kwil_view_model::grid::boundary(text, limit)];
+            let source = view
+                .editor()
+                .and_then(|editor| editor.line_range(view.top() + row as u64).ok())
+                .map_or(0, |range| range.start)
+                + view.line_offset(row);
+            let selections = view
+                .editor()
+                .and_then(|editor| editor.selection_ranges(view.top() + row as u64).ok())
+                .unwrap_or_default();
+            let mut span_idx =
+                if sorted { highlights.partition_point(|span| span.range.end <= source as usize) } else { 0 };
+            let mut written_until = text_x;
+            kwil_view_model::grid::visit(slice, tab, |grapheme, range, column, width| {
+                let draw_x = text_x.saturating_add(column as u16).max(written_until);
+                let col_end = (draw_x.saturating_sub(text_x) as usize).saturating_add(width);
+                if col_end > max_cols || (draw_x as usize).saturating_add(width) > area.right() as usize {
+                    return false;
+                }
+                let selected = !selections.is_empty()
+                    && selections
+                        .iter()
+                        .any(|sel| sel.start < source + range.end as u64 && source + (range.start as u64) < sel.end);
+                let mut style = if selected { selection_style } else { base };
+                let offset = source as usize + range.start;
+                let span = if sorted {
+                    while highlights.get(span_idx).is_some_and(|s| s.range.end <= offset) {
+                        span_idx += 1;
+                    }
+                    highlights.get(span_idx).filter(|s| s.range.start <= offset)
+                } else {
+                    highlights.iter().find(|s| s.range.start <= offset && offset < s.range.end)
+                };
+                if let Some(span) = span {
+                    let rgb = theme_ui::syntax(span.class);
+                    style = style.fg(Color::Rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8));
+                }
+                match grapheme {
+                    Some("\t") => {
+                        for dx in 0..width {
+                            if let Some(cell) = buf.cell_mut((draw_x + dx as u16, y)) {
+                                cell.set_char(' ').set_style(style);
+                            }
+                        }
+                        written_until = draw_x.saturating_add(width as u16);
+                    }
+                    Some(g) if !g.chars().any(char::is_control) => {
+                        if g.len() == 1 && (32..127).contains(&g.as_bytes()[0]) {
+                            if let Some(cell) = buf.cell_mut((draw_x, y)) {
+                                cell.set_char(g.as_bytes()[0] as char).set_style(style);
+                            }
+                            written_until = draw_x.saturating_add(1);
+                        } else {
+                            let mut end = g.len().min(256);
+                            while !g.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            let (end_x, _) = buf.set_stringn(
+                                draw_x,
+                                y,
+                                &g[..end],
+                                area.right().saturating_sub(draw_x) as usize,
+                                style,
+                            );
+                            if end_x == draw_x {
+                                if let Some(cell) = buf.cell_mut((draw_x, y)) {
+                                    cell.set_char(' ').set_style(style);
+                                }
+                                written_until = draw_x.saturating_add(1);
+                            } else {
+                                written_until = end_x;
+                            }
+                        }
+                    }
+                    _ => {
+                        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                        let byte = text[range.start];
+                        let esc = [b'\\', b'x', HEX[(byte >> 4) as usize], HEX[(byte & 0x0f) as usize]];
+                        for (dx, &b) in esc.iter().enumerate() {
+                            if let Some(cell) = buf.cell_mut((draw_x + dx as u16, y)) {
+                                cell.set_char(b as char).set_style(style);
+                            }
+                        }
+                        written_until = draw_x.saturating_add(4);
+                    }
+                }
+                col_end < max_cols
+            });
         }
-        let line = Line::from(spans);
-        f.render_widget(
-            Paragraph::new(line).style(theme_ui::base()),
-            Rect { x: area.x, y, width: area.width, height: 1 },
-        );
     }
     if status {
         draw_status(
@@ -2858,16 +2987,13 @@ fn draw_area_highlighted(
     {
         let screen_row = (row - view.top()) as usize;
         let first = view.line_offset(screen_row);
-        let cells = kwil_view_model::grid::cells(
-            view.line(screen_row).unwrap_or_default(),
-            area.width.saturating_sub(8) as usize,
-            editor.settings.editor.tab_size as usize,
-        );
         if byte >= first {
-            let column = cells
-                .iter()
-                .find(|cell| byte - first < cell.bytes.end as u64)
-                .map_or_else(|| cells.last().map_or(0, |cell| cell.column + cell.width), |cell| cell.column);
+            let column = kwil_view_model::grid::column_of_byte(
+                view.line(screen_row).unwrap_or_default(),
+                (byte - first).min(usize::MAX as u64) as usize,
+                area.width.saturating_sub(8) as usize,
+                editor.settings.editor.tab_size as usize,
+            );
             if column + 8 < (area.width as usize) {
                 f.set_cursor_position((area.x + 8 + column as u16, area.y + screen_row as u16));
             }
@@ -2898,9 +3024,8 @@ fn keep_visible(view: &mut View, horizontal: &mut u64, columns: usize, tab: usiz
     }
     let screen_row = (row - view.top()) as usize;
     let first = view.line_offset(screen_row);
-    let cells = kwil_view_model::grid::cells(view.line(screen_row).unwrap_or_default(), columns, tab);
-    let end = cells.last().map_or(0, |cell| cell.bytes.end as u64);
-    let end_column = cells.last().map_or(0, |cell| cell.column + cell.width);
+    let (end, end_column) = kwil_view_model::grid::visible_end(view.line(screen_row).unwrap_or_default(), columns, tab);
+    let end = end as u64;
     if byte < first || byte > first + end || (byte == first + end && end_column >= columns) {
         *horizontal = byte;
         view.set_horizontal_window(byte, 64 << 10);
@@ -4002,5 +4127,96 @@ mod tests {
         assert!(!view.editor().unwrap().primary_cursor().is_caret());
         press(&mut view, KeyCode::Char('Y'), KeyModifiers::NONE, 6);
         assert_eq!(view.line(1), Some(b"Y".as_slice()));
+    }
+
+    #[test]
+    fn direct_buffer_paint_matches_syntax_tabs_cjk_selection_and_invalid_bytes() {
+        use kwil_view_model::highlighting::{Class, Span as SyntaxSpan};
+        let mut view = View::new(None);
+        view.set_rows(3);
+        let line0 = "a\t界Z";
+        execute(&mut view, "edit.insert", Some(line0.into()), false, Duration::ZERO);
+        let damage = view
+            .editor_mut()
+            .unwrap()
+            .set_cursors(vec![kwil_view_model::Cursor { anchor: 0, head: 2, desired_column: None }], 0)
+            .unwrap();
+        view.refresh_after_edit(damage);
+
+        // Highlight "界" (bytes 2..5) as Keyword and "Z" (bytes 5..6) as Number.
+        let spans =
+            [SyntaxSpan { range: 2..5, class: Class::Keyword }, SyntaxSpan { range: 5..6, class: Class::Number }];
+        let span_refs: Vec<_> = spans.iter().collect();
+        let backend = ratatui::backend::TestBackend::new(24, 3);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                draw_area_highlighted(frame, &view, area, true, &span_refs);
+            })
+            .unwrap();
+
+        let buf = terminal.backend().buffer();
+        // Gutter: "      1 "
+        assert_eq!(buf[(6, 0)].symbol(), "1");
+        // Col 0 ('a'): selected
+        assert_eq!(buf[(8, 0)].symbol(), "a");
+        assert_eq!(buf[(8, 0)].bg, Color::Rgb(0x30, 0x58, 0x80));
+        // Col 1..4 ('\t'): spaces, selected
+        assert_eq!(buf[(9, 0)].symbol(), " ");
+        assert_eq!(buf[(9, 0)].bg, Color::Rgb(0x30, 0x58, 0x80));
+        // Col 4..6 ('界'): Keyword fg, tail cell reset
+        let kw_rgb = theme_ui::syntax(Class::Keyword);
+        assert_eq!(buf[(12, 0)].symbol(), "界");
+        assert_eq!(buf[(12, 0)].fg, Color::Rgb((kw_rgb >> 16) as u8, (kw_rgb >> 8) as u8, kw_rgb as u8));
+        assert_eq!(buf[(13, 0)].symbol(), " ");
+        // Col 6 ('Z'): Number fg
+        let num_rgb = theme_ui::syntax(Class::Number);
+        assert_eq!(buf[(14, 0)].symbol(), "Z");
+        assert_eq!(buf[(14, 0)].fg, Color::Rgb((num_rgb >> 16) as u8, (num_rgb >> 8) as u8, num_rgb as u8));
+        // Cursor at byte 2 -> column 4 -> x = 8 + 4 = 12
+        assert_eq!(terminal.get_cursor_position().unwrap(), ratatui::layout::Position::new(12, 0));
+
+        // Document with invalid byte 0xFF renders as "\xFF".
+        let mut invalid_view = View::new(None);
+        invalid_view.set_rows(2);
+        let dmg = invalid_view.editor_mut().unwrap().replace_byte_range(0..0, &[b'A', 0xff, b'Z']).unwrap();
+        invalid_view.refresh_after_edit(dmg);
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                draw_area_highlighted(frame, &invalid_view, area, false, &[]);
+            })
+            .unwrap();
+        let buf2 = terminal.backend().buffer();
+        let rendered: String = (8..14).map(|x| buf2[(x, 0)].symbol()).collect();
+        assert_eq!(rendered, "A\\xFFZ");
+    }
+
+    #[test]
+    fn direct_buffer_paint_handles_zero_width_and_halfwidth_katakana_dakuten() {
+        let mut view = View::new(None);
+        view.set_rows(2);
+        let text = "\u{FEFF}a\u{200B}\u{0301}b\u{FF76}\u{FF9E}X";
+        execute(&mut view, "edit.insert", Some(text.into()), false, Duration::ZERO);
+        let backend = ratatui::backend::TestBackend::new(24, 2);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                draw_area_highlighted(frame, &view, area, true, &[]);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        // Zero-width BOM/ZWSP/standalone combining mark render as space, keeping column slots intact;
+        // halfwidth katakana + dakuten occupies 2 terminal cells and pushes 'X' to x = 15 without clobbering x = 14.
+        assert_eq!(buf[(8, 0)].symbol(), " ");
+        assert_eq!(buf[(9, 0)].symbol(), "a");
+        assert_eq!(buf[(10, 0)].symbol(), " ");
+        assert_eq!(buf[(11, 0)].symbol(), " ");
+        assert_eq!(buf[(12, 0)].symbol(), "b");
+        assert_eq!(buf[(13, 0)].symbol(), "\u{FF76}\u{FF9E}");
+        assert_eq!(buf[(14, 0)].symbol(), " ");
+        assert_eq!(buf[(15, 0)].symbol(), "X");
     }
 }

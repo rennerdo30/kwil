@@ -151,6 +151,7 @@ impl App {
                     surface,
                     hwnd,
                     pixels: Vec::new(),
+                    cpu_target_synced: false,
                 },
                 kind,
                 size: (size.width as usize, size.height as usize),

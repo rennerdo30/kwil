@@ -1330,22 +1330,76 @@ impl SearchPanel {
         let Some(source) = view.line_source(row) else { return Vec::new() };
         let Some(bytes) = view.line(row) else { return Vec::new() };
         let hits = self.visible_hits(id, revision);
-        // Input cache is bounded by View's 64 KiB logical line window.
-        crate::grid::cells(bytes, columns, view.editor().map_or(4, |editor| editor.settings.editor.tab_size as usize))
-            .into_iter()
-            .filter_map(|cell| {
-                let range = source.start + cell.bytes.start as u64..source.start + cell.bytes.end as u64;
-                hits.iter()
-                    .any(|hit| {
-                        if hit.len == 0 {
-                            range.start <= hit.offset && hit.offset < range.end
-                        } else {
-                            hit.offset < range.end && range.start < hit.offset.saturating_add(hit.len)
-                        }
-                    })
-                    .then_some(cell.column as u64..(cell.column + cell.width) as u64)
+        if hits.is_empty() {
+            return Vec::new();
+        }
+        let columns = columns.min(4096);
+        let limit = bytes.len().min(columns.saturating_mul(256).min(64 * 1024));
+        let slice = &bytes[..crate::grid::boundary(bytes, limit)];
+        let tab_size = view.editor().map_or(4, |editor| editor.settings.editor.tab_size as usize);
+        let mut sorted = true;
+        let mut non_overlapping = true;
+        for w in hits.windows(2) {
+            if w[0].offset > w[1].offset {
+                sorted = false;
+                non_overlapping = false;
+                break;
+            }
+            if w[0].offset.saturating_add(w[0].len) > w[1].offset {
+                non_overlapping = false;
+            }
+        }
+        let mut hit_idx = if non_overlapping {
+            hits.partition_point(|hit| {
+                if hit.len == 0 {
+                    hit.offset < source.start
+                } else {
+                    hit.offset.saturating_add(hit.len) <= source.start
+                }
             })
-            .collect()
+        } else {
+            0
+        };
+        if non_overlapping && hits.get(hit_idx).is_none_or(|hit| hit.offset >= source.start + slice.len() as u64) {
+            return Vec::new();
+        }
+        // Input cache is bounded by View's 64 KiB logical line window.
+        let mut out = Vec::new();
+        crate::grid::visit(slice, tab_size, |_, range, column, width| {
+            if column + width > columns {
+                return false;
+            }
+            let abs_start = source.start + range.start as u64;
+            let abs_end = source.start + range.end as u64;
+            let matched = if sorted {
+                while let Some(hit) = hits.get(hit_idx) {
+                    let expired = if hit.len == 0 {
+                        hit.offset < abs_start
+                    } else {
+                        hit.offset.saturating_add(hit.len) <= abs_start
+                    };
+                    if expired {
+                        hit_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                hits.get(hit_idx).is_some_and(|hit| hit.offset < abs_end)
+            } else {
+                hits.iter().any(|hit| {
+                    if hit.len == 0 {
+                        abs_start <= hit.offset && hit.offset < abs_end
+                    } else {
+                        hit.offset < abs_end && abs_start < hit.offset.saturating_add(hit.len)
+                    }
+                })
+            };
+            if matched {
+                out.push(column as u64..(column + width) as u64);
+            }
+            column + width < columns
+        });
+        out
     }
     /// Worker startup/failure still has a visible focused input destination.
     /// Retain one bounded latest query/options state; replay it on attachment.
@@ -1878,5 +1932,28 @@ mod tests {
         panel.deferred_input(SearchInput::Text("new explicit path")).unwrap();
         assert!(panel.root_edited);
         assert_eq!(panel.text(SearchField::Root).0, "new explicit path");
+    }
+    #[test]
+    fn highlight_columns_sweep_handles_hits_zero_len_tabs_and_cjk() {
+        let mut view = workspace("\t界ab\ncde\n");
+        let (id, revision) = SearchPanel::active(&view).unwrap();
+        let mut panel = SearchPanel {
+            paint_key: Some(SearchKey { document_id: id.0, revision, generation: 1 }),
+            // Tab (col 0..4, bytes 0..1), 界 (col 4..6, bytes 1..4), 'a' (col 6..7, bytes 4..5), 'b' (col 7..8, bytes 5..6)
+            paint_hits: vec![
+                Match { offset: 0, len: 1 }, // tab
+                Match { offset: 2, len: 0 }, // zero-len inside 界 (1..4)
+                Match { offset: 5, len: 1 }, // 'b'
+                Match { offset: 7, len: 2 }, // next line
+            ],
+            ..Default::default()
+        };
+        assert_eq!(panel.highlight_columns(&view, 0, 20), vec![0..4, 4..6, 7..8]);
+        assert_eq!(panel.highlight_columns(&view, 1, 20), vec![0..1, 1..2]);
+        // Overlapping sorted hits also work identically.
+        panel.paint_hits = vec![Match { offset: 1, len: 5 }, Match { offset: 4, len: 1 }];
+        assert_eq!(panel.highlight_columns(&view, 0, 20), vec![4..6, 6..7, 7..8]);
+        assert_eq!(panel.highlight_columns(&view, 0, 0), Vec::<Range<u64>>::new());
+        let _ = &mut view;
     }
 }
