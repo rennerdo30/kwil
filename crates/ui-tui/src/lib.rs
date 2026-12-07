@@ -294,6 +294,9 @@ fn run_workspace_with_terminal_init(
             let mut batch = 0usize;
             loop {
                 user_input |= matches!(&msg, Msg::Input(_));
+                if matches!(&msg, Msg::Input(Event::Resize(_, _))) {
+                    size = terminal.size()?;
+                }
                 let body =
                     content.source_body(wrap_body_rect(view, size.width, size.height, settings.tabs.layout), view);
                 let blocked = wrap_modal(
@@ -383,6 +386,9 @@ fn run_workspace_with_terminal_init(
                             changed
                         }
                         Msg::InputClosed => {
+                            if user_input && changed {
+                                view.checkpoint_session();
+                            }
                             document.begin_shutdown(Duration::from_secs(35)).map_err(std::io::Error::other)?;
                             view.cancel_hex_input();
                             view.begin_wrap_shutdown();
@@ -550,7 +556,6 @@ fn run_workspace_with_terminal_init(
                             binary_offer.input(view, &mut keys, &event, Rect::new(0, 0, size.width, size.height))
                         }
                         Msg::Input(Event::Resize(_, _)) => {
-                            size = terminal.size()?;
                             view.cancel_hex_input();
                             true
                         }
@@ -1037,6 +1042,12 @@ fn run_workspace_with_terminal_init(
                     view.set_notice(format!("Palette: {error:?}"));
                 }
                 changed |= view.poll_compare();
+                if changed {
+                    let geometry = tabs::geometry(view, size.width, size.height, settings.tabs.layout);
+                    if view.rows() != geometry.body.height {
+                        view.set_rows(geometry.body.height);
+                    }
+                }
                 batch += 1;
                 if exiting || batch >= 64 {
                     break;
@@ -2833,7 +2844,7 @@ fn draw_area_highlighted(
     );
     let selection_style =
         base.bg(theme_ui::color(kwil_core_commands::theme::UiRole::Selection, Color::Rgb(0x30, 0x58, 0x80)));
-    let sorted = highlights.windows(2).all(|w| w[0].range.start <= w[1].range.start);
+    let sorted = highlights.windows(2).all(|w| w[0].range.end <= w[1].range.start);
     let tab = view.editor().map_or(4, |editor| editor.settings.editor.tab_size as usize);
     let max_cols = area.width.saturating_sub(8) as usize;
     {
@@ -2883,12 +2894,11 @@ fn draw_area_highlighted(
                 .unwrap_or_default();
             let mut span_idx =
                 if sorted { highlights.partition_point(|span| span.range.end <= source as usize) } else { 0 };
+            let mut written_until = text_x;
             kwil_view_model::grid::visit(slice, tab, |grapheme, range, column, width| {
-                if column + width > max_cols {
-                    return false;
-                }
-                let screen_x = text_x.saturating_add(column as u16);
-                if (screen_x as usize).saturating_add(width) > area.right() as usize {
+                let draw_x = text_x.saturating_add(column as u16).max(written_until);
+                let col_end = (draw_x.saturating_sub(text_x) as usize).saturating_add(width);
+                if col_end > max_cols || (draw_x as usize).saturating_add(width) > area.right() as usize {
                     return false;
                 }
                 let selected = !selections.is_empty()
@@ -2912,22 +2922,37 @@ fn draw_area_highlighted(
                 match grapheme {
                     Some("\t") => {
                         for dx in 0..width {
-                            if let Some(cell) = buf.cell_mut((screen_x + dx as u16, y)) {
+                            if let Some(cell) = buf.cell_mut((draw_x + dx as u16, y)) {
                                 cell.set_char(' ').set_style(style);
                             }
                         }
+                        written_until = draw_x.saturating_add(width as u16);
                     }
                     Some(g) if !g.chars().any(char::is_control) => {
-                        let mut end = g.len().min(256);
-                        while !g.is_char_boundary(end) {
-                            end -= 1;
-                        }
-                        if let Some(cell) = buf.cell_mut((screen_x, y)) {
-                            cell.set_symbol(&g[..end]).set_style(style);
-                            for dx in 1..width {
-                                if let Some(tail) = buf.cell_mut((screen_x + dx as u16, y)) {
-                                    tail.reset();
+                        if g.len() == 1 && (32..127).contains(&g.as_bytes()[0]) {
+                            if let Some(cell) = buf.cell_mut((draw_x, y)) {
+                                cell.set_char(g.as_bytes()[0] as char).set_style(style);
+                            }
+                            written_until = draw_x.saturating_add(1);
+                        } else {
+                            let mut end = g.len().min(256);
+                            while !g.is_char_boundary(end) {
+                                end -= 1;
+                            }
+                            let (end_x, _) = buf.set_stringn(
+                                draw_x,
+                                y,
+                                &g[..end],
+                                area.right().saturating_sub(draw_x) as usize,
+                                style,
+                            );
+                            if end_x == draw_x {
+                                if let Some(cell) = buf.cell_mut((draw_x, y)) {
+                                    cell.set_char(' ').set_style(style);
                                 }
+                                written_until = draw_x.saturating_add(1);
+                            } else {
+                                written_until = end_x;
                             }
                         }
                     }
@@ -2936,13 +2961,14 @@ fn draw_area_highlighted(
                         let byte = text[range.start];
                         let esc = [b'\\', b'x', HEX[(byte >> 4) as usize], HEX[(byte & 0x0f) as usize]];
                         for (dx, &b) in esc.iter().enumerate() {
-                            if let Some(cell) = buf.cell_mut((screen_x + dx as u16, y)) {
+                            if let Some(cell) = buf.cell_mut((draw_x + dx as u16, y)) {
                                 cell.set_char(b as char).set_style(style);
                             }
                         }
+                        written_until = draw_x.saturating_add(4);
                     }
                 }
-                column + width < max_cols
+                col_end < max_cols
             });
         }
     }
@@ -4165,5 +4191,32 @@ mod tests {
         let buf2 = terminal.backend().buffer();
         let rendered: String = (8..14).map(|x| buf2[(x, 0)].symbol()).collect();
         assert_eq!(rendered, "A\\xFFZ");
+    }
+
+    #[test]
+    fn direct_buffer_paint_handles_zero_width_and_halfwidth_katakana_dakuten() {
+        let mut view = View::new(None);
+        view.set_rows(2);
+        let text = "\u{FEFF}a\u{200B}\u{0301}b\u{FF76}\u{FF9E}X";
+        execute(&mut view, "edit.insert", Some(text.into()), false, Duration::ZERO);
+        let backend = ratatui::backend::TestBackend::new(24, 2);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                let area = frame.area();
+                draw_area_highlighted(frame, &view, area, true, &[]);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        // Zero-width BOM/ZWSP/standalone combining mark render as space, keeping column slots intact;
+        // halfwidth katakana + dakuten occupies 2 terminal cells and pushes 'X' to x = 15 without clobbering x = 14.
+        assert_eq!(buf[(8, 0)].symbol(), " ");
+        assert_eq!(buf[(9, 0)].symbol(), "a");
+        assert_eq!(buf[(10, 0)].symbol(), " ");
+        assert_eq!(buf[(11, 0)].symbol(), " ");
+        assert_eq!(buf[(12, 0)].symbol(), "b");
+        assert_eq!(buf[(13, 0)].symbol(), "\u{FF76}\u{FF9E}");
+        assert_eq!(buf[(14, 0)].symbol(), " ");
+        assert_eq!(buf[(15, 0)].symbol(), "X");
     }
 }

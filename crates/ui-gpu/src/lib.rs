@@ -580,6 +580,93 @@ mod input_dispatch_tests {
         assert_eq!(extent, (120, 10_000));
         eprintln!("kwil-bench horizontal_extent_60x10k_us={:.2}", elapsed.as_secs_f64() * 1_000_000.0);
     }
+
+    #[test]
+    fn draw_row_preserves_ligatures_inside_highlighted_ascii_runs() {
+        let Some(mut font) = Font::load(14.0) else { return };
+        font.ligatures = true;
+        font.ligature_mask = u16::MAX;
+        let line_text = "\tfn f() -> !=\n";
+        let mut view = View::new(None);
+        view.set_rows(2);
+        let damage = view.editor_mut().unwrap().insert_text(line_text, std::time::Duration::ZERO).unwrap();
+        view.refresh_after_edit(damage);
+
+        let kw = theme_ui::syntax_rgb(kwil_core_syntax::Class::Keyword);
+        let num = theme_ui::syntax_rgb(kwil_core_syntax::Class::Number);
+        font.accept(shaping::Tile {
+            key: shaping::TileKey { text: "fn f() ->".into(), columns: 9, fg: kw, bg: bg() },
+            pixels: vec![0x00AA_55AA; 9 * font.cw * font.ch],
+        });
+        font.accept(shaping::Tile {
+            key: shaping::TileKey { text: "!=".into(), columns: 2, fg: num, bg: bg() },
+            pixels: vec![0x0055_AA55; 2 * font.cw * font.ch],
+        });
+
+        let w = (GUTTER_COLS + 32) * font.cw + BAR;
+        let h = font.ch;
+        let mut actual = vec![0u32; w * h];
+        let mut expected = vec![0u32; w * h];
+        let spans = [
+            kwil_view_model::highlighting::Span { range: 1..10, class: kwil_core_syntax::Class::Keyword },
+            kwil_view_model::highlighting::Span { range: 11..13, class: kwil_core_syntax::Class::Number },
+        ];
+        let span_refs: Vec<_> = spans.iter().collect();
+        draw_row(&mut actual, w, &mut font, &view, 0, 0, &span_refs);
+
+        let cw = font.cw;
+        let gutter = GUTTER_COLS * cw;
+        Canvas::new(&mut expected, w).fill(Rect { x: 0, y: 0, w: gutter, h }, gutter_bg());
+        Canvas::new(&mut expected, w).fill(Rect { x: gutter, y: 0, w: w - gutter, h }, bg());
+        draw_text(&mut expected, w, &mut font, 0, 0, b"      1 ", GUTTER_COLS, gutter_fg(), gutter_bg());
+        draw_text(&mut expected, w, &mut font, gutter + 4 * cw, 0, b"fn f() ->", 9, kw, bg());
+        draw_text(&mut expected, w, &mut font, gutter + 14 * cw, 0, b"!=", 2, num, bg());
+        assert_eq!(actual, expected);
+        assert_eq!(actual[gutter + 4 * cw], 0x00AA_55AA);
+        assert_eq!(actual[gutter + 14 * cw], 0x0055_AA55);
+    }
+
+    #[test]
+    fn horizontal_extent_cache_tracks_source_epoch_and_two_slot_mru() {
+        let key_a = HorizontalExtentKey {
+            active_id: kwil_view_model::SessionDocumentId(1),
+            source_epoch: 1,
+            revision: 0,
+            doc_len: 100,
+            line_count: Some(2),
+            top: 0,
+            rows: 3,
+            columns: 10,
+            tab_size: 4,
+        };
+        let mut key_b = key_a;
+        key_b.source_epoch = 2;
+        assert_ne!(key_a, key_b);
+
+        let (mut app, _rx) = search_ui::host_dispatch_tests::host("0123456789abcdef\n");
+        assert_eq!(app.cached_horizontal_extent(10), (10, 16));
+        assert_eq!(app.cached_horizontal_extent(9), (9, 16));
+        let slots = app.horizontal_extent_cache.get();
+        assert_eq!(slots[0].unwrap().0.columns, 9);
+        assert_eq!(slots[1].unwrap().0.columns, 10);
+        assert_eq!(app.cached_horizontal_extent(10), (10, 16));
+        assert_eq!(app.horizontal_extent_cache.get()[0].unwrap().0.columns, 10);
+
+        // Preview-only rows (line_source(0) == None) must bypass the cache cleanly.
+        app.horizontal_extent_cache.set([None; 2]);
+        let path = std::env::temp_dir().join("kwil-ui-gpu-preview-cache-test.txt");
+        std::fs::write(&path, "0123456789abcdef\n").unwrap();
+        let file = kwil_core_text::TextFile::open(&path).unwrap();
+        let mut preview = View::from_preview(path.clone(), file, b"0123456789abcdef\n".to_vec());
+        preview.set_rows(2);
+        let active = app.view.active_id();
+        *app.view.view_mut(active).unwrap() = preview;
+        assert!(app.view.line(0).is_some());
+        assert!(app.view.line_source(0).is_none());
+        assert_eq!(app.cached_horizontal_extent(10), (10, 16));
+        assert_eq!(app.horizontal_extent_cache.get(), [None; 2]);
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Logical key seam used by the real window host and its dispatch tests.
@@ -590,9 +677,10 @@ struct HostKey<'a> {
     repeat: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct HorizontalExtentKey {
     active_id: kwil_view_model::SessionDocumentId,
+    source_epoch: u64,
     revision: u64,
     doc_len: u64,
     line_count: Option<u64>,
@@ -601,6 +689,8 @@ struct HorizontalExtentKey {
     columns: usize,
     tab_size: usize,
 }
+
+type HorizontalExtentEntry = Option<(HorizontalExtentKey, (u64, u64))>;
 
 #[derive(Default)]
 struct StartupFonts {
@@ -707,7 +797,7 @@ struct App {
     redraw_requested: bool,
     settings_loaded: bool,
     body_pixels: Vec<u32>,
-    horizontal_extent_cache: std::cell::Cell<Option<(HorizontalExtentKey, (u64, u64))>>,
+    horizontal_extent_cache: std::cell::Cell<[HorizontalExtentEntry; 2]>,
     chrome_frame: Option<tabs::Frame>,
     chrome_dirty: bool,
     /// Chrome sizes for the window's monitor; independent of editor zoom.
@@ -914,7 +1004,7 @@ pub fn run_workspace_with_external_open(
                 redraw_requested: false,
                 settings_loaded: false,
                 body_pixels: Vec::new(),
-                horizontal_extent_cache: std::cell::Cell::new(None),
+                horizontal_extent_cache: std::cell::Cell::new([None; 2]),
                 chrome_frame: None,
                 chrome_dirty: true,
                 ui: chrome::Metrics::default(),
@@ -1292,9 +1382,12 @@ impl App {
         let tab_size = self.settings.editor.tab_size as usize;
         if let Some(editor) = self.view.editor()
             && self.view.line(0).is_some()
+            && self.view.line_source(0).is_some()
         {
+            let active_id = self.view.active_id();
             let key = HorizontalExtentKey {
-                active_id: self.view.active_id(),
+                active_id,
+                source_epoch: editor.document().hex_source(active_id.0).epoch,
                 revision: editor.document().revision(),
                 doc_len: editor.document().snapshot().len(),
                 line_count: self.view.line_count(),
@@ -1303,13 +1396,20 @@ impl App {
                 columns,
                 tab_size,
             };
-            if let Some((cached_key, cached)) = self.horizontal_extent_cache.get()
+            let slots = self.horizontal_extent_cache.get();
+            if let Some((cached_key, cached)) = slots[0]
                 && cached_key == key
             {
                 return cached;
             }
+            if let Some((cached_key, cached)) = slots[1]
+                && cached_key == key
+            {
+                self.horizontal_extent_cache.set([Some((cached_key, cached)), slots[0]]);
+                return cached;
+            }
             let extent = horizontal_extent(&self.view, columns, tab_size);
-            self.horizontal_extent_cache.set(Some((key, extent)));
+            self.horizontal_extent_cache.set([Some((key, extent)), slots[0]]);
             return extent;
         }
         horizontal_extent(&self.view, columns, tab_size)
@@ -3036,6 +3136,7 @@ impl App {
                     return true;
                 }
                 gpu::Presented::Deferred => {
+                    gfx.cpu_target_synced = false;
                     self.pending.full = true;
                     #[cfg(windows)]
                     let cpu_visible = gfx.gpu_canvas.as_ref().is_some_and(|canvas| !canvas.visible());
@@ -3048,7 +3149,6 @@ impl App {
                     // The CPU remains the visible presenter during handback.
                     // Keep it current even if geometry/edits changed while GPU
                     // readiness or an older pending submission was deferred.
-                    gfx.cpu_target_synced = false;
                     damage.clear();
                     damage.push(Rect { x: 0, y: 0, w, h });
                     rects.clear();
@@ -3298,7 +3398,7 @@ struct AsciiRow<'a> {
 }
 
 impl AsciiRow<'_> {
-    fn draw(&mut self, font: &mut Font, slice: &[u8], fg: u32) {
+    fn draw_plain(&mut self, font: &mut Font, slice: &[u8], fg: u32) {
         let (cw, ch, tab) = (font.cw, font.ch, font.tab_size().max(1));
         for &b in slice {
             if self.col >= self.columns {
@@ -3320,6 +3420,46 @@ impl AsciiRow<'_> {
                 );
             }
             self.col += 1;
+        }
+    }
+
+    fn draw(&mut self, font: &mut Font, slice: &[u8], fg: u32) {
+        let remaining = self.columns.saturating_sub(self.col);
+        if remaining == 0 || slice.is_empty() {
+            return;
+        }
+        if !font.shapes_ligatures(&slice[..slice.len().min(remaining)]) {
+            self.draw_plain(font, slice, fg);
+            return;
+        }
+        let (cw, tab) = (font.cw, font.tab_size().max(1));
+        for (idx, chunk) in slice.split(|&b| b == b'\t').enumerate() {
+            if idx > 0 {
+                self.col += tab - (self.col % tab);
+                if self.col >= self.columns {
+                    break;
+                }
+            }
+            let draw_len = chunk.len().min(self.columns - self.col);
+            if draw_len == 0 {
+                continue;
+            }
+            if font.shapes_ligatures(&chunk[..draw_len]) {
+                draw_text(
+                    self.buf,
+                    self.stride,
+                    font,
+                    self.gutter + self.col * cw,
+                    self.y,
+                    &chunk[..draw_len],
+                    draw_len,
+                    fg,
+                    self.bg,
+                );
+                self.col += draw_len;
+            } else {
+                self.draw_plain(font, &chunk[..draw_len], fg);
+            }
         }
     }
 }
@@ -3348,9 +3488,7 @@ fn draw_row(
             let last = spans.partition_point(|span| span.range.start < source.end as usize);
             &spans[first..last.max(first)]
         });
-        if !font.shapes_ligatures(&text[..text.len().min(columns)])
-            && text.iter().take(columns).all(|&b| b == b'\t' || (32..127).contains(&b))
-        {
+        if text.iter().take(columns).all(|&b| b == b'\t' || (32..127).contains(&b)) {
             let normal_fg = fg();
             let mut ascii = AsciiRow { buf, stride: w, gutter, y, col: 0, columns, bg: bg() };
             if row_spans.is_empty() {

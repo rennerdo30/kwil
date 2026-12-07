@@ -1029,7 +1029,7 @@ pub(crate) mod host_dispatch_tests {
                 redraw_requested: false,
                 settings_loaded: false,
                 body_pixels: Vec::new(),
-                horizontal_extent_cache: std::cell::Cell::new(None),
+                horizontal_extent_cache: std::cell::Cell::new([None; 2]),
                 chrome_frame: None,
                 chrome_dirty: false,
                 ui: Default::default(),

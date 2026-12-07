@@ -83,7 +83,7 @@ fn probe_code_ligatures(font: swash::FontRef<'_>, px: f32) -> u16 {
 
 pub struct Font {
     pub ligatures: bool,
-    ligature_mask: u16,
+    pub(crate) ligature_mask: u16,
     pub cw: usize,
     pub ch: usize,
     family: String,
