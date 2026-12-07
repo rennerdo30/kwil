@@ -8,6 +8,7 @@ pub fn byte_at(cells: &[Cell], column: usize) -> usize {
         .map_or_else(|| cells.last().map_or(0, |cell| cell.bytes.end), |cell| cell.bytes.start)
 }
 
+#[cfg(test)]
 pub fn column_at(cells: &[Cell], byte: usize) -> usize {
     cells
         .iter()

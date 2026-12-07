@@ -338,6 +338,7 @@ struct Gfx {
     #[cfg_attr(not(windows), allow(dead_code))]
     hwnd: isize,
     pixels: Vec<u32>,
+    cpu_target_synced: bool,
 }
 
 // Actual origin-only owners, moved here after dispatch and retained on failure.
@@ -505,6 +506,80 @@ mod input_dispatch_tests {
             UnboundKey::Quit
         );
     }
+
+    #[test]
+    fn copy_rect_slice_updates_only_requested_rectangles() {
+        let stride = 8;
+        let src: Vec<u32> = (0u32..64).collect();
+        let mut dst = vec![0xFFFFu32; 64];
+        copy_rect_slice(&mut dst, &src, stride, Rect { x: 2, y: 1, w: 3, h: 2 });
+        for y in 0..8 {
+            for x in 0..8 {
+                let expected =
+                    if (1..3).contains(&y) && (2..5).contains(&x) { (y * stride + x) as u32 } else { 0xFFFF };
+                assert_eq!(dst[y * stride + x], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn draw_row_single_pass_with_tabs_and_syntax_matches_direct_tiles() {
+        let Some(mut font) = Font::load(14.0) else { return };
+        let line_text = "\tfn main() { return 42; }\n";
+        let mut view = View::new(None);
+        view.set_rows(2);
+        let damage = view.editor_mut().unwrap().insert_text(line_text, std::time::Duration::ZERO).unwrap();
+        view.refresh_after_edit(damage);
+
+        let w = (GUTTER_COLS + 40) * font.cw + BAR;
+        let h = font.ch;
+        let mut actual = vec![0u32; w * h];
+        let mut expected = vec![0u32; w * h];
+        let spans = [
+            kwil_view_model::highlighting::Span { range: 1..3, class: kwil_core_syntax::Class::Keyword },
+            kwil_view_model::highlighting::Span { range: 19..21, class: kwil_core_syntax::Class::Number },
+        ];
+        let span_refs: Vec<_> = spans.iter().collect();
+        draw_row(&mut actual, w, &mut font, &view, 0, 0, &span_refs);
+
+        // Reference: explicit gutter + background + tab-expanded per-char tiles.
+        let gutter = GUTTER_COLS * font.cw;
+        Canvas::new(&mut expected, w).fill(Rect { x: 0, y: 0, w: gutter, h }, gutter_bg());
+        Canvas::new(&mut expected, w).fill(Rect { x: gutter, y: 0, w: w - gutter, h }, bg());
+        draw_text(&mut expected, w, &mut font, 0, 0, b"      1 ", GUTTER_COLS, gutter_fg(), gutter_bg());
+        let kw = theme_ui::syntax_rgb(kwil_core_syntax::Class::Keyword);
+        let num = theme_ui::syntax_rgb(kwil_core_syntax::Class::Number);
+        for (idx, b) in line_text[1..line_text.len() - 1].bytes().enumerate() {
+            let col = 4 + idx; // leading \t advances to tab stop 4
+            let abs = idx + 1;
+            let color = if (1..3).contains(&abs) {
+                kw
+            } else if (19..21).contains(&abs) {
+                num
+            } else {
+                fg()
+            };
+            if b != b' ' {
+                copy_tile(&mut expected, w, gutter + col * font.cw, 0, font.cw, font.ch, font.tile(b, color, bg()));
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn horizontal_extent_long_lines_fast_path_and_timing() {
+        let mut view = View::new(None);
+        view.set_rows(60);
+        let line = format!("{}\n", "abcd_1234_".repeat(1000)); // 10 KiB line
+        let big = line.repeat(60);
+        let damage = view.editor_mut().unwrap().insert_text(&big, std::time::Duration::ZERO).unwrap();
+        view.refresh_after_edit(damage);
+        let started = std::time::Instant::now();
+        let extent = horizontal_extent(&view, 120, 4);
+        let elapsed = started.elapsed();
+        assert_eq!(extent, (120, 10_000));
+        eprintln!("kwil-bench horizontal_extent_60x10k_us={:.2}", elapsed.as_secs_f64() * 1_000_000.0);
+    }
 }
 
 /// Logical key seam used by the real window host and its dispatch tests.
@@ -513,6 +588,18 @@ struct HostKey<'a> {
     logical_key: Key,
     text: Option<&'a str>,
     repeat: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HorizontalExtentKey {
+    active_id: kwil_view_model::SessionDocumentId,
+    revision: u64,
+    doc_len: u64,
+    line_count: Option<u64>,
+    top: u64,
+    rows: usize,
+    columns: usize,
+    tab_size: usize,
 }
 
 #[derive(Default)]
@@ -620,6 +707,7 @@ struct App {
     redraw_requested: bool,
     settings_loaded: bool,
     body_pixels: Vec<u32>,
+    horizontal_extent_cache: std::cell::Cell<Option<(HorizontalExtentKey, (u64, u64))>>,
     chrome_frame: Option<tabs::Frame>,
     chrome_dirty: bool,
     /// Chrome sizes for the window's monitor; independent of editor zoom.
@@ -826,6 +914,7 @@ pub fn run_workspace_with_external_open(
                 redraw_requested: false,
                 settings_loaded: false,
                 body_pixels: Vec::new(),
+                horizontal_extent_cache: std::cell::Cell::new(None),
                 chrome_frame: None,
                 chrome_dirty: true,
                 ui: chrome::Metrics::default(),
@@ -1198,6 +1287,34 @@ impl App {
         (self.body_area().width.saturating_sub(self.ui.bar + GUTTER_COLS * cw) / cw) as u64
     }
 
+    fn cached_horizontal_extent(&self, columns: usize) -> (u64, u64) {
+        let columns = columns.clamp(1, 4096);
+        let tab_size = self.settings.editor.tab_size as usize;
+        if let Some(editor) = self.view.editor()
+            && self.view.line(0).is_some()
+        {
+            let key = HorizontalExtentKey {
+                active_id: self.view.active_id(),
+                revision: editor.document().revision(),
+                doc_len: editor.document().snapshot().len(),
+                line_count: self.view.line_count(),
+                top: self.view.top(),
+                rows: self.view.rows(),
+                columns,
+                tab_size,
+            };
+            if let Some((cached_key, cached)) = self.horizontal_extent_cache.get()
+                && cached_key == key
+            {
+                return cached;
+            }
+            let extent = horizontal_extent(&self.view, columns, tab_size);
+            self.horizontal_extent_cache.set(Some((key, extent)));
+            return extent;
+        }
+        horizontal_extent(&self.view, columns, tab_size)
+    }
+
     fn bars(&self) -> (scrollbar::Bar, scrollbar::Bar) {
         if self.view.hex_active() {
             return self.hex_bars();
@@ -1229,11 +1346,7 @@ impl App {
             );
         }
         // Keep a cell for the caret after the final glyph, including at EOF.
-        let (page, total) = horizontal_extent(
-            &self.view,
-            self.columns().saturating_sub(1) as usize,
-            self.settings.editor.tab_size as usize,
-        );
+        let (page, total) = self.cached_horizontal_extent(self.columns().saturating_sub(1) as usize);
         (
             scrollbar::Bar::sized(
                 0,
@@ -1404,7 +1517,7 @@ impl App {
                     .map_or(1, |row| row.source_coverage.end.saturating_sub(page.anchor.source_byte).max(1))
             });
         }
-        horizontal_extent(&self.view, self.columns() as usize, self.settings.editor.tab_size as usize).0
+        self.cached_horizontal_extent(self.columns() as usize).0
     }
 
     fn scroll_bar(&mut self, vertical: bool, offset: u64) {
@@ -2046,9 +2159,9 @@ impl App {
             return;
         }
         let line = self.view.line((row - self.view.top()) as usize).unwrap_or_default();
-        let cells = text::cells(line, self.columns() as usize, self.settings.editor.tab_size as usize);
-        let last_byte = cells.last().map_or(0, |cell| cell.bytes.end as u64);
-        let last_column = cells.last().map_or(0, |cell| cell.column + cell.width);
+        let (last_byte, last_column) =
+            kwil_view_model::grid::visible_end(line, self.columns() as usize, self.settings.editor.tab_size as usize);
+        let last_byte = last_byte as u64;
         let start = self.view.line_offset((row - self.view.top()) as usize);
         if byte < start
             || byte > start + last_byte
@@ -2410,6 +2523,7 @@ impl App {
             p.scroll = 0;
         }
         let mut damage = Vec::new();
+        let mut scrolled_body: Option<Rect> = None;
         #[cfg(feature = "frame-harness")]
         let mut copied = 0u64;
         let body_changed =
@@ -2454,6 +2568,7 @@ impl App {
                 body_pixels.copy_within(from * bw..(from + keep) * bw, to * bw);
                 let moved = Rect { x: 0, y: to, w: bw, h: keep };
                 tabs::composite(body_pixels, bw, pixels, w, body, moved);
+                scrolled_body = Some(tabs::translated(moved, body));
                 #[cfg(feature = "gpu")]
                 let cpu_scroll = !gpu_active;
                 #[cfg(not(feature = "gpu"))]
@@ -2483,7 +2598,6 @@ impl App {
                     );
                 } else {
                     draw_row(body_pixels, bw, font, &self.view, row, self.horizontal, &spans);
-                    search_ui::draw_marks(&self.search_panel, body_pixels, bw, font, &self.view, row);
                     search_ui::draw_marks(&self.search_panel, body_pixels, bw, font, &self.view, row);
                     draw_editor_marks(body_pixels, bw, font, &self.view, row, self.view.line_offset(row));
                 }
@@ -2891,6 +3005,7 @@ impl App {
                 gpu.present(gfx.window.clone(), pixels, (w, h), &damage, p.scroll, ch, tabs::rect(geometry.text));
             match presented {
                 gpu::Presented::Yes => {
+                    gfx.cpu_target_synced = false;
                     #[cfg(feature = "frame-harness")]
                     trace::presented(content_mark);
                     // Retrying an older pending DX12 frame returns Deferred;
@@ -2933,6 +3048,7 @@ impl App {
                     // The CPU remains the visible presenter during handback.
                     // Keep it current even if geometry/edits changed while GPU
                     // readiness or an older pending submission was deferred.
+                    gfx.cpu_target_synced = false;
                     damage.clear();
                     damage.push(Rect { x: 0, y: 0, w, h });
                     rects.clear();
@@ -2950,6 +3066,7 @@ impl App {
                     }
                     // CPU owns the untouched parent HWND. Repair the entire
                     // displayed image immediately, never wait for a later input.
+                    gfx.cpu_target_synced = false;
                     damage.clear();
                     damage.push(Rect { x: 0, y: 0, w, h });
                     rects.clear();
@@ -2963,6 +3080,7 @@ impl App {
         let macos_presented = if !rects.is_empty() {
             match gfx.macos_presenter.present(&gfx.window, pixels, (w, h), &damage) {
                 Ok(true) => {
+                    gfx.cpu_target_synced = false;
                     #[cfg(feature = "frame-harness")]
                     trace::presented(content_mark);
                     #[cfg(feature = "frame-harness")]
@@ -2980,6 +3098,7 @@ impl App {
                     }
                     // Retiring the native child exposes softbuffer's old image.
                     // Repair it immediately, and keep full presents thereafter.
+                    gfx.cpu_target_synced = false;
                     rects.clear();
                     if let Some(full) = (Rect { x: 0, y: 0, w, h }).to_softbuffer() {
                         rects.push(full);
@@ -2996,6 +3115,7 @@ impl App {
             let mut target = match gfx.surface.buffer_mut() {
                 Ok(target) => target,
                 Err(error) => {
+                    gfx.cpu_target_synced = false;
                     self.error = Some(GuiError::Unavailable(error.to_string()));
                     self.pending.full = true;
                     self.document.live.update = document_update;
@@ -3003,14 +3123,35 @@ impl App {
                 }
             };
             if target.len() != pixels.len() {
+                gfx.cpu_target_synced = false;
                 self.error = Some(GuiError::Unavailable("CPU surface resize failed".into()));
                 self.pending.full = true;
                 self.document.live.update = document_update;
                 return false;
             }
-            target.copy_from_slice(pixels);
+            if !p.full && target.age() == 1 && gfx.cpu_target_synced {
+                if let Some(moved) = scrolled_body {
+                    copy_rect_slice(&mut target, pixels, w, moved);
+                }
+                for rect in &rects {
+                    copy_rect_slice(
+                        &mut target,
+                        pixels,
+                        w,
+                        Rect {
+                            x: rect.x as usize,
+                            y: rect.y as usize,
+                            w: rect.width.get() as usize,
+                            h: rect.height.get() as usize,
+                        },
+                    );
+                }
+            } else {
+                target.copy_from_slice(pixels);
+            }
             match target.present_with_damage(&rects) {
                 Ok(()) => {
+                    gfx.cpu_target_synced = true;
                     #[cfg(feature = "frame-harness")]
                     trace::presented(content_mark);
                     #[cfg(all(feature = "frame-harness", not(target_os = "macos")))]
@@ -3029,12 +3170,15 @@ impl App {
                     );
                 }
                 Err(error) => {
+                    gfx.cpu_target_synced = false;
                     self.error = Some(GuiError::Unavailable(error.to_string()));
                     self.pending.full = true;
                     self.document.live.update = document_update;
                     return false;
                 }
             }
+        } else if scrolled_body.is_some() {
+            gfx.cpu_target_synced = false;
         }
         drop(document_update);
         self.document_frame_painted();
@@ -3077,43 +3221,62 @@ fn horizontal_extent(view: &View, columns: usize, tab_size: usize) -> (u64, u64)
     // Reading its suffix independently of the current window keeps the thumb
     // and right endpoint stable as the window approaches EOF.
     let columns = columns.clamp(1, 4096);
-    let limit = columns.saturating_mul(256).min(64 << 10);
+    let limit = columns.saturating_mul(256).min(64 * 1024);
     let snapshot = view.editor().map(|editor| editor.document().snapshot());
     let (mut maximum, mut page) = (0, columns as u64);
+    let mut tail_buf = Vec::new();
     for row in 0..view.rows() {
         let Some(line) = view.line(row) else { continue };
         let (end, visible) = if let Some((snapshot, range)) =
             snapshot.as_ref().zip(view.editor().and_then(|editor| editor.line_range(view.top() + row as u64).ok()))
         {
             let length = range.end - range.start;
-            let wanted = range.end.saturating_sub(limit as u64).max(range.start);
-            let context = wanted.saturating_sub(3).max(range.start);
-            // Only one bounded suffix is held at a time; neither the rest of
-            // this line nor any offscreen row is scanned or materialized.
-            let tail = (|| -> std::io::Result<Vec<u8>> {
-                let mut tail = Vec::with_capacity((range.end - context) as usize);
-                for chunk in snapshot.chunks(context..range.end)? {
-                    tail.extend_from_slice(&chunk.map_err(std::io::Error::other)?);
+            let fast_len = length.min(columns as u64 + 1) as usize;
+            let fast_start = range.end - fast_len as u64;
+            tail_buf.clear();
+            let fast_ok = (|| -> std::io::Result<()> {
+                for chunk in snapshot.chunks(fast_start..range.end)? {
+                    tail_buf.extend_from_slice(&chunk.map_err(std::io::Error::other)?);
                 }
-                Ok(tail)
-            })();
-            match tail {
-                Ok(tail) => {
-                    let mut first = (wanted - context) as usize;
-                    while kwil_view_model::grid::boundary(&tail, first) != first {
-                        first += 1;
+                Ok(())
+            })()
+            .is_ok();
+            let tail_offset = tail_buf.len().saturating_sub(columns);
+            if fast_ok
+                && tail_buf.len() == fast_len
+                && (tail_offset == 0 || tail_buf[tail_offset - 1] < 0x80)
+                && tail_buf[tail_offset..].iter().all(|&b| (32..127).contains(&b))
+            {
+                let end = length.saturating_sub(columns as u64);
+                (end, length.saturating_sub(end).max(1))
+            } else {
+                let wanted = range.end.saturating_sub(limit as u64).max(range.start);
+                let context = wanted.saturating_sub(3).max(range.start);
+                tail_buf.clear();
+                let tail_ok = (|| -> std::io::Result<()> {
+                    for chunk in snapshot.chunks(context..range.end)? {
+                        tail_buf.extend_from_slice(&chunk.map_err(std::io::Error::other)?);
                     }
-                    let end = context - range.start
-                        + first as u64
-                        + horizontal_suffix_start(&tail[first..], columns, tab_size) as u64;
-                    (end, length.saturating_sub(end).max(1))
+                    Ok(())
+                })();
+                match tail_ok {
+                    Ok(()) => {
+                        let mut first = (wanted - context) as usize;
+                        while kwil_view_model::grid::boundary(&tail_buf, first) != first {
+                            first += 1;
+                        }
+                        let end = context - range.start
+                            + first as u64
+                            + kwil_view_model::grid::suffix_start(&tail_buf[first..], columns, tab_size) as u64;
+                        (end, length.saturating_sub(end).max(1))
+                    }
+                    // A failed source read must not hide an already known range.
+                    Err(_) => (length.saturating_sub(1), 1),
                 }
-                // A failed source read must not hide an already known range.
-                Err(_) => (length.saturating_sub(1), 1),
             }
         } else {
             // Before the index is ready only the bounded loaded rows are known.
-            let end = horizontal_suffix_start(line, columns, tab_size) as u64;
+            let end = kwil_view_model::grid::suffix_start(line, columns, tab_size) as u64;
             (view.line_offset(row) + end, (line.len() as u64 - end).max(1))
         };
         if end > maximum || (end == maximum && visible < page) {
@@ -3124,24 +3287,41 @@ fn horizontal_extent(view: &View, columns: usize, tab_size: usize) -> (u64, u64)
     (page, maximum.saturating_add(page))
 }
 
-fn horizontal_suffix_start(bytes: &[u8], columns: usize, tab_size: usize) -> usize {
-    // Binary search only within a grid-sized suffix. Every candidate starts
-    // at a safe scalar boundary; the final fitting suffix reaches the end.
-    let (mut left, mut right) = (0, bytes.len());
-    while left < right {
-        let mid = left + (right - left) / 2;
-        let start = kwil_view_model::grid::boundary(bytes, mid);
-        let cells = text::cells(&bytes[start..], columns, tab_size);
-        if cells.last().map_or(0, |cell| cell.bytes.end) == bytes.len() - start {
-            right = start;
-        } else {
-            left = mid + 1;
-            while kwil_view_model::grid::boundary(bytes, left) != left {
-                left += 1;
+struct AsciiRow<'a> {
+    buf: &'a mut [u32],
+    stride: usize,
+    gutter: usize,
+    y: usize,
+    col: usize,
+    columns: usize,
+    bg: u32,
+}
+
+impl AsciiRow<'_> {
+    fn draw(&mut self, font: &mut Font, slice: &[u8], fg: u32) {
+        let (cw, ch, tab) = (font.cw, font.ch, font.tab_size().max(1));
+        for &b in slice {
+            if self.col >= self.columns {
+                break;
             }
+            if b == b'\t' {
+                self.col += tab - (self.col % tab);
+                continue;
+            }
+            if b != b' ' {
+                copy_tile(
+                    self.buf,
+                    self.stride,
+                    self.gutter + self.col * cw,
+                    self.y,
+                    cw,
+                    ch,
+                    font.tile(b, fg, self.bg),
+                );
+            }
+            self.col += 1;
         }
     }
-    left
 }
 
 fn draw_row(
@@ -3161,39 +3341,48 @@ fn draw_row(
     if let Some(text) = view.line(r) {
         let num = format!("{:>7}{}", view.line_number(r), if view.log_marked(view.line_number(r)) { '*' } else { ' ' });
         draw_text(buf, w, font, 0, y, num.as_bytes(), GUTTER_COLS, gutter_fg(), gutter_bg());
-        draw_text(buf, w, font, gutter, y, text, w.saturating_sub(gutter + BAR) / cw, fg(), bg());
-        if let Some(source) = view.line_source(r) {
-            let columns = w.saturating_sub(gutter + BAR) / cw;
+        let columns = w.saturating_sub(gutter + BAR) / cw;
+        let source = view.line_source(r);
+        let row_spans = source.as_ref().map_or(&[][..], |source| {
             let first = spans.partition_point(|span| span.range.end <= source.start as usize);
             let last = spans.partition_point(|span| span.range.start < source.end as usize);
-            let row_spans = &spans[first..last.max(first)];
+            &spans[first..last.max(first)]
+        });
+        if !font.shapes_ligatures(&text[..text.len().min(columns)])
+            && text.iter().take(columns).all(|&b| b == b'\t' || (32..127).contains(&b))
+        {
+            let normal_fg = fg();
+            let mut ascii = AsciiRow { buf, stride: w, gutter, y, col: 0, columns, bg: bg() };
             if row_spans.is_empty() {
+                ascii.draw(font, text, normal_fg);
                 return;
             }
-            // Draw whole ASCII coloured runs, never one String per cell.
-            if text.iter().take(columns).all(|byte| (32..127).contains(byte)) {
-                for span in row_spans {
-                    let start = span.range.start.saturating_sub(source.start as usize).min(text.len()).min(columns);
-                    let end = span.range.end.saturating_sub(source.start as usize).min(text.len()).min(columns);
-                    if start >= end {
-                        continue;
-                    }
-                    let x = gutter + start * cw;
-                    Canvas::new(buf, w).fill(Rect { x, y, w: (end - start) * cw, h: ch }, bg());
-                    draw_text(
-                        buf,
-                        w,
-                        font,
-                        x,
-                        y,
-                        &text[start..end],
-                        end - start,
-                        theme_ui::syntax_rgb(span.class),
-                        bg(),
-                    );
+            let base = source.unwrap().start as usize;
+            let mut pos = 0usize;
+            for span in row_spans {
+                let start = span.range.start.saturating_sub(base).min(text.len()).max(pos);
+                let end = span.range.end.saturating_sub(base).min(text.len());
+                if start > pos {
+                    ascii.draw(font, &text[pos..start], normal_fg);
+                    pos = start;
                 }
-                return;
+                if end > pos && ascii.col < columns {
+                    ascii.draw(font, &text[pos..end], theme_ui::syntax_rgb(span.class));
+                    pos = end;
+                }
+                if ascii.col >= columns || pos >= text.len() {
+                    break;
+                }
             }
+            if pos < text.len() && ascii.col < columns {
+                ascii.draw(font, &text[pos..], normal_fg);
+            }
+            return;
+        }
+        draw_text(buf, w, font, gutter, y, text, columns, fg(), bg());
+        if let Some(source) = source
+            && !row_spans.is_empty()
+        {
             let cells = text::cells(text, columns, font.tab_size());
             // The existing RTL renderer owns visual placement for the whole
             // paragraph; logical cell overlays must not disturb that ordering.
@@ -3227,24 +3416,32 @@ fn draw_editor_marks(buf: &mut [u32], w: usize, font: &Font, view: &View, row: u
         && !selections.is_empty()
     {
         let selection = theme_ui::rgb(&theme_ui::chrome(), kwil_core_commands::theme::UiRole::Selection);
-        for cell in text::cells(line, columns, font.tab_size()) {
+        let max_cols = columns.min(4096);
+        let limit = line.len().min(max_cols.saturating_mul(256).min(64 * 1024));
+        let slice = &line[..kwil_view_model::grid::boundary(line, limit)];
+        let max_y = ((row + 1) * font.ch).min(buf.len() / w.max(1));
+        kwil_view_model::grid::visit(slice, font.tab_size(), |_, cell_bytes, cell_col, cell_width| {
+            if cell_col + cell_width > max_cols {
+                return false;
+            }
             let source =
-                range.start + horizontal + cell.bytes.start as u64..range.start + horizontal + cell.bytes.end as u64;
-            if !selections.iter().any(|selection| selection.start < source.end && source.start < selection.end) {
-                continue;
-            }
-            let start = cell.column;
-            let end = (cell.column + cell.width).min(columns);
-            if end <= start {
-                continue;
-            }
-            for y in row * font.ch..(row + 1) * font.ch {
-                for x in gutter + start * font.cw..gutter + end * font.cw {
-                    let pixel = &mut buf[y * w + x];
-                    *pixel = crate::canvas::blend(*pixel, selection, 100);
+                range.start + horizontal + cell_bytes.start as u64..range.start + horizontal + cell_bytes.end as u64;
+            if selections.iter().any(|selection| selection.start < source.end && source.start < selection.end) {
+                let start = cell_col;
+                let end = (cell_col + cell_width).min(columns);
+                if end > start {
+                    let x0 = (gutter + start * font.cw).min(w);
+                    let x1 = (gutter + end * font.cw).min(w);
+                    for y in row * font.ch..max_y {
+                        for x in x0..x1 {
+                            let pixel = &mut buf[y * w + x];
+                            *pixel = crate::canvas::blend(*pixel, selection, 100);
+                        }
+                    }
                 }
             }
-        }
+            cell_col + cell_width < max_cols
+        });
     }
     for cursor in editor.cursors() {
         if let Ok((cursor_row, byte)) = editor.byte_position(cursor.head)
@@ -3252,15 +3449,37 @@ fn draw_editor_marks(buf: &mut [u32], w: usize, font: &Font, view: &View, row: u
             && byte >= horizontal
         {
             let line = view.line(row).unwrap_or_default();
-            let cells = text::cells(line, columns, font.tab_size());
             let local = byte - horizontal;
-            let column = hit::column_at(&cells, local.min(usize::MAX as u64) as usize);
+            let column = kwil_view_model::grid::column_of_byte(
+                line,
+                local.min(usize::MAX as u64) as usize,
+                columns,
+                font.tab_size(),
+            );
             if column >= columns {
                 continue;
             }
             Canvas::new(buf, w)
                 .fill(Rect { x: gutter + column * font.cw, y: row * font.ch, w: 2, h: font.ch }, status_fg());
         }
+    }
+}
+
+fn copy_rect_slice(dst: &mut [u32], src: &[u32], stride: usize, area: Rect) {
+    if stride == 0 || area.w == 0 || area.h == 0 {
+        return;
+    }
+    let height = dst.len().min(src.len()) / stride;
+    let x0 = area.x.min(stride);
+    let x1 = area.x.saturating_add(area.w).min(stride);
+    let y0 = area.y.min(height);
+    let y1 = area.y.saturating_add(area.h).min(height);
+    if x0 >= x1 || y0 >= y1 {
+        return;
+    }
+    for y in y0..y1 {
+        let row = y * stride;
+        dst[row + x0..row + x1].copy_from_slice(&src[row + x0..row + x1]);
     }
 }
 
@@ -3587,6 +3806,7 @@ impl ApplicationHandler<UserEvent> for App {
             surface,
             hwnd,
             pixels: vec![bg(); self.size.0 * self.size.1],
+            cpu_target_synced: false,
         });
         self.try_finish_startup(el);
     }
@@ -4772,6 +4992,7 @@ impl App {
         if let (Some(g), Some(w), Some(h)) = (&mut self.gfx, NonZeroU32::new(w as u32), NonZeroU32::new(h as u32)) {
             let _ = g.surface.resize(w, h);
             g.pixels.resize(self.size.0 * self.size.1, bg());
+            g.cpu_target_synced = false;
         }
     }
     #[cfg(feature = "gpu")]

@@ -4,7 +4,7 @@
 //! file, the visible line range and the status text, and reports what a
 //! change needs redrawn so the frontend can present only that.
 
-use kwil_core_text::TextFile;
+use kwil_core_text::{Snapshot, TextFile};
 use std::path::PathBuf;
 
 pub mod compare_session;
@@ -99,6 +99,14 @@ pub struct View {
     // Worker-decoded read-only first block; never interpreted as edit bytes.
     preview: Option<Vec<u8>>,
     log_marks: std::collections::BTreeSet<u64>,
+    cached_valid: bool,
+    cached_top: u64,
+    cached_rows: usize,
+    cached_first_byte: u64,
+    cached_byte_limit: usize,
+    cached_doc_len: u64,
+    cached_line_count: u64,
+    cached_doc_revision: u64,
 }
 
 impl View {
@@ -125,6 +133,14 @@ impl View {
             line_byte_limit: 16 << 10,
             preview: None,
             log_marks: Default::default(),
+            cached_valid: false,
+            cached_top: 0,
+            cached_rows: 0,
+            cached_first_byte: 0,
+            cached_byte_limit: 16 << 10,
+            cached_doc_len: 0,
+            cached_line_count: 0,
+            cached_doc_revision: 0,
         };
         if view.file.as_ref().is_some_and(|file| file.index().is_some()) {
             view.index_ready();
@@ -222,6 +238,7 @@ impl View {
         self.lines.clear();
         self.line_offsets.clear();
         self.line_sources.clear();
+        self.cached_valid = false;
         if policy == ViewBodyPolicy::LogicalLines {
             self.top = self.editor.as_ref().map_or(self.top, |editor| editor.top()).min(self.max_top());
             if let Some(editor) = &mut self.editor {
@@ -360,7 +377,9 @@ impl View {
         if let Some(editor) = &mut self.editor {
             editor.set_viewport(self.top, self.rows);
         }
-        self.reload();
+        if !self.scroll_incremental(d) {
+            self.reload();
+        }
         let mut damage = Damage { status: true, ..Damage::default() };
         if d.unsigned_abs() as usize >= self.rows {
             damage.full = true;
@@ -380,29 +399,196 @@ impl View {
         self.scroll(-(self.top as i64))
     }
 
+    fn load_editor_row(
+        &self,
+        snapshot: &Snapshot,
+        abs_line: u64,
+    ) -> std::io::Result<(u64, std::ops::Range<u64>, Vec<u8>)> {
+        let range = text::line(snapshot, abs_line)?;
+        let wanted = range.start.saturating_add(self.first_byte_column).min(range.end);
+        let context = wanted.saturating_sub(3).max(range.start);
+        let end = wanted.saturating_add(self.line_byte_limit as u64 + 4).min(range.end);
+        let bytes = text::read(snapshot, context..end, self.line_byte_limit as u64 + 7)?;
+        let start = grid::boundary(&bytes, (wanted - context) as usize);
+        let end = grid::boundary(&bytes, (start + self.line_byte_limit).min(bytes.len()));
+        Ok((
+            context - range.start + start as u64,
+            context + start as u64..context + end as u64,
+            bytes[start..end].to_vec(),
+        ))
+    }
+
+    fn record_editor_cache(&mut self, revision: u64, doc_len: u64, line_count: u64) {
+        self.cached_valid = true;
+        self.cached_top = self.top;
+        self.cached_rows = self.rows;
+        self.cached_first_byte = self.first_byte_column;
+        self.cached_byte_limit = self.line_byte_limit;
+        self.cached_doc_len = doc_len;
+        self.cached_line_count = line_count;
+        self.cached_doc_revision = revision;
+    }
+
+    fn scroll_incremental(&mut self, delta: i64) -> bool {
+        let shift = delta.unsigned_abs() as usize;
+        if shift == 0 || shift >= self.rows || !self.cached_valid || self.preview.is_some() {
+            return false;
+        }
+        let Some(editor) = &self.editor else {
+            return false;
+        };
+        if self.cached_top.checked_add_signed(delta) != Some(self.top)
+            || self.cached_rows != self.rows
+            || self.cached_first_byte != self.first_byte_column
+            || self.cached_byte_limit != self.line_byte_limit
+            || self.lines.len() != self.line_offsets.len()
+            || self.lines.len() != self.line_sources.len()
+        {
+            return false;
+        }
+        let snapshot = editor.document().snapshot();
+        let revision = editor.document().revision();
+        if snapshot.len() != self.cached_doc_len
+            || snapshot.line_count() != self.cached_line_count
+            || revision != self.cached_doc_revision
+        {
+            return false;
+        }
+        if delta > 0 {
+            if self.lines.len() != self.rows {
+                return false;
+            }
+            let exposed = (self.rows - shift..self.rows)
+                .take_while(|row| self.top + (*row as u64) < snapshot.line_count())
+                .map(|row| self.load_editor_row(&snapshot, self.top + row as u64))
+                .collect::<std::io::Result<Vec<_>>>();
+            match exposed {
+                Ok(loaded) => {
+                    self.lines.drain(0..shift);
+                    self.line_offsets.drain(0..shift);
+                    self.line_sources.drain(0..shift);
+                    for (offset, source, bytes) in loaded {
+                        self.line_offsets.push(offset);
+                        self.line_sources.push(source);
+                        self.lines.push(bytes);
+                    }
+                    self.cached_top = self.top;
+                    true
+                }
+                Err(error) => {
+                    self.cached_valid = false;
+                    self.notice = error.to_string();
+                    true
+                }
+            }
+        } else {
+            let exposed = (0..shift)
+                .take_while(|row| self.top + (*row as u64) < snapshot.line_count())
+                .map(|row| self.load_editor_row(&snapshot, self.top + row as u64))
+                .collect::<std::io::Result<Vec<_>>>();
+            match exposed {
+                Ok(loaded) => {
+                    let keep = self.rows - shift;
+                    self.lines.truncate(keep);
+                    self.line_offsets.truncate(keep);
+                    self.line_sources.truncate(keep);
+                    let mut new_offsets = Vec::with_capacity(loaded.len());
+                    let mut new_sources = Vec::with_capacity(loaded.len());
+                    let mut new_lines = Vec::with_capacity(loaded.len());
+                    for (offset, source, bytes) in loaded {
+                        new_offsets.push(offset);
+                        new_sources.push(source);
+                        new_lines.push(bytes);
+                    }
+                    self.line_offsets.splice(0..0, new_offsets);
+                    self.line_sources.splice(0..0, new_sources);
+                    self.lines.splice(0..0, new_lines);
+                    self.cached_top = self.top;
+                    true
+                }
+                Err(error) => {
+                    self.cached_valid = false;
+                    self.notice = error.to_string();
+                    true
+                }
+            }
+        }
+    }
+
+    fn refresh_single_row_edit(&mut self, damage: &Damage, old_top: u64) -> bool {
+        if self.body_policy != ViewBodyPolicy::LogicalLines
+            || damage.full
+            || damage.scroll != 0
+            || damage.rows.len() != 1
+            || old_top != self.top
+            || !self.cached_valid
+            || self.preview.is_some()
+        {
+            return false;
+        }
+        let Some(editor) = &self.editor else {
+            return false;
+        };
+        if self.cached_top != self.top
+            || self.cached_rows != self.rows
+            || self.cached_first_byte != self.first_byte_column
+            || self.cached_byte_limit != self.line_byte_limit
+            || self.lines.len() != self.line_offsets.len()
+            || self.lines.len() != self.line_sources.len()
+        {
+            return false;
+        }
+        let r = damage.rows[0];
+        let snapshot = editor.document().snapshot();
+        let line_count = snapshot.line_count();
+        let expected_visible = (line_count.saturating_sub(self.top) as usize).min(self.rows);
+        if line_count != self.cached_line_count || r >= self.lines.len() || self.lines.len() != expected_visible {
+            return false;
+        }
+        let old_r_line_start = self.line_sources[r].start.saturating_sub(self.line_offsets[r]);
+        let Ok(new_r_range) = text::line(&snapshot, self.top + r as u64) else {
+            return false;
+        };
+        if new_r_range.start != old_r_line_start {
+            return false;
+        }
+        let doc_delta = snapshot.len() as i128 - self.cached_doc_len as i128;
+        if r + 1 < self.lines.len() {
+            let old_next_start = self.line_sources[r + 1].start.saturating_sub(self.line_offsets[r + 1]);
+            let Ok(new_next_range) = text::line(&snapshot, self.top + (r + 1) as u64) else {
+                return false;
+            };
+            if new_next_range.start as i128 != old_next_start as i128 + doc_delta {
+                return false;
+            }
+        }
+        let Ok((offset, source, bytes)) = self.load_editor_row(&snapshot, self.top + r as u64) else {
+            return false;
+        };
+        self.line_offsets[r] = offset;
+        self.line_sources[r] = source;
+        self.lines[r] = bytes;
+        for next_source in &mut self.line_sources[r + 1..] {
+            next_source.start = (next_source.start as i128 + doc_delta) as u64;
+            next_source.end = (next_source.end as i128 + doc_delta) as u64;
+        }
+        self.cached_doc_len = snapshot.len();
+        self.cached_doc_revision = editor.document().revision();
+        true
+    }
+
     fn reload(&mut self) {
         if self.body_policy == ViewBodyPolicy::Prepared {
+            self.cached_valid = false;
             return;
         }
         if let Some(editor) = &self.editor {
             self.preview = None;
             let snapshot = editor.document().snapshot();
+            let revision = editor.document().revision();
             let result = (0..self.rows)
                 .take_while(|row| self.top + (*row as u64) < snapshot.line_count())
-                .map(|row| {
-                    let range = text::line(&snapshot, self.top + row as u64)?;
-                    let wanted = range.start.saturating_add(self.first_byte_column).min(range.end);
-                    let context = wanted.saturating_sub(3).max(range.start);
-                    let end = wanted.saturating_add(self.line_byte_limit as u64 + 4).min(range.end);
-                    let bytes = text::read(&snapshot, context..end, self.line_byte_limit as u64 + 7)?;
-                    let start = grid::boundary(&bytes, (wanted - context) as usize);
-                    let end = grid::boundary(&bytes, (start + self.line_byte_limit).min(bytes.len()));
-                    Ok((
-                        context - range.start + start as u64,
-                        context + start as u64..context + end as u64,
-                        bytes[start..end].to_vec(),
-                    ))
-                })
+                .map(|row| self.load_editor_row(&snapshot, self.top + row as u64))
                 .collect::<std::io::Result<Vec<_>>>();
             match result {
                 Ok(lines) => {
@@ -414,11 +600,16 @@ impl View {
                         self.line_sources.push(source);
                         self.lines.push(bytes);
                     }
+                    self.record_editor_cache(revision, snapshot.len(), snapshot.line_count());
                 }
-                Err(error) => self.notice = error.to_string(),
+                Err(error) => {
+                    self.cached_valid = false;
+                    self.notice = error.to_string();
+                }
             }
             return;
         }
+        self.cached_valid = false;
         self.line_sources.clear();
         if let Some(preview) = &self.preview {
             self.lines.clear();
@@ -488,6 +679,7 @@ impl View {
     }
 
     pub fn refresh_after_edit(&mut self, damage: Damage) -> Damage {
+        let old_top = self.top;
         if let Some(editor) = &self.editor {
             if self.body_policy == ViewBodyPolicy::LogicalLines {
                 self.top = editor.top();
@@ -495,7 +687,9 @@ impl View {
             self.path = editor.document.path.clone();
             self.file = editor.document.original.clone();
         }
-        if damage.full || damage.scroll != 0 || !damage.rows.is_empty() {
+        if (damage.full || damage.scroll != 0 || !damage.rows.is_empty())
+            && !self.refresh_single_row_edit(&damage, old_top)
+        {
             self.reload();
         }
         damage
@@ -690,6 +884,47 @@ mod viewer_tests {
         assert_eq!(v.scroll(5), Damage::default());
         v.scroll_to_start();
         assert_eq!(v.top(), 0);
+    }
+
+    #[test]
+    fn incremental_scroll_and_single_row_edit_match_full_reload() {
+        let mut v = view_with_lines("incremental", 40);
+        v.set_horizontal_window(2, 64 << 10);
+        let mut expected = view_with_lines("incremental-ref", 40);
+        expected.set_horizontal_window(2, 64 << 10);
+
+        for delta in [3i64, 4, -2, -3, 1, 20, -5] {
+            v.scroll(delta);
+            expected.scroll(delta);
+            expected.reload();
+            assert_eq!(v.lines, expected.lines);
+            assert_eq!(v.line_offsets, expected.line_offsets);
+            assert_eq!(v.line_sources, expected.line_sources);
+        }
+
+        // Single-row edit near top of viewport updates that row and shifts subsequent sources.
+        v.scroll_to_start();
+        let target_offset = v.line_sources[2].start;
+        let cursor_damage = v.editor_mut().unwrap().set_cursors(vec![Cursor::caret(target_offset)], 0).unwrap();
+        v.refresh_after_cursor(cursor_damage);
+        v.execute("edit.insert", &CommandArgs { text: Some("XYZ".into()), ..Default::default() }, 1).unwrap();
+
+        expected.scroll_to_start();
+        expected.editor_mut().unwrap().set_cursors(vec![Cursor::caret(target_offset)], 0).unwrap();
+        expected.execute("edit.insert", &CommandArgs { text: Some("XYZ".into()), ..Default::default() }, 1).unwrap();
+        expected.reload();
+
+        assert_eq!(v.lines, expected.lines);
+        assert_eq!(v.line_offsets, expected.line_offsets);
+        assert_eq!(v.line_sources, expected.line_sources);
+
+        // Multi-line edit falls back cleanly and stays identical to full reload.
+        v.execute("edit.insert", &CommandArgs { text: Some("A\nB".into()), ..Default::default() }, 1).unwrap();
+        expected.execute("edit.insert", &CommandArgs { text: Some("A\nB".into()), ..Default::default() }, 1).unwrap();
+        expected.reload();
+        assert_eq!(v.lines, expected.lines);
+        assert_eq!(v.line_offsets, expected.line_offsets);
+        assert_eq!(v.line_sources, expected.line_sources);
     }
 }
 

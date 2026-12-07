@@ -19,8 +19,71 @@ const CANDIDATES: &[(&str, u32, &str)] = &[
     ("/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf", 0, "Noto Sans Mono"),
 ];
 
+const CODE_LIGATURES: [&[u8; 2]; 9] = [b"->", b"=>", b"==", b"!=", b"<=", b">=", b"::", b"&&", b"||"];
+
+fn shape_code_pair(
+    context: &mut swash::shape::ShapeContext,
+    font: swash::FontRef<'_>,
+    px: f32,
+    pair: &str,
+    enabled: u16,
+) -> Vec<swash::GlyphId> {
+    use swash::shape::Direction;
+    use swash::text::{
+        Codepoint, Script,
+        cluster::{CharCluster, Parser, Token},
+    };
+    let mut shaper = context
+        .builder(font)
+        .script(Script::Latin)
+        .direction(Direction::LeftToRight)
+        .size(px)
+        .features([("liga", enabled), ("calt", enabled), ("dlig", enabled)])
+        .build();
+    let mut parser = Parser::new(
+        Script::Latin,
+        pair.char_indices().map(|(i, ch)| Token {
+            ch,
+            offset: i as u32,
+            len: ch.len_utf8() as u8,
+            info: ch.properties().into(),
+            data: 0,
+        }),
+    );
+    let mut cluster = CharCluster::new();
+    while parser.next(&mut cluster) {
+        cluster.map(|ch| font.charmap().map(ch));
+        shaper.add_cluster(&cluster);
+    }
+    let mut glyphs = Vec::with_capacity(2);
+    shaper.shape_with(|cluster| {
+        for g in cluster.glyphs {
+            glyphs.push(g.id);
+        }
+    });
+    glyphs
+}
+
+/// Probes whether the primary font face actually substitutes glyphs for each
+/// of `CODE_LIGATURES` when ligature features are enabled, so non-ligature
+/// monospace fonts (e.g. Consolas) stay on the ASCII fast path.
+fn probe_code_ligatures(font: swash::FontRef<'_>, px: f32) -> u16 {
+    let mut context = swash::shape::ShapeContext::new();
+    let mut mask = 0u16;
+    for (i, pair) in CODE_LIGATURES.iter().enumerate() {
+        let Ok(text) = std::str::from_utf8(*pair) else { continue };
+        let on = shape_code_pair(&mut context, font, px, text, 1);
+        let off = shape_code_pair(&mut context, font, px, text, 0);
+        if on != off {
+            mask |= 1u16.wrapping_shl(i as u32);
+        }
+    }
+    mask
+}
+
 pub struct Font {
     pub ligatures: bool,
+    ligature_mask: u16,
     pub cw: usize,
     pub ch: usize,
     family: String,
@@ -86,6 +149,7 @@ impl Font {
         if lm.glyph_count == 0 {
             return None;
         }
+        let ligature_mask = probe_code_ligatures(face.font(), px);
         let mut ascii = UiFont::at_pixels(face, px)?;
         let glyphs: Vec<_> = (b' '..=b'~').map(|c| ascii.glyphs.remove(&(c as char)).unwrap()).collect();
         let cw = glyphs[(b'M' - b' ') as usize].advance.round().max(1.0) as usize;
@@ -94,6 +158,7 @@ impl Font {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         Some(Font {
             ligatures: true,
+            ligature_mask,
             cw,
             ch,
             family: family.into(),
@@ -121,10 +186,15 @@ impl Font {
     }
 
     pub fn shapes_ligatures(&self, text: &[u8]) -> bool {
-        self.ligatures
-            && text
-                .windows(2)
-                .any(|pair| matches!(pair, b"->" | b"=>" | b"==" | b"!=" | b"<=" | b">=" | b"::" | b"&&" | b"||"))
+        if !self.ligatures || self.ligature_mask == 0 || text.len() < 2 {
+            return false;
+        }
+        text.windows(2).any(|pair| {
+            CODE_LIGATURES
+                .iter()
+                .enumerate()
+                .any(|(i, target)| (self.ligature_mask & 1u16.wrapping_shl(i as u32)) != 0 && pair == *target)
+        })
     }
 
     pub fn enable_unicode(&mut self, _family: String, ready: impl Fn(Tile, u64) + Send + 'static) {
@@ -1158,6 +1228,7 @@ mod tests {
             cw: 1,
             ch: 10,
             ligatures: true,
+            ligature_mask: u16::MAX,
             family: "monospace".into(),
             glyphs: vec![],
             baseline: 8,
@@ -1213,6 +1284,21 @@ mod tests {
         assert!(pending.rows.contains(&2));
         assert!(!pending.rows.contains(&5));
         assert_eq!(pending.scroll, 3);
+    }
+    #[test]
+    fn ligature_mask_gates_shaping_per_pair_and_consolas_stays_on_fast_path() {
+        let (mut font, _) = waiting_font(vec![]);
+        font.ligature_mask = 0;
+        assert!(!font.shapes_ligatures(b"a != b => c :: d"));
+        font.ligature_mask = 1u16.wrapping_shl(0); // only "->"
+        assert!(font.shapes_ligatures(b"fn f() -> i32"));
+        assert!(!font.shapes_ligatures(b"a != b => c :: d"));
+        if let Some(loaded) = Font::load(14.0)
+            && loaded.family == "Consolas"
+        {
+            assert_eq!(loaded.ligature_mask, 0);
+            assert!(!loaded.shapes_ligatures(b"a != b => c :: d -> e && f || g"));
+        }
     }
     #[test]
     fn queued_scroll_preserves_fixed_status_glyph_damage() {

@@ -117,10 +117,114 @@ pub fn cells(bytes: &[u8], columns: usize, tab_size: usize) -> Vec<Cell> {
     result
 }
 
+/// Returns whether all of `bytes` fits within `columns` grid cells, matching
+/// `cells(bytes, columns, tab_size)` without allocating per-cell strings.
+pub fn fits_in_columns(bytes: &[u8], columns: usize, tab_size: usize) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    let columns = columns.min(4096);
+    if columns == 0 {
+        return false;
+    }
+    let limit = bytes.len().min(columns.saturating_mul(256).min(64 * 1024));
+    let capped = &bytes[..boundary(bytes, limit)];
+    let mut last_end = 0;
+    visit(capped, tab_size, |_, range, column, width| {
+        if column + width > columns {
+            return false;
+        }
+        last_end = range.end;
+        column + width < columns
+    });
+    last_end == bytes.len()
+}
+
+/// Byte offset of the shortest-prefix suffix of `bytes` that still fits within
+/// `columns` grid cells, aligned to a valid UTF-8 boundary.
+pub fn suffix_start(bytes: &[u8], columns: usize, tab_size: usize) -> usize {
+    let columns = columns.min(4096);
+    if columns == 0 {
+        return bytes.len();
+    }
+    let tail_start = bytes.len().saturating_sub(columns);
+    if (tail_start == 0 || bytes[tail_start - 1] < 0x80) && bytes[tail_start..].iter().all(|&b| (32..127).contains(&b))
+    {
+        return tail_start;
+    }
+    let (mut left, mut right) = (0, bytes.len());
+    while left < right {
+        let mid = left + (right - left) / 2;
+        let start = boundary(bytes, mid);
+        if fits_in_columns(&bytes[start..], columns, tab_size) {
+            right = start;
+        } else {
+            left = mid + 1;
+            while boundary(bytes, left) != left {
+                left += 1;
+            }
+        }
+    }
+    left
+}
+
+/// Allocation-free grid column for source `byte` within `bytes` clipped to `columns`.
+pub fn column_of_byte(bytes: &[u8], byte: usize, columns: usize, tab_size: usize) -> usize {
+    let columns = columns.min(4096);
+    if columns == 0 || bytes.is_empty() {
+        return 0;
+    }
+    let n = bytes.len().min(columns);
+    let check_len = bytes.len().min(columns.saturating_add(1));
+    if bytes[..check_len].iter().all(|&b| (32..127).contains(&b)) {
+        return byte.min(n);
+    }
+    let limit = bytes.len().min(columns.saturating_mul(256).min(64 * 1024));
+    let capped = &bytes[..boundary(bytes, limit)];
+    let mut answer = None;
+    let mut last_col_end = 0;
+    visit(capped, tab_size, |_, range, column, width| {
+        if column + width > columns {
+            return false;
+        }
+        last_col_end = column + width;
+        if byte < range.end {
+            answer = Some(column);
+            return false;
+        }
+        column + width < columns
+    });
+    answer.unwrap_or(last_col_end)
+}
+
+/// Allocation-free `(last_byte_end, last_column_end)` of visible cells in `bytes`.
+pub fn visible_end(bytes: &[u8], columns: usize, tab_size: usize) -> (usize, usize) {
+    let columns = columns.min(4096);
+    if columns == 0 || bytes.is_empty() {
+        return (0, 0);
+    }
+    let n = bytes.len().min(columns);
+    let check_len = bytes.len().min(columns.saturating_add(1));
+    if bytes[..check_len].iter().all(|&b| (32..127).contains(&b)) {
+        return (n, n);
+    }
+    let limit = bytes.len().min(columns.saturating_mul(256).min(64 * 1024));
+    let capped = &bytes[..boundary(bytes, limit)];
+    let mut last = (0, 0);
+    visit(capped, tab_size, |_, range, column, width| {
+        if column + width > columns {
+            return false;
+        }
+        last = (range.end, column + width);
+        column + width < columns
+    });
+    last
+}
+
 /// Shared allocation-free traversal for drawing and model columns. Callers
 /// provide a bounded byte slice; false stops before visiting another cluster.
 /// None denotes one invalid original byte, displayed as a four-column escape.
-pub(crate) fn visit(
+pub fn visit(
     bytes: &[u8],
     tab_size: usize,
     mut visitor: impl FnMut(Option<&str>, std::ops::Range<usize>, usize, usize) -> bool,
@@ -202,5 +306,61 @@ mod tests {
         let c = cells(marks.as_bytes(), 3, 4);
         assert!(!c.is_empty());
         assert!(c.iter().map(|c| c.text.len()).sum::<usize>() <= 1024);
+    }
+    #[test]
+    fn zero_alloc_helpers_match_cells_across_ascii_tabs_unicode_and_invalid_bytes() {
+        let long_ascii = b"x".repeat(70_000);
+        let prepend_then_ascii = format!("\u{0600}{}", "a".repeat(20));
+        let keycap_tail = b"abc*\xef\xb8\x8f\xe2\x83\xa3";
+        let samples: &[&[u8]] = &[
+            b"",
+            b"hello world",
+            b"a\tb\tc\td",
+            "a界e\u{301}👩‍💻Z".as_bytes(),
+            b"A\xff\xc0\tZ",
+            prepend_then_ascii.as_bytes(),
+            keycap_tail,
+            &long_ascii,
+        ];
+        for &sample in samples {
+            for &cols in &[0usize, 1, 2, 4, 8, 20, 80] {
+                for &tab in &[2usize, 4] {
+                    let expected_cells = cells(sample, cols, tab);
+                    let expected_end = (
+                        expected_cells.last().map_or(0, |c| c.bytes.end),
+                        expected_cells.last().map_or(0, |c| c.column + c.width),
+                    );
+                    assert_eq!(visible_end(sample, cols, tab), expected_end);
+                    assert_eq!(fits_in_columns(sample, cols, tab), expected_end.0 == sample.len());
+                    for byte in [0, 1, 2, 3, 4, 5, 10, sample.len().saturating_sub(1), sample.len(), sample.len() + 5] {
+                        let expected_col = expected_cells
+                            .iter()
+                            .find(|c| byte < c.bytes.end)
+                            .map_or_else(|| expected_end.1, |c| c.column);
+                        assert_eq!(column_of_byte(sample, byte, cols, tab), expected_col);
+                    }
+                    if sample.len() <= 256 {
+                        let expected_suffix = {
+                            let (mut left, mut right) = (0, sample.len());
+                            while left < right {
+                                let mid = left + (right - left) / 2;
+                                let start = boundary(sample, mid);
+                                let c = cells(&sample[start..], cols, tab);
+                                if c.last().map_or(0, |cell| cell.bytes.end) == sample.len() - start {
+                                    right = start;
+                                } else {
+                                    left = mid + 1;
+                                    while boundary(sample, left) != left {
+                                        left += 1;
+                                    }
+                                }
+                            }
+                            left
+                        };
+                        assert_eq!(suffix_start(sample, cols, tab), expected_suffix);
+                    }
+                }
+            }
+        }
     }
 }
