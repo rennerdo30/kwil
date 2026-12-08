@@ -799,6 +799,16 @@ impl App {
                     }
                     return true;
                 }
+                // Copy or cut the focused field (all of it), never the editor's selection.
+                if matches!(call.id, "edit.copy" | "edit.cut") {
+                    let field = self.search_panel.field();
+                    let text = self.search_panel.text(field).0.to_owned();
+                    if self.copy_field_text(&text) && call.id == "edit.cut" {
+                        self.search_input(SearchInput::SelectAll);
+                        self.search_input(SearchInput::Backspace);
+                    }
+                    return true;
+                }
                 if self.dispatch_search_call(&call) {
                     return true;
                 }

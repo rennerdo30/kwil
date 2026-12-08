@@ -27,6 +27,8 @@ pub enum PaletteInput<'a> {
     Previous,
     Accept,
     Cancel,
+    /// Ctrl+X: the query is cut (after the caller copied it).
+    Clear,
 }
 
 pub struct PaletteSession {
@@ -147,6 +149,7 @@ impl PaletteSession {
         self.input_epoch = self.input_epoch.checked_add(1).expect("palette input identity exhausted");
         let request = match input {
             PaletteInput::Text(text) => self.model.insert(text)?,
+            PaletteInput::Clear => self.model.set_query("")?,
             PaletteInput::Backspace => self.model.backspace(),
             PaletteInput::Delete => self.model.delete_forward(),
             PaletteInput::Left => {
@@ -392,6 +395,17 @@ mod tests {
         session.input(PaletteInput::Cancel).unwrap();
         assert!(!session.worker_ready());
         assert!(!session.model().is_open());
+        finish(session);
+    }
+
+    #[test]
+    fn cut_clears_the_whole_query() {
+        let mut session = session();
+        session.open("readme").unwrap();
+        session.input(PaletteInput::Left).unwrap();
+        session.input(PaletteInput::Clear).unwrap();
+        assert_eq!(session.model().query(), "");
+        assert_eq!(session.model().cursor(), 0);
         finish(session);
     }
 

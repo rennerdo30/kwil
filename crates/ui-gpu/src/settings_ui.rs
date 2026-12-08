@@ -543,6 +543,10 @@ enum KeyRoute<'a> {
     Panel(PanelInput<'a>),
     Settings(SettingsInput<'a>),
     Paste,
+    /// Ctrl+C / Ctrl+Insert (false) or Ctrl+X (true): the focused text, all of it.
+    Copy {
+        cut: bool,
+    },
     OpenFile,
     AdoptExternal,
     Category(bool),
@@ -571,6 +575,12 @@ fn key_route<'a>(
     }
     if composing {
         return KeyRoute::Ignore;
+    }
+    match input::clip_shortcut(key, mods) {
+        Some(input::Clip::Copy) => return KeyRoute::Copy { cut: false },
+        Some(input::Clip::Cut) => return KeyRoute::Copy { cut: true },
+        Some(input::Clip::Paste) => return KeyRoute::Paste,
+        None => {}
     }
     let command = mods.control_key() || mods.super_key();
     if command && let Key::Character(key) = key {
@@ -2584,6 +2594,20 @@ impl App {
                     Err(error) => {
                         let damage = self.view.set_notice(format!("Settings paste: {error}"));
                         self.apply(damage);
+                    }
+                }
+            }
+            KeyRoute::Copy { cut } => {
+                let destination = host.panel();
+                let text = self.settings_panel.as_ref().and_then(SettingsSession::field_text).map(str::to_owned);
+                if let Some(text) = text
+                    && self.copy_field_text(&text)
+                    && cut
+                {
+                    if destination.is_some() {
+                        self.settings_panel_input(PanelInput::Clear);
+                    } else {
+                        self.settings_input(SettingsInput::Clear);
                     }
                 }
             }

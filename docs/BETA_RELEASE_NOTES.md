@@ -1,7 +1,7 @@
-# Kwil 0.1.0-beta.9
+# Kwil 0.1.0-beta.10
 
 An early beta for evaluation and feedback. This is not an RC or a claim that the
-full [v1 specification](https://github.com/rennerdo30/kwil/blob/v0.1.0-beta.9/docs/SPEC.md)
+full [v1 specification](https://github.com/rennerdo30/kwil/blob/v0.1.0-beta.10/docs/SPEC.md)
 is complete. Test with copies of important files.
 
 ## Downloads and installation
@@ -28,7 +28,20 @@ without independent signature verification. beta.2 copies update to
 this release by themselves; frozen beta.1 copies must be replaced manually. Stable download installers do not
 select betas.
 
-## Changes since beta.8
+## Changes since beta.9
+
+- **Copy, cut and paste in every one-line field.** Ctrl+C copies and Ctrl+X
+  cuts the text of the command palette, Go to Line, theme picker, Find and
+  Replace, log filter and timestamp, Settings and the Save As path. Before,
+  Ctrl+C showed "unavailable" in the palette and closed Find while copying the
+  editor's selection. Ctrl+Insert copies and Shift+Insert pastes, and the Save
+  As path accepts Ctrl+V. These fields have no partial selection, so copy and
+  cut take the whole text (KW-99).
+- **Busy clipboard:** when another program (such as the remote desktop
+  clipboard) holds the clipboard for a moment, copy and paste retry for up to
+  10 ms instead of failing.
+
+## Changes in beta.9
 
 - **Use Kwil from the command line (Windows):** the first-run page, Settings →
   Files, the palette ("Add Kwil to PATH") and `kwil --register-command-line`

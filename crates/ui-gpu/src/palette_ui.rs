@@ -13,6 +13,16 @@ pub(super) fn query_error(error: &kwil_core_commands::palette::QueryError) -> &'
     }
 }
 
+/// Largest clipboard text the save-as prompt reads (a Windows long path is
+/// at most 32,767 UTF-16 units, so at most about 96 KiB of UTF-8).
+const SAVE_PATH_PASTE_LIMIT: usize = 96 * 1024;
+
+/// A one-line field takes the first line of pasted text, without control
+/// characters (a copied path often ends in a newline or carries tabs).
+pub(super) fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or("").chars().filter(|c| !c.is_control()).collect()
+}
+
 pub(super) fn palette_blocks_copy(open: bool, displayed: bool) -> bool {
     open || displayed
 }
@@ -59,6 +69,7 @@ impl App {
         let mut action = None;
         let result = match input {
             PaletteInput::Text(text) => prompt.model.insert(text).map(|_| ()),
+            PaletteInput::Clear => prompt.model.set_query("").map(|_| ()),
             PaletteInput::Backspace => {
                 prompt.model.backspace();
                 Ok(())
@@ -446,6 +457,12 @@ impl App {
                         self.palette_input(input);
                     } else if call.id == "edit.paste" {
                         self.palette_paste();
+                    } else if matches!(call.id, "edit.copy" | "edit.cut") {
+                        // The query has no partial selection: copy or cut all of it.
+                        let query = self.palette_query();
+                        if self.copy_field_text(&query) && call.id == "edit.cut" {
+                            self.palette_input(PaletteInput::Clear);
+                        }
                     } else if call.id.starts_with("edit.") || call.id.starts_with("motion.") {
                         let damage =
                             self.view.set_notice("This editor shortcut is unavailable in the palette query".into());
@@ -481,6 +498,73 @@ impl App {
             self.palette_input(input);
         }
         true
+    }
+
+    /// The text in the open palette's query line (themes, Go to Line or
+    /// the command/file palette).
+    fn palette_query(&self) -> String {
+        if self.themes.is_open() {
+            return self.themes.query().to_owned();
+        }
+        if let Some(prompt) = &self.goto {
+            return prompt.model.query().to_owned();
+        }
+        self.palette.as_ref().map(|palette| palette.model().query().to_owned()).unwrap_or_default()
+    }
+
+    /// Ctrl+C / Ctrl+X in a one-line field: puts `text` on the system
+    /// clipboard. True when it was copied; an empty field copies nothing,
+    /// and a failure is shown as a notice.
+    pub(super) fn copy_field_text(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        use kwil_view_model::Clipboard;
+        let hwnd = self.gfx.as_ref().map_or(0, |gfx| gfx.hwnd);
+        let result = kwil_view_model::ClipboardData::text(text.as_bytes())
+            .and_then(|data| clipboard::SystemClipboard(hwnd).set(data));
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                let damage = self.view.set_notice(error.to_string());
+                self.apply(damage);
+                false
+            }
+        }
+    }
+
+    /// Clipboard shortcuts in the save-as path prompt: copy or cut the whole
+    /// path, or paste the first line of the clipboard at its end.
+    pub(super) fn save_path_clipboard(&mut self, clip: Option<input::Clip>) {
+        let Some(path) = self.save_path.clone() else { return };
+        match clip {
+            Some(input::Clip::Copy) => {
+                self.copy_field_text(&path);
+            }
+            Some(input::Clip::Cut) => {
+                if self.copy_field_text(&path)
+                    && let Some(path) = &mut self.save_path
+                {
+                    path.clear();
+                }
+            }
+            Some(input::Clip::Paste) => {
+                let hwnd = self.gfx.as_ref().map_or(0, |gfx| gfx.hwnd);
+                match clipboard::SystemClipboard(hwnd).get_text(SAVE_PATH_PASTE_LIMIT) {
+                    Ok(Some(text)) => {
+                        if let Some(path) = &mut self.save_path {
+                            path.push_str(&first_line(&text));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let damage = self.view.set_notice(format!("Cannot paste the path: {error}"));
+                        self.apply(damage);
+                    }
+                }
+            }
+            None => {}
+        }
     }
 
     fn palette_paste(&mut self) {
@@ -534,6 +618,12 @@ mod tests {
         }
         assert!(model_vim_command("mode.insert"));
         assert!(model_vim_command("motion.wordForward"));
+    }
+    #[test]
+    fn a_pasted_path_keeps_only_its_first_line() {
+        assert_eq!(first_line("C:\\work\\a.txt\r\nignored"), "C:\\work\\a.txt");
+        assert_eq!(first_line("C:\\a\tb.txt"), "C:\\ab.txt");
+        assert_eq!(first_line(""), "");
     }
     #[test]
     fn dismissed_overlay_blocks_scroll_copy_until_restored() {

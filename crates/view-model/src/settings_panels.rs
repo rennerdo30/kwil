@@ -47,7 +47,12 @@ pub enum PanelInput<'a> {
     Accept,
     Cancel,
     Capture(KeyChord),
-    ReviewPage { index: usize, pages: usize },
+    ReviewPage {
+        index: usize,
+        pages: usize,
+    },
+    /// Ctrl+X: empties the focused text (after the caller copied it).
+    Clear,
 }
 
 /// Constructed only after a completed edit or explicit conflict confirmation.
@@ -267,6 +272,10 @@ impl Text {
                 self.cursor += s.len();
                 self.align();
             }
+            PanelInput::Clear => {
+                self.value.clear();
+                self.cursor = 0;
+            }
             PanelInput::Left => self.cursor = left(),
             PanelInput::Right => self.cursor = right(),
             PanelInput::Home => self.cursor = 0,
@@ -336,6 +345,16 @@ impl SettingsPanelController {
     }
     pub fn query(&self) -> &str {
         &self.query.value
+    }
+    /// The text being typed: the focused column of an entry edit, or the
+    /// filter. None while capturing keys or confirming.
+    pub fn focused_text(&self) -> Option<&str> {
+        match &self.state {
+            State::Browse => Some(&self.query.value),
+            State::Edit(edit) if edit.column == EditColumn::Key => Some(&edit.key.value),
+            State::Edit(edit) => Some(&edit.value.value),
+            State::Capture { .. } | State::Confirm(..) => None,
+        }
     }
     /// Byte offset at a grapheme boundary in `query()`.
     pub fn query_cursor(&self) -> usize {
@@ -852,6 +871,32 @@ mod tests {
         assert_eq!(decode_args("*.rs\r\n*.toml").unwrap(), ["*.rs", "*.toml"]);
         let values = vec!["literal\r".into(), "line\nbreak".into(), "C:\\tools".into(), String::new()];
         assert_eq!(decode_args(&encode_args(&values).replace('\n', "\r\n")).unwrap(), values);
+    }
+
+    #[test]
+    fn copy_reads_and_cut_clears_the_focused_panel_text() {
+        let doc = SettingsDocument::parse("").unwrap();
+        let mut types = SettingsPanelController::new(SettingsPanel::FileTypes, &doc).unwrap();
+        press(&mut types, &doc, PanelInput::Text("no row matches"));
+        assert_eq!(types.focused_text(), Some("no row matches"));
+        press(&mut types, &doc, PanelInput::Clear);
+        assert_eq!(types.focused_text(), Some(""));
+        press(&mut types, &doc, PanelInput::Text("no row matches"));
+        press(&mut types, &doc, PanelInput::Accept); // the Add row starts at its key
+        press(&mut types, &doc, PanelInput::Text("kw"));
+        assert_eq!(types.focused_text(), Some("kw"));
+        press(&mut types, &doc, PanelInput::Accept);
+        press(&mut types, &doc, PanelInput::Text("rust"));
+        assert_eq!(types.focused_text(), Some("rust"));
+        press(&mut types, &doc, PanelInput::Clear);
+        assert_eq!(types.focused_text(), Some(""));
+        press(&mut types, &doc, PanelInput::Previous);
+        assert_eq!(types.focused_text(), Some("kw"), "Clear touched only the focused column");
+
+        let mut keymap = SettingsPanelController::new(SettingsPanel::Keymap, &doc).unwrap();
+        press(&mut keymap, &doc, PanelInput::Accept);
+        assert!(keymap.is_capturing());
+        assert_eq!(keymap.focused_text(), None, "a key capture has no text to copy");
     }
 
     #[test]

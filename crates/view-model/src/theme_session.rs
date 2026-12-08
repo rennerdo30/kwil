@@ -272,6 +272,11 @@ impl ThemeHost {
             }
             PaletteInput::Home => self.cursor = 0,
             PaletteInput::End => self.cursor = self.query.len(),
+            PaletteInput::Clear => {
+                self.query.clear();
+                self.cursor = 0;
+                self.row = 0;
+            }
             PaletteInput::Accept => {
                 if self.import {
                     let path = PathBuf::from(self.query.trim().trim_matches('"'));
