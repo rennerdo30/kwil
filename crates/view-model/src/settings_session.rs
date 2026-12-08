@@ -65,6 +65,8 @@ pub enum SettingsInput<'a> {
     Search,
     Reset,
     Save,
+    /// Ctrl+X: empties the focused text (after the caller copied it).
+    Clear,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -253,6 +255,10 @@ impl TextInput {
     fn edit(&mut self, input: SettingsInput<'_>) -> Result<(), String> {
         match input {
             SettingsInput::Text(text) => self.insert(text)?,
+            SettingsInput::Clear => {
+                self.text.clear();
+                self.cursor = 0;
+            }
             SettingsInput::Left => self.cursor = self.left(),
             SettingsInput::Right => self.cursor = self.right(),
             SettingsInput::Home => self.cursor = 0,
@@ -525,6 +531,15 @@ impl SettingsSession {
     pub fn input_text(&self) -> &str {
         &self.active_input().text
     }
+    /// The text Ctrl+C copies: the focused panel field, the value being
+    /// edited, or the search text. None while a panel captures keys or
+    /// asks for confirmation.
+    pub fn field_text(&self) -> Option<&str> {
+        match &self.panel {
+            Some(panel) => panel.focused_text(),
+            None => Some(self.input_text()),
+        }
+    }
     /// Byte offset at a full-string extended-grapheme boundary.
     pub fn input_cursor(&self) -> usize {
         self.active_input().cursor
@@ -698,6 +713,7 @@ impl SettingsSession {
         if self.panel.is_some() {
             let panel_input = match input {
                 SettingsInput::Text(s) => Some(PanelInput::Text(s)),
+                SettingsInput::Clear => Some(PanelInput::Clear),
                 SettingsInput::Backspace => Some(PanelInput::Backspace),
                 SettingsInput::Delete => Some(PanelInput::Delete),
                 SettingsInput::Left => Some(PanelInput::Left),
@@ -1706,6 +1722,10 @@ mod tests {
         let (mut session, requests) = fixture(None);
         session.set_category(Some(Category::Editor));
         session.input(SettingsInput::Search).unwrap();
+        session.input(SettingsInput::Text("indent width")).unwrap();
+        assert_eq!(session.field_text(), Some("indent width"));
+        session.input(SettingsInput::Clear).unwrap();
+        assert_eq!(session.search_text(), "");
         session.input(SettingsInput::Text("indent width")).unwrap();
         assert_eq!(session.selected_row().unwrap().spec.id, "editor.tab_size");
         assert_eq!(session.selected(), 0);

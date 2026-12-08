@@ -54,6 +54,7 @@
 //! Original GoTo's existing bounded source reads remain ROOT's admission gate.
 use super::*;
 use crate::canvas::Canvas;
+use crate::input::{Clip, clip_shortcut};
 use chrome::Metrics;
 use desktop::{Colors, Field, Hits, Icon, Paint, Sizes, Style, Surface, inset};
 use kwil_core_commands::theme::Theme;
@@ -1295,6 +1296,7 @@ impl App {
         if self.composing {
             return true;
         }
+        let shortcut = clip_shortcut(&event.logical_key, self.mods);
         match &event.logical_key {
             Key::Named(NamedKey::Tab) => {
                 self.logs_cancel_input();
@@ -1359,12 +1361,7 @@ impl App {
                 self.logs.move_viewport(top, horizontal);
                 self.sync_logs();
             }
-            Key::Character(c)
-                if ctrl
-                    && !self.mods.alt_key()
-                    && c.eq_ignore_ascii_case("c")
-                    && self.logs.focus == Target::Results =>
-            {
+            _ if shortcut == Some(Clip::Copy) && self.logs.focus == Target::Results => {
                 // Copy worker bytes with their original range, never displayed
                 // escape glyphs or a stale hidden-editor selection.
                 if let Some(row) = self.logs.projection_rows(Source::capture(&self.view)).get(self.logs.selected) {
@@ -1399,7 +1396,21 @@ impl App {
                     self.logs.bump();
                 }
             }
-            Key::Character(c) if ctrl && !self.mods.alt_key() && c.eq_ignore_ascii_case("v") => {
+            // A field has no partial selection: copy or cut all of it.
+            _ if matches!(shortcut, Some(Clip::Copy | Clip::Cut)) => {
+                if let Some(field) = self.logs.field() {
+                    let text = self.logs.edit(field).text.clone();
+                    if self.copy_field_text(&text) && shortcut == Some(Clip::Cut) {
+                        let edit = self.logs.edit(field);
+                        edit.all = true;
+                        if edit.key(NamedKey::Backspace) {
+                            self.logs.changed();
+                        }
+                    }
+                    self.logs.bump();
+                }
+            }
+            _ if shortcut == Some(Clip::Paste) => {
                 if self.logs.field().is_some() {
                     let hwnd = self.gfx.as_ref().map_or(0, |gfx| gfx.hwnd);
                     match clipboard::SystemClipboard(hwnd).get_text(INPUT_BYTES) {

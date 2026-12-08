@@ -7,6 +7,34 @@ pub enum Action {
     Text(String),
 }
 
+/// A clipboard shortcut in a one-line field.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clip {
+    Copy,
+    Cut,
+    Paste,
+}
+
+/// Ctrl+C / Ctrl+Insert copy, Ctrl+X cuts, Ctrl+V / Shift+Insert paste
+/// (Cmd for Ctrl on macOS). Alt combinations are text (AltGr), not shortcuts.
+pub fn clip_shortcut(key: &Key, mods: ModifiersState) -> Option<Clip> {
+    let ctrl = mods.control_key() || mods.super_key();
+    if mods.alt_key() {
+        return None;
+    }
+    match key {
+        Key::Named(NamedKey::Insert) if ctrl && !mods.shift_key() => Some(Clip::Copy),
+        Key::Named(NamedKey::Insert) if mods.shift_key() && !ctrl => Some(Clip::Paste),
+        Key::Character(c) if ctrl && !mods.shift_key() => match c.to_ascii_lowercase().as_str() {
+            "c" => Some(Clip::Copy),
+            "x" => Some(Clip::Cut),
+            "v" => Some(Clip::Paste),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub fn commit(text: String, path: &mut Option<String>, insert_mode: bool) -> Option<Action> {
     if let Some(path) = path {
         path.push_str(&text);
@@ -210,5 +238,21 @@ mod tests {
             translate(&Key::Named(NamedKey::ArrowDown), None, ModifiersState::SHIFT, false),
             Some(Action::Command("motion.down"))
         );
+    }
+    #[test]
+    fn field_clipboard_shortcuts() {
+        let ctrl = ModifiersState::CONTROL;
+        let shift = ModifiersState::SHIFT;
+        let insert = Key::Named(NamedKey::Insert);
+        assert_eq!(clip_shortcut(&Key::Character("c".into()), ctrl), Some(Clip::Copy));
+        assert_eq!(clip_shortcut(&Key::Character("X".into()), ctrl), Some(Clip::Cut));
+        assert_eq!(clip_shortcut(&Key::Character("v".into()), ctrl), Some(Clip::Paste));
+        assert_eq!(clip_shortcut(&insert, ctrl), Some(Clip::Copy));
+        assert_eq!(clip_shortcut(&insert, shift), Some(Clip::Paste));
+        assert_eq!(clip_shortcut(&insert, ModifiersState::empty()), None);
+        // AltGr text and Ctrl+Shift chords are not clipboard shortcuts.
+        assert_eq!(clip_shortcut(&Key::Character("c".into()), ctrl | ModifiersState::ALT), None);
+        assert_eq!(clip_shortcut(&Key::Character("v".into()), ctrl | shift), None);
+        assert_eq!(clip_shortcut(&Key::Character("v".into()), ModifiersState::empty()), None);
     }
 }

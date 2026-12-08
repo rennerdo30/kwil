@@ -15,6 +15,37 @@ pub enum Context {
 #[cfg(test)]
 mod selection_dispatch_tests {
     use super::*;
+
+    /// One-line fields (palette, Find) copy, cut and paste through these.
+    #[test]
+    fn every_preset_binds_field_clipboard_chords_in_the_palette() {
+        use crate::vim::VimResult;
+        for preset in [Preset::VsCode, Preset::NotepadPlusPlus, Preset::Vim] {
+            let mut keys = KeymapEngine::new(preset, &[]).unwrap();
+            for (chord, id) in [
+                ("ctrl+c", "edit.copy"),
+                ("ctrl+x", "edit.cut"),
+                ("ctrl+v", "edit.paste"),
+                ("shift+insert", "edit.paste"),
+            ] {
+                keys.set_context(Context::Palette);
+                assert!(
+                    matches!(keys.feed(chord.parse().unwrap()), VimResult::Command(call) if call.id == id),
+                    "{preset:?}: {chord} must run {id} in the palette"
+                );
+            }
+        }
+        for preset in [Preset::VsCode, Preset::NotepadPlusPlus] {
+            let mut keys = KeymapEngine::new(preset, &[]).unwrap();
+            for (chord, id) in [("ctrl+insert", "edit.copy"), ("shift+insert", "edit.paste")] {
+                keys.set_context(Context::Editor);
+                assert!(
+                    matches!(keys.feed(chord.parse().unwrap()), VimResult::Command(call) if call.id == id),
+                    "{preset:?}: {chord} must run {id} in the editor"
+                );
+            }
+        }
+    }
     #[test]
     fn exact_shift_shortcuts_win_before_selection_fallback() {
         let mut keys = KeymapEngine::new(Preset::NotepadPlusPlus, &[]).unwrap();

@@ -1865,7 +1865,9 @@ impl App {
                 self.prompt_step(matches!(ev.logical_key, Key::Named(NamedKey::ArrowUp)));
                 return;
             }
+            let clip = input::clip_shortcut(&ev.logical_key, self.mods);
             match &ev.logical_key {
+                _ if clip.is_some() => self.save_path_clipboard(clip),
                 Key::Named(NamedKey::Escape) => {
                     file_prompt::cancel(&mut self.view);
                     self.sync_file_ui();

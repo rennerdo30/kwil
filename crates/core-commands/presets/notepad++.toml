@@ -252,6 +252,22 @@ context = "palette"
 keys = "cmd+v"
 command = "edit.paste"
 context = "palette"
+[[bindings]]
+keys = "ctrl+x"
+command = "edit.cut"
+context = "palette"
+[[bindings]]
+keys = "shift+insert"
+command = "edit.paste"
+context = "palette"
+# The Windows edit-control chords beside Ctrl+C / Ctrl+V.
+[[bindings]]
+keys = "ctrl+insert"
+command = "edit.copy"
+[[bindings]]
+keys = "shift+insert"
+command = "edit.paste"
+context = "editor"
 
 # GUI Find / Go to Line use explicit chords; Cmd remains distinct from Ctrl.
 [[bindings]]

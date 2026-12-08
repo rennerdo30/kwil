@@ -4,6 +4,38 @@ use std::io;
 pub struct SystemClipboard(pub isize);
 #[cfg(windows)]
 const LIMIT: usize = 16 << 20;
+/// How long a busy clipboard is retried. Other programs (the remote
+/// desktop clipboard sync, clipboard managers) open it for a moment after
+/// every change; the UI thread waits at most this long, then reports it.
+#[cfg(windows)]
+const OPEN_BUDGET: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// `OpenClipboard`, retried until [`OPEN_BUDGET`] runs out.
+#[cfg(windows)]
+fn open_clipboard(owner: isize) -> io::Result<()> {
+    retry_within(OPEN_BUDGET, || {
+        // SAFETY: plain Win32 call; callers close the clipboard on success.
+        unsafe { windows_sys::Win32::System::DataExchange::OpenClipboard(owner as _) != 0 }
+    })
+    .then_some(())
+    .ok_or_else(io::Error::last_os_error)
+}
+
+/// Calls `attempt` until it succeeds or `budget` has passed (always at
+/// least once), yielding the thread between attempts.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn retry_within(budget: std::time::Duration, mut attempt: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    loop {
+        if attempt() {
+            return true;
+        }
+        if start.elapsed() >= budget {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+}
 
 #[cfg(windows)]
 impl Clipboard for SystemClipboard {
@@ -29,9 +61,7 @@ impl Clipboard for SystemClipboard {
                 Foundation::GlobalFree,
                 System::{DataExchange::*, Memory::*},
             };
-            if OpenClipboard(self.0 as _) == 0 {
-                return Err(io::Error::last_os_error());
-            }
+            open_clipboard(self.0)?;
             struct Close;
             impl Drop for Close {
                 fn drop(&mut self) {
@@ -72,9 +102,7 @@ impl SystemClipboard {
     pub(super) fn get_text(&mut self, limit: usize) -> io::Result<Option<String>> {
         unsafe {
             use windows_sys::Win32::System::{DataExchange::*, Memory::*};
-            if OpenClipboard(self.0 as _) == 0 {
-                return Err(io::Error::last_os_error());
-            }
+            open_clipboard(self.0)?;
             struct Close;
             impl Drop for Close {
                 fn drop(&mut self) {
@@ -128,5 +156,33 @@ impl Clipboard for SystemClipboard {
     fn get(&mut self) -> io::Result<Option<ClipboardData>> {
         let _ = self.0;
         Err(io::Error::other("System clipboard unavailable on this backend"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::retry_within;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_busy_clipboard_is_retried_until_it_opens() {
+        let mut tries = 0;
+        assert!(retry_within(Duration::from_secs(5), || {
+            tries += 1;
+            tries == 3
+        }));
+        assert_eq!(tries, 3);
+    }
+
+    #[test]
+    fn a_clipboard_that_stays_busy_gives_up_within_the_budget() {
+        let start = Instant::now();
+        let mut tries = 0;
+        assert!(!retry_within(Duration::from_millis(10), || {
+            tries += 1;
+            false
+        }));
+        assert!(tries >= 1);
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 }
