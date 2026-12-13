@@ -4,9 +4,10 @@ name: Release
 # Only the owner publishes it (docs/RELEASING.md); once published, installed
 # copies pick it up through auto-update (crates/update).
 #
-# Assets: Windows setup + zip, macOS/Linux tar.gz + zip (people/launcher), the bare
-# kwil-<target>[.exe|.com] binaries (for the updater; keep these names),
-# THIRD-PARTY-NOTICES.txt and SHA256SUMS over all of them.
+# Assets: Windows setup + zip, macOS .dmg/.pkg/.zip (.app bundle) + .tar.gz,
+# Linux tar.gz + zip, the bare kwil-<target>[.exe|.com] binaries (for the
+# Windows/Linux/CLI updater; keep these names), THIRD-PARTY-NOTICES.txt and
+# SHA256SUMS over all of them.
 
 on:
   push:
@@ -155,9 +156,12 @@ jobs:
           cp LICENSE "pkg/$name/LICENSE.txt"
           cp notices/THIRD-PARTY-NOTICES.txt "pkg/$name/"
           tar -C pkg -czf "dist/$name.tar.gz" "$name"
-          (cd pkg && zip -X -r "../dist/$name.zip" "$name")
-          # Require the executable's Unix mode in the archive, not just on disk.
-          zipinfo -l "dist/$name.zip" "$name/kwil" | grep -E '^-rwxr-xr-x[[:space:]]'
+          # macOS app-bundle .zip/.dmg/.pkg are built in macos-packages; Linux ships flat .zip here.
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            (cd pkg && zip -X -r "../dist/$name.zip" "$name")
+            # Require the executable's Unix mode in the archive, not just on disk.
+            zipinfo -l "dist/$name.zip" "$name/kwil" | grep -E '^-rwxr-xr-x[[:space:]]'
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: kwil-${{ matrix.target }}
@@ -196,8 +200,56 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  macos-packages:
+    needs: [build, notices]
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      KWIL_NO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: kwil-*-apple-darwin
+          path: bin
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: notices
+          path: notices
+      - name: Build and verify macOS .app, .zip, .dmg and .pkg (arm64 and x64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist
+          for pair in aarch64-apple-darwin:arm64 x86_64-apple-darwin:x64; do
+            target="${pair%:*}"
+            arch="${pair#*:}"
+            chmod 755 "bin/kwil-$target"
+            python3 scripts/package-macos.py \
+              --config installer/macos.json \
+              --binary "bin/kwil-$target" \
+              --version "$version" \
+              --arch "$arch" \
+              --formats app,zip,dmg,pkg \
+              --notices notices/THIRD-PARTY-NOTICES.txt \
+              --output "out/$arch"
+            python3 scripts/test-macos-installer.py \
+              --config installer/macos.json \
+              --dist "out/$arch" \
+              --version "$version" \
+              --arch "$arch"
+            cp "out/$arch"/kwil-*.zip "out/$arch"/kwil-*.dmg "out/$arch"/kwil-*.pkg dist/
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-packages
+          path: dist/*
+          if-no-files-found: error
+
   draft-release:
-    needs: [build, windows-packages]
+    needs: [build, windows-packages, macos-packages]
     runs-on: ubuntu-latest
     permissions:
       contents: write

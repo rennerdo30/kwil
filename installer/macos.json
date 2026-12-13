@@ -1,0 +1,49 @@
+{
+  "app_name": "Kwil",
+  "display_name": "Kwil",
+  "binary_name": "kwil",
+  "archive_prefix": "kwil",
+  "bundle_id": "dev.renner.kwil",
+  "min_macos": "14.0",
+  "category": "public.app-category.developer-tools",
+  "cargo_package": "kwil",
+  "version_args": ["--version"],
+  "version_output_template": "kwil {version}",
+  "checksum_file": "SHA256SUMS",
+  "formats": ["app", "zip", "dmg", "pkg"],
+  "icon": {
+    "name": "Kwil",
+    "png": "assets/logo/kwil-icon-1024.png"
+  },
+  "licenses": {
+    "files": ["LICENSE"],
+    "about_template": "about.hbs",
+    "extra_notices": ["crates/core-syntax/LICENSES.txt"]
+  },
+  "info_plist": {
+    "NSHighResolutionCapable": true,
+    "NSSupportsAutomaticGraphicsSwitching": true,
+    "CFBundleDocumentTypes": [
+      {
+        "CFBundleTypeName": "Plain Text Document",
+        "CFBundleTypeRole": "Editor",
+        "LSHandlerRank": "Alternate",
+        "LSItemContentTypes": [
+          "public.plain-text",
+          "public.source-code",
+          "public.data"
+        ]
+      }
+    ]
+  },
+  "dmg": {
+    "volume_name": "{app_name} {version}",
+    "include_license": true
+  },
+  "pkg": {
+    "identifier": "dev.renner.kwil.pkg",
+    "install_location": "/Applications",
+    "allow_current_user_home": true,
+    "allow_local_system": true
+  }
+}

@@ -40,9 +40,15 @@ endpoint; a repository with no published stable release is up to date.
 
 Downloads are verified against `SHA256SUMS`. Windows replaces the matching
 `kwil.exe`/`kwil.com` pair transactionally, with verified backups and interrupted
-update recovery. Other platforms replace their executable. The running editor
-keeps running; restart to use the new version. Updating does not edit documents
-or recovery data.
+update recovery. An installed macOS `Kwil.app` (in `/Applications` or
+`~/Applications`) downloads `kwil-<version>-macos-<arch>.zip` (with
+`-macos-universal.zip` fallback), unpacks it via `ditto`, verifies
+`CFBundleIdentifier` and `codesign --verify --strict --deep`, and spawns a
+detached helper that waits for Kwil to exit and atomically swaps `Kwil.app`
+(with rollback on error). Bare Unix installs (Linux and macOS tarball/script
+installs) replace their executable in place. The running editor keeps running;
+restart to use the new version. Updating does not edit documents or recovery
+data.
 
 Signature verification is not implemented. Checksums detect mismatched bytes
 but do not authenticate the publisher independently of GitHub. Signing and a

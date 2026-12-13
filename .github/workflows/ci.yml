@@ -175,6 +175,15 @@ jobs:
       - if: always()
         run: sccache --show-stats
 
+  macos-package:
+    name: macOS app and installers
+    uses: ./.github/workflows/macos-package.yml
+    with:
+      config: installer/macos.json
+      arch: arm64
+      formats: app,zip,dmg,pkg
+      artifact_name: kwil-macos-arm64
+
   build-metrics:
     name: build metrics (${{ matrix.os }})
     # Measure main, the weekly sample and manual runs; pull requests skip the

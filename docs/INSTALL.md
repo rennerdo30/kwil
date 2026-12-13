@@ -4,10 +4,10 @@
 
 Every GitHub Release (https://github.com/rennerdo30/kwil/releases) offers:
 
-| Platform | For people | Bare binaries (used by the updater) |
+| Platform | For people | Bare binaries (used by CLI/bare updater) |
 | --- | --- | --- |
 | Windows x64 / ARM64 | `kwil-<version>-windows-<arch>-setup.exe`, `kwil-<version>-windows-<arch>.zip` | `kwil-<target>.exe`, `kwil-<target>.com` |
-| macOS Apple silicon / Intel | `kwil-<version>-macos-<arch>.tar.gz`, `kwil-<version>-macos-<arch>.zip` | `kwil-<target>` |
+| macOS Apple silicon / Intel | `kwil-<version>-macos-<arch>.dmg`, `kwil-<version>-macos-<arch>.pkg`, `kwil-<version>-macos-<arch>.zip` (`Kwil.app`), `kwil-<version>-macos-<arch>.tar.gz` | `kwil-<target>` |
 | Linux x64 / ARM64 | `kwil-<version>-linux-<arch>.tar.gz`, `kwil-<version>-linux-<arch>.zip` | `kwil-<target>` |
 
 Each archive and the installer contain `LICENSE.txt` and
@@ -53,6 +53,14 @@ retains a native welcome-page capture. Release CI runs the current-setup
 install/uninstall smoke with the same data-preservation checks. These checks
 run only on disposable GitHub-hosted Windows runners; they never run a setup
 on the developer's PC. ARM64 lifecycle execution remains unverified.
+
+## macOS app bundle (DMG, PKG, ZIP)
+
+- **Disk image (recommended):** open `kwil-<version>-macos-arm64.dmg` (Apple silicon) or `kwil-<version>-macos-x64.dmg` (Intel) and drag `Kwil.app` to `Applications` (or `~/Applications`).
+- **Installer package:** run `kwil-<version>-macos-<arch>.pkg` to install `Kwil.app` into `/Applications` or `~/Applications`.
+- **App zip:** unpack `kwil-<version>-macos-<arch>.zip` (`ditto -x -k` or Finder) to obtain `Kwil.app`.
+- **In-app updates:** a `Kwil.app` installed in `/Applications` or `~/Applications` updates itself from `kwil-<version>-macos-<arch>.zip` after checking `SHA256SUMS`, `CFBundleIdentifier` (`dev.renner.kwil`), and `codesign --verify --strict --deep`, then atomically swaps the bundle after Kwil exits (with rollback on error). Copies run from Downloads or a mounted DMG ask to be moved into `Applications`.
+- **Uninstall:** move `Kwil.app` to the Trash. Your settings and recovery data stay.
 
 ## Portable (zip, tar.gz)
 

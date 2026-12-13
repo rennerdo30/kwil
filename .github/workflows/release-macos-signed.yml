@@ -84,10 +84,21 @@ jobs:
             cmp "$bare" "$packaged"
             mkdir -p "unpacked-zip/$platform"
             ditto -x -k "dist/$name.zip" "unpacked-zip/$platform"
-            packaged=unpacked-zip/$platform/$name/kwil
+            if [[ -d "unpacked-zip/$platform/Kwil.app" ]]; then
+              codesign --verify --strict --deep --verbose=2 "unpacked-zip/$platform/Kwil.app"
+              packaged="unpacked-zip/$platform/Kwil.app/Contents/MacOS/kwil"
+            else
+              packaged="unpacked-zip/$platform/$name/kwil"
+            fi
             [[ $(stat -f '%Lp' "$packaged") == 755 ]]
             verify "$packaged" "$arch"
             cmp "$bare" "$packaged"
+            if [[ -f "dist/$name.dmg" ]]; then
+              codesign --verify --strict --verbose=2 "dist/$name.dmg"
+            fi
+            if [[ -f "dist/$name.pkg" ]]; then
+              pkgutil --check-signature "dist/$name.pkg"
+            fi
           done
       - name: Regenerate the updater checksums
         working-directory: dist
@@ -102,8 +113,7 @@ jobs:
           subject-path: |
             dist/kwil-aarch64-apple-darwin
             dist/kwil-x86_64-apple-darwin
-            dist/kwil-*-macos-*.tar.gz
-            dist/kwil-*-macos-*.zip
+            dist/kwil-*-macos-*
             dist/SHA256SUMS
       - name: Replace checksums only while the release is still a draft
         run: |
