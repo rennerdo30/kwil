@@ -19,8 +19,9 @@ Every publication needs the owner's yes. Agents prepare releases; only the owner
 
    It generates `THIRD-PARTY-NOTICES.txt` with cargo-about (`about.toml`; an unaccepted dependency license fails the release), embeds it in the About page, and packages:
    - Windows: the NSIS setup and a zip per architecture (`scripts/package-windows.ps1`); the x64 setup is installed, run and uninstalled on the runner first;
-   - macOS and Linux: a tar.gz and zip per target;
-   - the bare binaries for the updater (`kwil-<target>` on Unix; `kwil-<target>.exe` and `kwil-<target>.com` on Windows).
+   - macOS: `Kwil.app`, `.zip`, `.dmg`, and `.pkg` per architecture (`scripts/package-macos.py` + `installer/macos.json`, verified by `scripts/test-macos-installer.py` on the runner), plus a bare-binary `.tar.gz` per architecture;
+   - Linux: a `.tar.gz` and `.zip` per target;
+   - the bare binaries for the Windows/Linux/CLI updater (`kwil-<target>` on Unix; `kwil-<target>.exe` and `kwil-<target>.com` on Windows).
 
    It generates GitHub build provenance attestations for every staged release asset,
    including `THIRD-PARTY-NOTICES.txt` and `SHA256SUMS`, then creates a **draft**
@@ -150,8 +151,12 @@ updater currently checks `SHA256SUMS`, without running this manual command.
 ## Asset contract (do not change without updating `crates/update`)
 
 - Unix: one raw executable per target, named `kwil-<target triple>`.
-- macOS archives: `kwil-<version>-macos-arm64.{tar.gz,zip}` and
-  `kwil-<version>-macos-x64.{tar.gz,zip}`.
+- macOS app packages: `kwil-<version>-macos-arm64.{zip,dmg,pkg}` and
+  `kwil-<version>-macos-x64.{zip,dmg,pkg}` (`.zip` contains `Kwil.app` for
+  portable use and macOS `.app` bundle self-updates; `.dmg` and `.pkg` install
+  `Kwil.app`).
+- macOS bare-binary tarballs: `kwil-<version>-macos-arm64.tar.gz` and
+  `kwil-<version>-macos-x64.tar.gz`.
 - Linux archives: `kwil-<version>-linux-x64.{tar.gz,zip}` and
   `kwil-<version>-linux-arm64.{tar.gz,zip}`.
 - Every Unix archive has a top folder `kwil-<version>-<platform>/` containing

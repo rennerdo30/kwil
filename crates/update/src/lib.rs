@@ -45,12 +45,19 @@ pub fn recover_on_startup() -> Result<(), Error> {
 }
 
 pub const REPO: &str = "rennerdo30/kwil";
+pub const RELEASE_PAGE: &str = "https://github.com/rennerdo30/kwil/releases";
+pub const BUNDLE_NAME: &str = "Kwil.app";
+pub const BUNDLE_ID: &str = "dev.renner.kwil";
+const DOWNLOAD_PREFIX: &str = "https://github.com/rennerdo30/kwil/releases/download/";
 const TARGET: &str = env!("KWIL_TARGET");
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_DOWNLOAD: u64 = 256 << 20;
 const RELEASES_PER_PAGE: usize = 100;
 const MAX_RELEASE_PAGES: usize = 10;
 const MAX_METADATA: u64 = 8 << 20;
+
+#[cfg(target_os = "macos")]
+static BUNDLE_UPDATE_STAGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -88,10 +95,112 @@ struct Asset {
     browser_download_url: String,
 }
 
-/// Name of this platform's release asset.
+/// Name of this platform's bare-binary release asset.
 pub fn asset_name() -> String {
     let ext = if TARGET.contains("windows") { ".exe" } else { "" };
     format!("kwil-{TARGET}{ext}")
+}
+
+/// Acceptable macOS `.app` bundle zip asset names in preference order for
+/// `target` and `version`: architecture-specific first, universal fallback.
+pub fn macos_bundle_asset_names(version: &str, target: &str) -> Vec<String> {
+    match target {
+        "aarch64-apple-darwin" => {
+            vec![format!("kwil-{version}-macos-arm64.zip"), format!("kwil-{version}-macos-universal.zip")]
+        }
+        "x86_64-apple-darwin" => {
+            vec![format!("kwil-{version}-macos-x64.zip"), format!("kwil-{version}-macos-universal.zip")]
+        }
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn pick_macos_bundle_asset(release: &Release, version: &str, target: &str) -> Option<(String, String)> {
+    macos_bundle_asset_names(version, target).into_iter().find_map(|name| {
+        release
+            .assets
+            .iter()
+            .find(|a| a.name == name && a.browser_download_url.starts_with(DOWNLOAD_PREFIX))
+            .map(|a| (name, a.browser_download_url.clone()))
+    })
+}
+
+/// Whether `exe` sits directly in the Windows per-user setup folder
+/// (`<LOCALAPPDATA>\Programs\Kwil`), compared case-insensitively.
+pub fn is_windows_installed_at(exe: &Path, local_app_data: &Path) -> bool {
+    let dir = local_app_data.join("Programs").join("Kwil");
+    exe.parent().is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(&dir.to_string_lossy()))
+}
+
+/// Returns the enclosing `Kwil.app` bundle path when `exe` is installed in
+/// `/Applications/Kwil.app` or `<home>/Applications/Kwil.app`.
+/// Refuses App Translocation paths and mounted `/Volumes` disk images.
+pub fn macos_bundle_at(exe: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let s = exe.to_string_lossy();
+    if s.contains("/AppTranslocation/") || s.starts_with("/Volumes/") {
+        return None;
+    }
+    if exe.file_name().and_then(|n| n.to_str()) != Some("kwil") {
+        return None;
+    }
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle = contents_dir.parent()?;
+    if bundle.file_name().and_then(|n| n.to_str()) != Some(BUNDLE_NAME) {
+        return None;
+    }
+    let parent = bundle.parent()?;
+    let in_system_apps = parent == Path::new("/Applications");
+    let in_user_apps = home.is_some_and(|h| parent == h.join("Applications"));
+    (in_system_apps || in_user_apps).then(|| bundle.to_path_buf())
+}
+
+/// Whether `exe` resides inside any `.app/Contents/MacOS/` bundle directory.
+#[cfg(any(target_os = "macos", test))]
+fn is_inside_app_bundle(exe: &Path) -> bool {
+    let Some(macos_dir) = exe.parent() else { return false };
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return false;
+    }
+    let Some(contents_dir) = macos_dir.parent() else { return false };
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return false;
+    }
+    contents_dir
+        .parent()
+        .and_then(|bundle| bundle.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with(".app"))
+}
+
+/// Whether the running executable is an installed desktop copy
+/// (`%LOCALAPPDATA%\Programs\Kwil` on Windows; `/Applications/Kwil.app` or
+/// `~/Applications/Kwil.app` on macOS).
+pub fn is_installed_copy() -> bool {
+    #[cfg(windows)]
+    {
+        let (Ok(exe), Some(local)) = (std::env::current_exe(), std::env::var_os("LOCALAPPDATA")) else {
+            return false;
+        };
+        is_windows_installed_at(&exe, Path::new(&local))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        macos_bundle_at(&exe, home.as_deref()).is_some()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        false
+    }
 }
 
 /// Why updates are off for this process, if they are.
@@ -232,14 +341,53 @@ fn check_and_install_with_settings(current: &str, settings: &UpdateSettings) -> 
         return Ok(Outcome::UpToDate);
     };
     let latest = release.tag_name.strip_prefix('v').unwrap_or(&release.tag_name);
-    let want = asset_name();
-    let url = |name: &str| release.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone());
-    let bin_url = url(&want).ok_or_else(|| Error(format!("release {latest} has no {want}")))?;
+    let url = |name: &str| {
+        release
+            .assets
+            .iter()
+            .find(|a| a.name == name && a.browser_download_url.starts_with(DOWNLOAD_PREFIX))
+            .map(|a| a.browser_download_url.clone())
+    };
     let sums_url = url("SHA256SUMS").ok_or_else(|| Error(format!("release {latest} has no SHA256SUMS")))?;
 
     let download = |u: &str| -> Result<Vec<u8>, Error> {
         Ok(agent.get(u).header("User-Agent", &ua).call()?.body_mut().with_config().limit(MAX_DOWNLOAD).read_to_vec()?)
     };
+
+    #[cfg(target_os = "macos")]
+    {
+        let exe = std::env::current_exe()?;
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        if let Some(target_app) = macos_bundle_at(&exe, home.as_deref()) {
+            use std::sync::atomic::Ordering::AcqRel;
+            let (bundle_asset, bundle_url) = pick_macos_bundle_asset(&release, latest, TARGET)
+                .ok_or_else(|| Error(format!("release {latest} has no macOS app archive for {TARGET}")))?;
+            let sums = String::from_utf8(download(&sums_url)?)?;
+            let expected = expected_sha256(&sums, &bundle_asset)
+                .ok_or_else(|| Error(format!("SHA256SUMS lists no {bundle_asset}")))?;
+            let bytes = download(&bundle_url)?;
+            let actual = hex(&Sha256::digest(&bytes));
+            if actual != expected {
+                return Err(Error(format!("checksum mismatch for {bundle_asset}: expected {expected}, got {actual}")));
+            }
+            if BUNDLE_UPDATE_STAGED.swap(true, AcqRel) {
+                return Ok(Outcome::Installed(format!("v{latest}")));
+            }
+            if let Err(err) = macos::launch_bundle_update(&bytes, latest, &target_app, std::process::id(), false) {
+                BUNDLE_UPDATE_STAGED.store(false, std::sync::atomic::Ordering::Release);
+                return Err(err);
+            }
+            return Ok(Outcome::Installed(format!("v{latest}")));
+        }
+        if is_inside_app_bundle(&exe) {
+            return Err(Error(format!(
+                "Move {BUNDLE_NAME} into Applications to update automatically, or download Kwil v{latest} from {RELEASE_PAGE}"
+            )));
+        }
+    }
+
+    let want = asset_name();
+    let bin_url = url(&want).ok_or_else(|| Error(format!("release {latest} has no {want}")))?;
     let sums = String::from_utf8(download(&sums_url)?)?;
     let bytes = download(&bin_url)?;
     #[cfg(windows)]
@@ -287,6 +435,227 @@ fn install(bytes: &[u8]) -> Result<(), Error> {
     let _ = std::fs::remove_file(&tmp);
     r?;
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::{BUNDLE_ID, BUNDLE_NAME, Error, hex};
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Stdio};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const APPLY_SCRIPT: &str = r#"#!/bin/sh
+set -eu
+
+OLD_PID="$1"
+TARGET_APP="$2"
+STAGED_APP="$3"
+STAGE_ROOT="$4"
+RELAUNCH="$5"
+
+cleanup_stage() {
+    rm -rf "$STAGE_ROOT" 2>/dev/null || true
+}
+
+# Wait for the running app process to exit. Fast polling covers immediate exits
+# (CLI --update or restart); when RELAUNCH=0 (background update while editing),
+# continue waiting until the user quits so unsaved work is never disturbed.
+i=0
+while [ "$i" -lt 150 ]; do
+    if ! kill -0 "$OLD_PID" 2>/dev/null; then
+        break
+    fi
+    sleep 0.2
+    i=$((i + 1))
+done
+if kill -0 "$OLD_PID" 2>/dev/null; then
+    if [ "$RELAUNCH" = "1" ]; then
+        cleanup_stage
+        exit 2
+    fi
+    while kill -0 "$OLD_PID" 2>/dev/null; do
+        sleep 1
+    done
+fi
+
+PARENT="$(dirname "$TARGET_APP")"
+BASE="$(basename "$TARGET_APP")"
+NEW_APP="$PARENT/.${BASE}.new.$$"
+BACKUP_APP="$PARENT/.${BASE}.backup.$$"
+
+rm -rf "$NEW_APP" "$BACKUP_APP" 2>/dev/null || true
+/usr/bin/xattr -dr com.apple.quarantine "$STAGED_APP" 2>/dev/null || true
+
+# Copy onto the same filesystem as TARGET_APP so mv is atomic.
+if ! /usr/bin/ditto "$STAGED_APP" "$NEW_APP"; then
+    rm -rf "$NEW_APP" 2>/dev/null || true
+    cleanup_stage
+    exit 3
+fi
+
+if [ -e "$TARGET_APP" ]; then
+    if ! mv "$TARGET_APP" "$BACKUP_APP"; then
+        rm -rf "$NEW_APP" 2>/dev/null || true
+        cleanup_stage
+        exit 4
+    fi
+fi
+
+if ! mv "$NEW_APP" "$TARGET_APP"; then
+    if [ -e "$BACKUP_APP" ]; then
+        mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
+    fi
+    rm -rf "$NEW_APP" 2>/dev/null || true
+    cleanup_stage
+    exit 5
+fi
+
+rm -rf "$BACKUP_APP" 2>/dev/null || true
+cleanup_stage
+
+if [ "$RELAUNCH" = "1" ]; then
+    /usr/bin/open "$TARGET_APP" >/dev/null 2>&1 || true
+fi
+"#;
+
+    fn check_writable(target_app: &Path) -> Result<(), Error> {
+        let parent = target_app.parent().ok_or_else(|| Error("invalid app bundle location".into()))?;
+        let probe = parent.join(format!(".kwil-update-probe-{}", std::process::id()));
+        match std::fs::File::create(&probe) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(&probe);
+                Ok(())
+            }
+            Err(e) => Err(Error(format!(
+                "Cannot write to {}: {e}. Move {BUNDLE_NAME} into ~/Applications or update manually.",
+                parent.display()
+            ))),
+        }
+    }
+
+    pub fn launch_bundle_update(
+        zip_bytes: &[u8],
+        version: &str,
+        target_app: &Path,
+        wait_pid: u32,
+        relaunch: bool,
+    ) -> Result<PathBuf, Error> {
+        launch_bundle_update_with_id(zip_bytes, version, target_app, wait_pid, relaunch, BUNDLE_ID)
+    }
+
+    pub fn launch_bundle_update_with_id(
+        zip_bytes: &[u8],
+        version: &str,
+        target_app: &Path,
+        wait_pid: u32,
+        relaunch: bool,
+        expected_bundle_id: &str,
+    ) -> Result<PathBuf, Error> {
+        check_writable(target_app)?;
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let stage_root = std::env::temp_dir().join(format!("kwil-update-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&stage_root).map_err(|e| Error(format!("could not create the download folder: {e}")))?;
+        let _ = std::fs::set_permissions(&stage_root, std::fs::Permissions::from_mode(0o700));
+
+        let cleanup_err = |e: Error| -> Error {
+            let _ = std::fs::remove_dir_all(&stage_root);
+            e
+        };
+
+        let zip_path = stage_root.join(format!("kwil-{version}-update.zip"));
+        std::fs::write(&zip_path, zip_bytes)
+            .map_err(|e| cleanup_err(Error(format!("could not save the update archive: {e}"))))?;
+        let on_disk = std::fs::read(&zip_path).map_err(|e| cleanup_err(Error(e.to_string())))?;
+        if hex(&Sha256::digest(&on_disk)) != hex(&Sha256::digest(zip_bytes)) {
+            return Err(cleanup_err(Error("the saved update archive changed on disk, so it was not run".into())));
+        }
+
+        let extract_dir = stage_root.join("extract");
+        std::fs::create_dir(&extract_dir)
+            .map_err(|e| cleanup_err(Error(format!("could not create extraction folder: {e}"))))?;
+        let ditto = Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"])
+            .arg(&zip_path)
+            .arg(&extract_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|e| cleanup_err(Error(format!("could not run ditto: {e}"))))?;
+        if !ditto.status.success() {
+            return Err(cleanup_err(Error(format!("could not unpack update archive (ditto {})", ditto.status))));
+        }
+
+        let staged_app = extract_dir.join(BUNDLE_NAME);
+        let meta = std::fs::symlink_metadata(&staged_app)
+            .map_err(|_| cleanup_err(Error(format!("update archive did not contain {BUNDLE_NAME}"))))?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(cleanup_err(Error(format!("update archive entry {BUNDLE_NAME} is not a valid app bundle"))));
+        }
+
+        let staged_exe = staged_app.join("Contents/MacOS/kwil");
+        if !staged_exe.is_file() {
+            return Err(cleanup_err(Error("update bundle is missing executable kwil".into())));
+        }
+        let plist = staged_app.join("Contents/Info.plist");
+        if !plist.is_file() {
+            return Err(cleanup_err(Error("update bundle is missing Info.plist".into())));
+        }
+
+        if !expected_bundle_id.is_empty() {
+            let out = Command::new("/usr/libexec/PlistBuddy")
+                .args(["-c", "Print :CFBundleIdentifier"])
+                .arg(&plist)
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+                .map_err(|e| cleanup_err(Error(format!("could not inspect Info.plist: {e}"))))?;
+            let got = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !out.status.success() || got != expected_bundle_id {
+                return Err(cleanup_err(Error(format!(
+                    "update bundle identifier {got:?} does not match expected {expected_bundle_id:?}"
+                ))));
+            }
+        }
+
+        let verify = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict", "--deep"])
+            .arg(&staged_app)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| cleanup_err(Error(format!("could not run codesign: {e}"))))?;
+        if !verify.success() {
+            return Err(cleanup_err(Error("downloaded app bundle failed code signature verification".into())));
+        }
+
+        let script_path = stage_root.join("apply-update.sh");
+        std::fs::write(&script_path, APPLY_SCRIPT)
+            .map_err(|e| cleanup_err(Error(format!("could not write updater helper: {e}"))))?;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| cleanup_err(Error(format!("could not set helper permissions: {e}"))))?;
+
+        Command::new("/bin/sh")
+            .arg(&script_path)
+            .arg(wait_pid.to_string())
+            .arg(target_app)
+            .arg(&staged_app)
+            .arg(&stage_root)
+            .arg(if relaunch { "1" } else { "0" })
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| cleanup_err(Error(format!("could not start updater helper: {e}"))))?;
+
+        Ok(zip_path)
+    }
 }
 
 // List order is publication order, not version order. Scan bounded pages and
@@ -610,9 +979,190 @@ mod tests {
 
     #[test]
     fn checksum_lookup_matches_exact_names() {
-        let sums = "AB12  kwil-x86_64-pc-windows-msvc.exe\ncd34 *kwil-x86_64-unknown-linux-gnu\n";
+        let sums = "AB12  kwil-x86_64-pc-windows-msvc.exe\ncd34 *kwil-x86_64-unknown-linux-gnu\nef56  kwil-0.2.0-macos-arm64.zip\n";
         assert_eq!(expected_sha256(sums, "kwil-x86_64-pc-windows-msvc.exe").as_deref(), Some("ab12"));
         assert_eq!(expected_sha256(sums, "kwil-x86_64-unknown-linux-gnu").as_deref(), Some("cd34"));
+        assert_eq!(expected_sha256(sums, "kwil-0.2.0-macos-arm64.zip").as_deref(), Some("ef56"));
         assert_eq!(expected_sha256(sums, "kwil-x86_64"), None);
+    }
+
+    #[test]
+    fn macos_bundle_asset_selection_prefers_arch_with_universal_fallback() {
+        assert_eq!(
+            macos_bundle_asset_names("0.2.0", "aarch64-apple-darwin"),
+            vec!["kwil-0.2.0-macos-arm64.zip", "kwil-0.2.0-macos-universal.zip"]
+        );
+        assert_eq!(
+            macos_bundle_asset_names("0.2.0", "x86_64-apple-darwin"),
+            vec!["kwil-0.2.0-macos-x64.zip", "kwil-0.2.0-macos-universal.zip"]
+        );
+        assert!(macos_bundle_asset_names("0.2.0", "x86_64-unknown-linux-gnu").is_empty());
+
+        let rel = Release {
+            tag_name: "v0.2.0".into(),
+            draft: false,
+            prerelease: false,
+            assets: vec![
+                Asset {
+                    name: "kwil-0.2.0-macos-arm64.zip".into(),
+                    browser_download_url: format!("{DOWNLOAD_PREFIX}v0.2.0/kwil-0.2.0-macos-arm64.zip"),
+                },
+                Asset {
+                    name: "kwil-0.2.0-macos-universal.zip".into(),
+                    browser_download_url: format!("{DOWNLOAD_PREFIX}v0.2.0/kwil-0.2.0-macos-universal.zip"),
+                },
+                Asset {
+                    name: "kwil-0.2.0-macos-x64.zip".into(),
+                    browser_download_url: "https://evil.example/kwil-0.2.0-macos-x64.zip".into(),
+                },
+            ],
+        };
+        let arm = pick_macos_bundle_asset(&rel, "0.2.0", "aarch64-apple-darwin").unwrap();
+        assert_eq!(arm.0, "kwil-0.2.0-macos-arm64.zip");
+        // Foreign x64 URL is refused, so x64 falls back to the repository's universal zip.
+        let x64 = pick_macos_bundle_asset(&rel, "0.2.0", "x86_64-apple-darwin").unwrap();
+        assert_eq!(x64.0, "kwil-0.2.0-macos-universal.zip");
+    }
+
+    #[test]
+    fn installed_copy_detection_for_windows_and_macos() {
+        let local = Path::new(r"C:\Users\alice\AppData\Local");
+        let dir = local.join("Programs").join("Kwil");
+        assert!(is_windows_installed_at(&dir.join("kwil.exe"), local));
+        let upper = PathBuf::from(dir.to_string_lossy().to_uppercase()).join("kwil.exe");
+        assert!(is_windows_installed_at(&upper, local), "Windows paths compare case-insensitively");
+        assert!(!is_windows_installed_at(&dir.join("sub").join("kwil.exe"), local));
+        assert!(!is_windows_installed_at(Path::new(r"C:\tools\kwil.exe"), local));
+
+        let home = Path::new("/Users/alice");
+        assert_eq!(
+            macos_bundle_at(Path::new("/Applications/Kwil.app/Contents/MacOS/kwil"), Some(home)),
+            Some(PathBuf::from("/Applications/Kwil.app"))
+        );
+        assert_eq!(
+            macos_bundle_at(Path::new("/Users/alice/Applications/Kwil.app/Contents/MacOS/kwil"), Some(home)),
+            Some(PathBuf::from("/Users/alice/Applications/Kwil.app"))
+        );
+        for non_installed in [
+            "/Users/alice/Downloads/Kwil.app/Contents/MacOS/kwil",
+            "/Volumes/Kwil 0.1.0/Kwil.app/Contents/MacOS/kwil",
+            "/private/var/folders/xx/AppTranslocation/1234/d/Kwil.app/Contents/MacOS/kwil",
+            "/Users/alice/Development/kwil/target/release/kwil",
+            "/Applications/Other.app/Contents/MacOS/kwil",
+        ] {
+            assert_eq!(
+                macos_bundle_at(Path::new(non_installed), Some(home)),
+                None,
+                "{non_installed} must not be treated as an installed bundle"
+            );
+        }
+        assert!(is_inside_app_bundle(Path::new("/Users/alice/Downloads/Kwil.app/Contents/MacOS/kwil")));
+        assert!(!is_inside_app_bundle(Path::new("/Users/alice/.local/share/kwil/v0.1.0/kwil")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_bundle_self_update_swaps_atomically_after_process_exits() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!("kwil-update-macos-swap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let apps = root.join("Applications");
+        let src_dir = root.join("src");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let make_app = |dest: &Path, marker: &str, bundle_id: &str| {
+            let macos_dir = dest.join("Contents/MacOS");
+            std::fs::create_dir_all(&macos_dir).unwrap();
+            let exe = macos_dir.join("kwil");
+            std::fs::write(&exe, format!("#!/bin/sh\necho {marker}\n")).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::write(
+                dest.join("Contents/Info.plist"),
+                format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>kwil</string>
+<key>CFBundleIdentifier</key><string>{bundle_id}</string>
+<key>CFBundleName</key><string>Kwil</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>{marker}</string>
+</dict></plist>"#
+                ),
+            )
+            .unwrap();
+            assert!(
+                Command::new("/usr/bin/codesign")
+                    .args(["--force", "--sign", "-"])
+                    .arg(dest)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        };
+
+        let target_app = apps.join("Kwil.app");
+        make_app(&target_app, "1.0.0", BUNDLE_ID);
+
+        let new_app = src_dir.join("Kwil.app");
+        make_app(&new_app, "2.0.0", BUNDLE_ID);
+
+        let zip_path = root.join("kwil-2.0.0-macos-arm64.zip");
+        assert!(
+            Command::new("/usr/bin/ditto")
+                .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
+                .arg(&new_app)
+                .arg(&zip_path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let zip_bytes = std::fs::read(&zip_path).unwrap();
+
+        // Wrong bundle ID must be rejected before swapping anything.
+        assert!(
+            macos::launch_bundle_update_with_id(
+                &zip_bytes,
+                "2.0.0",
+                &target_app,
+                std::process::id(),
+                false,
+                "dev.renner.other"
+            )
+            .is_err()
+        );
+
+        // Spawn a short-lived dummy process that exits after 0.3s, simulating Kwil closing.
+        let mut child = Command::new("/bin/sleep").arg("0.3").spawn().unwrap();
+        let pid = child.id();
+        macos::launch_bundle_update(&zip_bytes, "2.0.0", &target_app, pid, false).unwrap();
+        let _ = child.wait();
+
+        // Poll up to 5s for the detached swap helper to finish replacing the bundle.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut swapped = false;
+        while std::time::Instant::now() < deadline {
+            if let Ok(text) = std::fs::read_to_string(target_app.join("Contents/MacOS/kwil"))
+                && text.contains("2.0.0")
+            {
+                swapped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(swapped, "macOS updater helper did not replace Kwil.app");
+        assert!(
+            Command::new("/usr/bin/codesign")
+                .args(["--verify", "--strict", "--deep"])
+                .arg(&target_app)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
