@@ -335,30 +335,30 @@ fn xml_plist(source: &str) -> Result<Value, ThemeError> {
                         return Err(error("XML declaration is only allowed once before the plist root"));
                     }
                     allow_declaration = false;
-                    if d.version().map_err(|e| error(e.to_string()))?.as_ref() != b"1.0" {
+                    if d.version().map_err(|e| error(e.to_string()))?.as_ref() != "1.0" {
                         return Err(error("only XML 1.0 is supported"));
                     }
                     if let Some(encoding) = d.encoding()
-                        && !encoding.map_err(|e| error(e.to_string()))?.eq_ignore_ascii_case(b"utf-8")
+                        && !encoding.map_err(|e| error(e.to_string()))?.eq_ignore_ascii_case("utf-8")
                     {
                         return Err(error("only UTF-8 XML is supported"));
                     }
                     continue;
                 }
-                Event::Text(t) if t.iter().all(u8::is_ascii_whitespace) => continue,
+                Event::Text(t) if t.as_ref().bytes().all(|b| b.is_ascii_whitespace()) => continue,
                 Event::DocType(_) => return Err(error("tmTheme DTDs/entities are unsupported; remove the DOCTYPE")),
                 _ => return Ok(event),
             }
         }
     }
-    fn text(r: &mut Reader<&[u8]>, tag: &[u8]) -> Result<String, ThemeError> {
+    fn text(r: &mut Reader<&[u8]>, tag: &str) -> Result<String, ThemeError> {
         let mut out = String::new();
         loop {
             match r.read_event().map_err(|e| error(e.to_string()))? {
-                Event::Text(t) => out.push_str(&t.xml10_content().map_err(|e| error(e.to_string()))?),
-                Event::CData(t) => out.push_str(&t.decode().map_err(|e| error(e.to_string()))?),
+                Event::Text(t) => out.push_str(&t.xml10_content()),
+                Event::CData(t) => out.push_str(t.as_ref()),
                 Event::GeneralRef(t) => {
-                    let name = t.decode().map_err(|e| error(e.to_string()))?;
+                    let name = t.as_ref();
                     let encoded = format!("&{name};");
                     out.push_str(&quick_xml::escape::unescape(&encoded).map_err(|e| error(e.to_string()))?);
                 }
@@ -378,9 +378,9 @@ fn xml_plist(source: &str) -> Result<Value, ThemeError> {
                     return Err(error("unsupported plist attributes"));
                 }
                 return match e.name().as_ref() {
-                    b"string" => Ok(Value::String(String::new())),
-                    b"dict" => Ok(Value::Object(Map::new())),
-                    b"array" => Ok(Value::Array(Vec::new())),
+                    "string" => Ok(Value::String(String::new())),
+                    "dict" => Ok(Value::Object(Map::new())),
+                    "array" => Ok(Value::Array(Vec::new())),
                     _ => Err(error("unsupported plist value")),
                 };
             }
@@ -390,29 +390,29 @@ fn xml_plist(source: &str) -> Result<Value, ThemeError> {
             return Err(error("unsupported plist attributes"));
         }
         match start.name().as_ref() {
-            b"string" => Ok(Value::String(text(r, b"string")?)),
-            b"array" => {
+            "string" => Ok(Value::String(text(r, "string")?)),
+            "array" => {
                 let mut out = Vec::new();
                 loop {
                     let event = next(r, false)?;
-                    if matches!(&event, Event::End(e) if e.name().as_ref() == b"array") {
+                    if matches!(&event, Event::End(e) if e.name().as_ref() == "array") {
                         return Ok(Value::Array(out));
                     }
                     out.push(value(r, event, depth + 1, nodes)?);
                 }
             }
-            b"dict" => {
+            "dict" => {
                 let mut out = Map::new();
                 loop {
                     let event = next(r, false)?;
-                    if matches!(&event, Event::End(e) if e.name().as_ref() == b"dict") {
+                    if matches!(&event, Event::End(e) if e.name().as_ref() == "dict") {
                         return Ok(Value::Object(out));
                     }
-                    if !matches!(&event, Event::Start(e) if e.name().as_ref() == b"key" && e.attributes().next().is_none())
+                    if !matches!(&event, Event::Start(e) if e.name().as_ref() == "key" && e.attributes().next().is_none())
                     {
                         return Err(error("expected plist key"));
                     }
-                    let key = text(r, b"key")?;
+                    let key = text(r, "key")?;
                     let event = next(r, false)?;
                     if out.insert(key, value(r, event, depth + 1, nodes)?).is_some() {
                         return Err(error("duplicate plist key"));
@@ -425,18 +425,18 @@ fn xml_plist(source: &str) -> Result<Value, ThemeError> {
     let Event::Start(root) = next(&mut reader, true)? else {
         return Err(error("expected XML plist"));
     };
-    if root.name().as_ref() != b"plist" {
+    if root.name().as_ref() != "plist" {
         return Err(error("expected plist root"));
     }
     for attribute in root.attributes() {
         let attribute = attribute.map_err(|e| error(e.to_string()))?;
-        if attribute.key.as_ref() != b"version" || attribute.value.as_ref() != b"1.0" {
+        if attribute.key.as_ref() != "version" || attribute.value.as_ref() != "1.0" {
             return Err(error("unsupported plist root attribute"));
         }
     }
     let event = next(&mut reader, false)?;
     let result = value(&mut reader, event, 0, &mut nodes)?;
-    if !matches!(next(&mut reader, false)?, Event::End(e) if e.name().as_ref() == b"plist")
+    if !matches!(next(&mut reader, false)?, Event::End(e) if e.name().as_ref() == "plist")
         || !matches!(next(&mut reader, false)?, Event::Eof)
     {
         return Err(error("trailing or unclosed plist"));
