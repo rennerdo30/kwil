@@ -71,7 +71,11 @@ impl App {
             _ => None,
         };
         let result = match choice {
-            Some(choice) => self.view.resolve_binary_offer(prompt.ticket, choice, self.text_rows()),
+            Some(choice) => {
+                // Hex reserves row 0 for its fixed 00..0F header.
+                let rows = if choice == Choice::Hex { self.text_rows().saturating_sub(1) } else { self.text_rows() };
+                self.view.resolve_binary_offer(prompt.ticket, choice, rows)
+            }
             None => Err(std::io::Error::other("Binary dialog unavailable; choose Hex, Text or Cancel below")),
         };
         match result {
