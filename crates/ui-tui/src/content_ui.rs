@@ -532,7 +532,7 @@ impl Host {
         let code = match event.kind {
             MouseEventKind::ScrollUp => KeyCode::Up,
             MouseEventKind::ScrollDown => KeyCode::Down,
-            _ => return true,
+            _ => return false,
         };
         if self.open {
             self.following = false;
@@ -1470,5 +1470,19 @@ mod tests {
         assert!(host.model.is_none());
         stop(&mut host);
         let _ = &mut buffer;
+    }
+    #[test]
+    fn mouse_returns_false_for_unhandled_event_kinds() {
+        let mut view = Workspace::new(View::new(None)).unwrap();
+        let mut host = Host::default();
+        for kind in [
+            MouseEventKind::Moved,
+            MouseEventKind::Up(event::MouseButton::Left),
+            MouseEventKind::Drag(event::MouseButton::Left),
+            MouseEventKind::Down(event::MouseButton::Right),
+        ] {
+            let ev = event::MouseEvent { kind, column: 2, row: 2, modifiers: KeyModifiers::NONE };
+            assert!(!host.mouse(&mut view, &ev), "{kind:?} should not be swallowed");
+        }
     }
 }

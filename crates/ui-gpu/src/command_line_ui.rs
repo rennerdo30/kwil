@@ -22,8 +22,15 @@ pub(super) struct State {
     busy: bool,
     /// The user changed it during this run (the first-run default no longer applies).
     touched: bool,
-    asked: bool,
     problem: Option<String>,
+}
+
+fn toggle_request(status: Option<Status>) -> Request {
+    match status {
+        Some(s) if s.registered() => Request::Unregister,
+        Some(_) => Request::Register,
+        None => Request::Status,
+    }
 }
 
 /// Whether the first-run default (`welcome::COMMAND_LINE_PRESELECTED`) should
@@ -57,7 +64,6 @@ impl State {
     #[cfg(feature = "frame-harness")]
     pub(super) fn seed_for_harness(&mut self, registered: bool) {
         use cl::AppPaths;
-        self.asked = true;
         self.problem = None;
         self.status = Some(Status {
             app_paths: if registered { AppPaths::Ours } else { AppPaths::Missing },
@@ -102,22 +108,18 @@ impl App {
         self.command_line_redraw();
     }
 
-    /// Read the real state once, when a page that shows it opens.
+    /// Read the real state whenever a page that shows it opens (unless already running).
     pub(super) fn command_line_refresh(&mut self) {
-        if !self.command_line.asked {
-            self.command_line.asked = true;
-            self.command_line_start(Request::Status);
-        }
+        self.command_line_start(Request::Status);
     }
 
-    /// The switch and the checkbox: the opposite of what is registered now.
+    /// The switch and the checkbox: re-reads when status is unknown, otherwise
+    /// flips what is registered now.
     pub(super) fn command_line_toggle(&mut self) {
-        self.command_line.touched = true;
-        let request = if self.command_line.status.is_some_and(|s| s.registered()) {
-            Request::Unregister
-        } else {
-            Request::Register
-        };
+        let request = toggle_request(self.command_line.status);
+        if request != Request::Status {
+            self.command_line.touched = true;
+        }
         self.command_line_start(request);
     }
 
@@ -221,5 +223,35 @@ mod tests {
         assert!(state.row(false).unwrap().problem);
         state.busy = true;
         assert_eq!(state.row(false).unwrap().detail, "Working…");
+    }
+
+    #[test]
+    fn toggle_requests_status_when_unknown_instead_of_registering() {
+        assert_eq!(toggle_request(None), Request::Status);
+        assert_eq!(
+            toggle_request(Some(Status { app_paths: cl::AppPaths::Missing, on_path: false })),
+            Request::Register
+        );
+        assert_eq!(toggle_request(Some(Status { app_paths: cl::AppPaths::Ours, on_path: false })), Request::Register);
+        assert_eq!(toggle_request(Some(Status { app_paths: cl::AppPaths::Ours, on_path: true })), Request::Unregister);
+    }
+
+    #[test]
+    fn refresh_rechecks_status_and_toggle_unknown_does_not_mark_touched() {
+        let (mut app, _) = crate::search_ui::host_dispatch_tests::host("");
+        app.command_line.status = None;
+        app.command_line.touched = false;
+        app.command_line_toggle();
+        assert!(!app.command_line.touched, "clicking while status is unknown must not mark user preference touched");
+        // Calling refresh twice must attempt status each time (not permanently gated).
+        app.command_line.problem = None;
+        app.command_line_refresh();
+        if cl::SUPPORTED {
+            assert!(app.command_line.problem.is_some(), "first refresh runs and hits test gate");
+            app.command_line.problem = None;
+            app.command_line_refresh();
+            assert!(app.command_line.problem.is_some(), "reopening must re-refresh PATH status");
+        }
+        crate::document_ui::fixtures::settle_app(app);
     }
 }
