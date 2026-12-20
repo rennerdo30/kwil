@@ -137,10 +137,34 @@ fn gutter_fg() -> u32 {
 fn status_bg() -> u32 {
     theme_ui::rgb(&theme_ui::chrome(), kwil_core_commands::theme::UiRole::StatusBackground)
 }
+#[cfg(test)]
 fn status_fg() -> u32 {
     theme_ui::rgb(&theme_ui::chrome(), kwil_core_commands::theme::UiRole::StatusForeground)
 }
 const GUTTER_COLS: usize = 9;
+const SELECTION_BLEND: u8 = 180;
+const SEARCH_BLEND: u8 = 140;
+
+fn gutter_cols_for_lines(line_count: Option<u64>) -> usize {
+    let lines = line_count.unwrap_or(1).max(1);
+    let digits = lines.ilog10() as usize + 1;
+    // Min 4 digits + 1 left space + 1 mark slot + 1 right space (7 cols for <=9,999 lines,
+    // growing cleanly for 100M+ lines).
+    digits.max(4) + 3
+}
+
+fn text_pad_left(m: &chrome::Metrics) -> usize {
+    m.dip(chrome::tok::SM)
+}
+
+fn caret_width(m: &chrome::Metrics) -> usize {
+    (m.scale * 1.5).round().max(2.0) as usize
+}
+
+fn caret_inset(m: &chrome::Metrics, ch: usize) -> usize {
+    m.dip(1.5).min(ch / 6)
+}
+
 /// Minimum clip reserved by the row painters; the DPI-sized scrollbar
 /// (`chrome::Metrics::bar`) is always painted over the body edge afterwards.
 const BAR: usize = 14;
@@ -542,11 +566,14 @@ mod input_dispatch_tests {
         let span_refs: Vec<_> = spans.iter().collect();
         draw_row(&mut actual, w, &mut font, &view, 0, 0, &span_refs);
 
-        // Reference: explicit gutter + background + tab-expanded per-char tiles.
+        // Reference: explicit gutter + hairline + background + tab-expanded per-char tiles.
         let gutter = GUTTER_COLS * font.cw;
+        let border = theme_ui::rgb(&theme_ui::chrome(), kwil_core_commands::theme::UiRole::Border);
         Canvas::new(&mut expected, w).fill(Rect { x: 0, y: 0, w: gutter, h }, gutter_bg());
+        Canvas::new(&mut expected, w)
+            .fill(Rect { x: gutter - 1, y: 0, w: 1, h }, chrome::mix(gutter_bg(), border, 0xa0));
         Canvas::new(&mut expected, w).fill(Rect { x: gutter, y: 0, w: w - gutter, h }, bg());
-        draw_text(&mut expected, w, &mut font, 0, 0, b"      1 ", GUTTER_COLS, gutter_fg(), gutter_bg());
+        draw_text(&mut expected, w, &mut font, 0, 0, b"      1 ", GUTTER_COLS - 1, gutter_fg(), gutter_bg());
         let kw = theme_ui::syntax_rgb(kwil_core_syntax::Class::Keyword);
         let num = theme_ui::syntax_rgb(kwil_core_syntax::Class::Number);
         for (idx, b) in line_text[1..line_text.len() - 1].bytes().enumerate() {
@@ -616,14 +643,106 @@ mod input_dispatch_tests {
 
         let cw = font.cw;
         let gutter = GUTTER_COLS * cw;
+        let border = theme_ui::rgb(&theme_ui::chrome(), kwil_core_commands::theme::UiRole::Border);
         Canvas::new(&mut expected, w).fill(Rect { x: 0, y: 0, w: gutter, h }, gutter_bg());
+        Canvas::new(&mut expected, w)
+            .fill(Rect { x: gutter - 1, y: 0, w: 1, h }, chrome::mix(gutter_bg(), border, 0xa0));
         Canvas::new(&mut expected, w).fill(Rect { x: gutter, y: 0, w: w - gutter, h }, bg());
-        draw_text(&mut expected, w, &mut font, 0, 0, b"      1 ", GUTTER_COLS, gutter_fg(), gutter_bg());
+        draw_text(&mut expected, w, &mut font, 0, 0, b"      1 ", GUTTER_COLS - 1, gutter_fg(), gutter_bg());
         draw_text(&mut expected, w, &mut font, gutter + 4 * cw, 0, b"fn f() ->", 9, kw, bg());
         draw_text(&mut expected, w, &mut font, gutter + 14 * cw, 0, b"!=", 2, num, bg());
         assert_eq!(actual, expected);
         assert_eq!(actual[gutter + 4 * cw], 0x00AA_55AA);
         assert_eq!(actual[gutter + 14 * cw], 0x0055_AA55);
+    }
+
+    #[test]
+    fn gutter_cols_scale_dynamically_for_huge_files() {
+        assert_eq!(gutter_cols_for_lines(None), 7);
+        assert_eq!(gutter_cols_for_lines(Some(1)), 7);
+        assert_eq!(gutter_cols_for_lines(Some(9_999)), 7);
+        assert_eq!(gutter_cols_for_lines(Some(10_000)), 8);
+        assert_eq!(gutter_cols_for_lines(Some(999_999)), 9);
+        assert_eq!(gutter_cols_for_lines(Some(100_000_000)), 12);
+    }
+
+    #[test]
+    fn find_matching_bracket_handles_nested_pairs_both_directions() {
+        let mut view = View::new(None);
+        view.set_rows(5);
+        let text = "fn f(a: [i32; 2]) {\n    let x = (1 + (2));\n}\n";
+        let damage = view.editor_mut().unwrap().insert_text(text, std::time::Duration::ZERO).unwrap();
+        view.refresh_after_edit(damage);
+        let set_caret = |view: &mut View, offset: u64| {
+            let d = view.editor_mut().unwrap().set_cursors(vec![kwil_view_model::Cursor::caret(offset)], 0).unwrap();
+            view.refresh_after_cursor(d);
+        };
+        let open_brace = text.find('{').unwrap() as u64;
+        let close_brace = text.find('}').unwrap() as u64;
+        let open_paren = text.find("(1").unwrap() as u64;
+        // Cursor at `{` matches `}` on row 2 col 0.
+        set_caret(&mut view, open_brace);
+        assert_eq!(find_matching_bracket(&view, view.editor().unwrap(), 4), Some([(0, open_brace as usize), (2, 0)]));
+        // Cursor right after `}` matches `{` on row 0 col `open_brace`.
+        set_caret(&mut view, close_brace + 1);
+        assert_eq!(find_matching_bracket(&view, view.editor().unwrap(), 4), Some([(2, 0), (0, open_brace as usize)]));
+        // Nested paren on row 1.
+        set_caret(&mut view, open_paren);
+        assert_eq!(find_matching_bracket(&view, view.editor().unwrap(), 4), Some([(1, 12), (1, 20)]));
+        // Non-bracket position yields None.
+        set_caret(&mut view, 0);
+        assert_eq!(find_matching_bracket(&view, view.editor().unwrap(), 4), None);
+    }
+
+    #[test]
+    fn highlight_renders_behind_glyphs_keeping_crisp_foreground_contrast() {
+        let Some(mut font) = Font::load(14.0) else { return };
+        let mut view = View::new(None);
+        view.set_rows(3);
+        let damage = view.editor_mut().unwrap().insert_text("X\n", std::time::Duration::ZERO).unwrap();
+        view.refresh_after_edit(damage);
+        let damage = view
+            .editor_mut()
+            .unwrap()
+            .set_cursors(vec![kwil_view_model::Cursor { anchor: 0, head: 1, desired_column: None }], 0)
+            .unwrap();
+        view.refresh_after_cursor(damage);
+
+        let theme = &theme_ui::chrome();
+        let active_bg = theme_ui::rgb(theme, kwil_core_commands::theme::UiRole::LineHighlight);
+        let sel_bg = crate::canvas::blend(
+            active_bg,
+            theme_ui::rgb(theme, kwil_core_commands::theme::UiRole::Selection),
+            SELECTION_BLEND,
+        );
+        let gutter_cols = 7;
+        let pad_left = 8;
+        let text_x = gutter_cols * font.cw + pad_left;
+        let w = text_x + 10 * font.cw + BAR;
+        let h = font.ch * 3;
+        let mut buf = vec![0u32; w * h];
+        let rp = RowPaint {
+            gutter_cols,
+            pad_left,
+            caret_w: 2,
+            caret_ins: 1,
+            show_whitespace: false,
+            active_cursor_row: Some(0),
+            bracket_pair: None,
+            search_panel: None,
+            workspace: None,
+            _row: 0,
+        };
+        draw_row_polished(&mut buf, w, &mut font, &view, 0, 0, &[], &rp);
+        draw_row_polished(&mut buf, w, &mut font, &view, 1, 0, &[], &rp);
+        draw_row_polished(&mut buf, w, &mut font, &view, 2, 0, &[], &rp);
+        let expected_tile = font.tile(b'X', fg(), sel_bg).to_vec();
+        for y in 0..font.ch {
+            let start = y * w + text_x;
+            assert_eq!(&buf[start..start + font.cw], &expected_tile[y * font.cw..(y + 1) * font.cw]);
+        }
+        // Row past EOF (row 2; "X\n" has logical lines 0 and 1) has clean editor background in gutter.
+        assert_eq!(buf[2 * font.ch * w], bg());
     }
 
     #[test]
@@ -754,6 +873,9 @@ struct App {
     search_unfocused: bool,
     search_area: Option<Rect>,
     compare_hover_row: Option<usize>,
+    last_gutter_cols: usize,
+    last_cursor_row: Option<u64>,
+    last_bracket_rows: Option<[u64; 2]>,
     search_view: search_view::View,
     goto: Option<palette_ui::GoToPrompt>,
     goto_epoch: u64,
@@ -972,6 +1094,9 @@ pub fn run_workspace_with_external_open(
                 search_unfocused: false,
                 search_area: None,
                 compare_hover_row: None,
+                last_gutter_cols: gutter_cols_for_lines(None),
+                last_cursor_row: None,
+                last_bracket_rows: None,
                 search_view: Default::default(),
                 goto: None,
                 goto_epoch: 0,
@@ -1277,7 +1402,9 @@ impl App {
         }
         if !self.startup_fonts.editor_ready {
             match self.font_thread.as_mut().map(|worker| worker.try_take_product()) {
-                Some(FontProduct::Ready(Some(font))) => {
+                Some(FontProduct::Ready(Some(mut font))) => {
+                    font.apply_preferences(&self.settings.font);
+                    font.tab_size = self.settings.editor.tab_size as usize;
                     self.font = Some(font);
                     self.startup_fonts.editor_ready = true;
                 }
@@ -1445,9 +1572,17 @@ impl App {
         log_ui::layout(area, &self.ui, !self.view.hex_active() && self.logs.is_open()).body
     }
 
+    fn gutter_cols(&self) -> usize {
+        gutter_cols_for_lines(self.view.line_count())
+    }
+
+    fn text_start_px(&self, cw: usize) -> usize {
+        self.gutter_cols() * cw + text_pad_left(&self.ui)
+    }
+
     fn columns(&self) -> u64 {
         let cw = self.font.as_ref().map_or(8, |f| f.cw);
-        (self.body_area().width.saturating_sub(self.ui.bar + GUTTER_COLS * cw) / cw) as u64
+        (self.body_area().width.saturating_sub(self.ui.bar + self.text_start_px(cw)) / cw) as u64
     }
 
     fn cached_horizontal_extent(&self, columns: usize) -> (u64, u64) {
@@ -1916,6 +2051,54 @@ impl App {
         }
         if self.wrap_owns_text() || self.view.wrap_input_blocked() {
             self.wrap_update_highlights();
+        }
+        // Damage only changed cue rows (active line, bracket match, gutter width digit transition).
+        if !self.view.hex_active() && !self.wrap_owns_text() && !self.view.compare.open {
+            let gutter_cols = self.gutter_cols();
+            if gutter_cols != self.last_gutter_cols {
+                self.last_gutter_cols = gutter_cols;
+                d.full = true;
+            }
+            let top = self.view.top();
+            let vis_rows = self.text_rows();
+            let push_abs = |d: &mut Damage, abs: u64| {
+                if let Some(rel) = abs.checked_sub(top)
+                    && (rel as usize) < vis_rows
+                {
+                    d.rows.push(rel as usize);
+                }
+            };
+            let active_row =
+                self.view.editor().and_then(|e| e.byte_position(e.primary_cursor().head).ok().map(|p| p.0));
+            if active_row != self.last_cursor_row {
+                if let Some(old) = self.last_cursor_row {
+                    push_abs(&mut d, old);
+                }
+                if let Some(new) = active_row {
+                    push_abs(&mut d, new);
+                }
+                self.last_cursor_row = active_row;
+            }
+            let bracket_rows = self.view.editor().and_then(|e| {
+                let tab = self.settings.editor.tab_size as usize;
+                let pair = find_matching_bracket(&self.view, e, tab)?;
+                Some([pair[0].0, pair[1].0])
+            });
+            if bracket_rows != self.last_bracket_rows {
+                if let Some([a, b]) = self.last_bracket_rows {
+                    push_abs(&mut d, a);
+                    if b != a {
+                        push_abs(&mut d, b);
+                    }
+                }
+                if let Some([a, b]) = bracket_rows {
+                    push_abs(&mut d, a);
+                    if b != a {
+                        push_abs(&mut d, b);
+                    }
+                }
+                self.last_bracket_rows = bracket_rows;
+            }
         }
         if d == Damage::default()
             && !self.chrome_dirty
@@ -2497,7 +2680,7 @@ impl App {
         let row = self.view.top()
             + (self.pointer.1.saturating_sub(body.y) / font.ch).min(self.view.rows().saturating_sub(1)) as u64;
         let screen_row = row.saturating_sub(self.view.top()) as usize;
-        let column = self.pointer.0.saturating_sub(body.x + GUTTER_COLS * font.cw) / font.cw;
+        let column = self.pointer.0.saturating_sub(body.x + self.text_start_px(font.cw)) / font.cw;
         let columns = self.columns() as usize;
         let bytes = self.view.line(screen_row).unwrap_or_default();
         let cells = text::cells(bytes, columns, self.settings.editor.tab_size as usize);
@@ -2720,6 +2903,20 @@ impl App {
             .visible_hits(self.view.active_id(), wrap_context.map_or(0, |context| context.key.source.revision));
         #[cfg(feature = "frame-harness")]
         let trace_paint_allowed = self.content_trace_paint_allowed();
+        let gutter_cols = self.gutter_cols();
+        let pad_left = text_pad_left(&self.ui);
+        let cw_carets = caret_width(&self.ui);
+        let show_ws = self.settings.editor.show_whitespace;
+        let active_cursor_row = (!hex_active && !projection_owns_body && !self.view.compare.open)
+            .then(|| self.view.editor().and_then(|e| e.byte_position(e.primary_cursor().head).ok().map(|p| p.0)))
+            .flatten();
+        let bracket_pair = (!hex_active && !wrap_active && !projection_owns_body && !self.view.compare.open)
+            .then(|| {
+                self.view
+                    .editor()
+                    .and_then(|e| find_matching_bracket(&self.view, e, self.settings.editor.tab_size as usize))
+            })
+            .flatten();
         let mut wrapped_paint = self.wrap.paint(wrap_identity.map(|(key, _)| key));
         let hex_source = self.view.hex_source();
         let hex_read_only = hex_active && self.view.document_busy(self.view.active_id());
@@ -2781,6 +2978,19 @@ impl App {
             p.full || p.rows.contains(&0) || document_rows().any(|row| row == 0),
             !trace_paint_allowed || projection_owns_body,
         );
+        let ins_carets = caret_inset(&self.ui, ch);
+        let row_paint = |row: usize| RowPaint {
+            gutter_cols,
+            pad_left,
+            caret_w: cw_carets,
+            caret_ins: ins_carets,
+            show_whitespace: show_ws,
+            active_cursor_row,
+            bracket_pair,
+            search_panel: Some(&self.search_panel),
+            workspace: Some(&self.view),
+            _row: row,
+        };
         if p.full {
             font.invalidate_rows();
             pixels.fill(bg());
@@ -2797,11 +3007,15 @@ impl App {
                         theme,
                         &spans,
                         wrapped_hits.iter().map(|hit| hit.offset..hit.offset.saturating_add(hit.len)),
+                        gutter_cols,
+                        pad_left,
+                        cw_carets,
+                        ins_carets,
+                        active_cursor_row,
+                        show_ws,
                     );
                 } else {
-                    draw_row(body_pixels, bw, font, &self.view, row, self.horizontal, &spans);
-                    search_ui::draw_marks(&self.search_panel, body_pixels, bw, font, &self.view, row);
-                    draw_editor_marks(body_pixels, bw, font, &self.view, row, self.view.line_offset(row));
+                    draw_row_polished(body_pixels, bw, font, &self.view, row, self.horizontal, &spans, &row_paint(row));
                 }
             }
             tabs::composite(body_pixels, bw, pixels, w, body, Rect { x: 0, y: 0, w: bw, h: bh });
@@ -2842,11 +3056,15 @@ impl App {
                         theme,
                         &spans,
                         wrapped_hits.iter().map(|hit| hit.offset..hit.offset.saturating_add(hit.len)),
+                        gutter_cols,
+                        pad_left,
+                        cw_carets,
+                        ins_carets,
+                        active_cursor_row,
+                        show_ws,
                     );
                 } else {
-                    draw_row(body_pixels, bw, font, &self.view, row, self.horizontal, &spans);
-                    search_ui::draw_marks(&self.search_panel, body_pixels, bw, font, &self.view, row);
-                    draw_editor_marks(body_pixels, bw, font, &self.view, row, self.view.line_offset(row));
+                    draw_row_polished(body_pixels, bw, font, &self.view, row, self.horizontal, &spans, &row_paint(row));
                 }
                 let area = Rect { x: 0, y: row * ch, w: bw, h: ch };
                 tabs::composite(body_pixels, bw, pixels, w, body, area);
@@ -2986,12 +3204,18 @@ impl App {
             let vr = Rect { x: bw.saturating_sub(bar), y: 0, w: bar.min(bw), h: vertical.length };
             let hr = Rect { x: 0, y: vertical.length, w: bw, h: bar.min(bh.saturating_sub(vertical.length)) };
             let track = chrome::mix(bg(), fg(), 0x0a);
-            Canvas::new(body_pixels, bw).fill(vr, track);
-            Canvas::new(body_pixels, bw).fill(hr, track);
-            // Hairlines keep the bars distinct from text and from a signal strip.
             let edge = chrome::mix(bg(), fg(), 0x1c);
-            Canvas::new(body_pixels, bw).fill(Rect { w: line.min(vr.w), ..vr }, edge);
-            Canvas::new(body_pixels, bw).fill(Rect { h: line.min(hr.h), ..hr }, edge);
+            let v_active = vertical.maximum > 0;
+            let h_active = horizontal.maximum > 0;
+            // Empty scrollbar tracks match editor background with no hairline (zero jitter).
+            Canvas::new(body_pixels, bw).fill(vr, if v_active { track } else { bg() });
+            Canvas::new(body_pixels, bw).fill(hr, if h_active { track } else { bg() });
+            if v_active {
+                Canvas::new(body_pixels, bw).fill(Rect { w: line.min(vr.w), ..vr }, edge);
+            }
+            if h_active {
+                Canvas::new(body_pixels, bw).fill(Rect { h: line.min(hr.h), ..hr }, edge);
+            }
             let thumb = |active: bool, hovered: bool| {
                 let amount = if active {
                     0xa0
@@ -3169,6 +3393,7 @@ impl App {
         }
         if self.search_panel.is_open() {
             if let Some(ui_font) = self.ui_font.as_mut() {
+                self.search_view.unfocused = self.search_unfocused;
                 self.search_area = search_view::draw(
                     &self.search_panel,
                     pixels,
@@ -3546,6 +3771,158 @@ fn horizontal_extent(view: &View, columns: usize, tab_size: usize) -> (u64, u64)
     (page, maximum.saturating_add(page))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BgSpan {
+    start: usize,
+    end: usize,
+    color: u32,
+}
+
+fn bg_at(col: usize, base: u32, spans: &[BgSpan]) -> u32 {
+    if spans.is_empty() {
+        return base;
+    }
+    let mut color = base;
+    for span in spans {
+        if col >= span.start && col < span.end {
+            color = span.color;
+        }
+    }
+    color
+}
+
+struct RowPaint<'a> {
+    gutter_cols: usize,
+    pad_left: usize,
+    caret_w: usize,
+    caret_ins: usize,
+    show_whitespace: bool,
+    active_cursor_row: Option<u64>,
+    bracket_pair: Option<[(u64, usize); 2]>,
+    search_panel: Option<&'a kwil_view_model::search_panel::SearchPanel>,
+    workspace: Option<&'a Workspace>,
+    _row: usize,
+}
+
+fn bracket_info(b: u8) -> Option<(u8, bool)> {
+    match b {
+        b'(' => Some((b')', true)),
+        b'[' => Some((b']', true)),
+        b'{' => Some((b'}', true)),
+        b')' => Some((b'(', false)),
+        b']' => Some((b'[', false)),
+        b'}' => Some((b'{', false)),
+        _ => None,
+    }
+}
+
+/// Strictly in-memory bracket matcher over the currently loaded viewport rows
+/// (bounded to 64 KiB, zero disk I/O). Returns `[(abs_row, visual_col); 2]`.
+fn find_matching_bracket(view: &View, editor: &kwil_view_model::Editor, tab_size: usize) -> Option<[(u64, usize); 2]> {
+    const MAX_SCAN_BYTES: usize = 64 * 1024;
+    let head = editor.primary_cursor().head;
+    let (abs_row, abs_byte) = editor.byte_position(head).ok()?;
+    let top = view.top();
+    let vis_rows = view.rows();
+    let rel_row = abs_row.checked_sub(top)? as usize;
+    if rel_row >= vis_rows {
+        return None;
+    }
+    let line_off = view.line_offset(rel_row);
+    let line = view.line(rel_row)?;
+    let local = abs_byte.checked_sub(line_off)? as usize;
+    let (start_byte, open_b, match_b, forward) = if let Some(&b) = line.get(local)
+        && let Some((m, fwd)) = bracket_info(b)
+    {
+        (local, b, m, fwd)
+    } else if local > 0
+        && let Some(&b) = line.get(local - 1)
+        && let Some((m, fwd)) = bracket_info(b)
+    {
+        (local - 1, b, m, fwd)
+    } else {
+        return None;
+    };
+    let mut depth = 0i32;
+    let mut scanned = 0usize;
+    let mut found: Option<(usize, usize)> = None;
+    if forward {
+        'outer: for r in rel_row..vis_rows {
+            let Some(bytes) = view.line(r) else { break };
+            let from = if r == rel_row { start_byte } else { 0 };
+            for (i, &b) in bytes.iter().enumerate().skip(from) {
+                scanned += 1;
+                if scanned > MAX_SCAN_BYTES {
+                    break 'outer;
+                }
+                if b == open_b {
+                    depth += 1;
+                } else if b == match_b {
+                    depth -= 1;
+                    if depth == 0 {
+                        found = Some((r, i));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    } else {
+        'outer: for r in (0..=rel_row).rev() {
+            let Some(bytes) = view.line(r) else { break };
+            let to = if r == rel_row { start_byte } else { bytes.len().saturating_sub(1) };
+            for i in (0..=to.min(bytes.len().saturating_sub(1))).rev() {
+                let b = bytes[i];
+                scanned += 1;
+                if scanned > MAX_SCAN_BYTES {
+                    break 'outer;
+                }
+                if b == open_b {
+                    depth += 1;
+                } else if b == match_b {
+                    depth -= 1;
+                    if depth == 0 {
+                        found = Some((r, i));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    let (end_rel, end_byte) = found?;
+    let c0 = kwil_view_model::grid::column_of_byte(line, start_byte, usize::MAX / 2, tab_size);
+    let c1 = kwil_view_model::grid::column_of_byte(view.line(end_rel)?, end_byte, usize::MAX / 2, tab_size);
+    Some([(top + rel_row as u64, c0), (top + end_rel as u64, c1)])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_whitespace_space(buf: &mut [u32], stride: usize, x: usize, y: usize, cw: usize, ch: usize, color: u32) {
+    let d = (cw / 4).clamp(2, 3);
+    let dx = x + cw.saturating_sub(d) / 2;
+    let dy = y + ch.saturating_sub(d) / 2;
+    Canvas::new(buf, stride).fill(Rect { x: dx, y: dy, w: d, h: d }, color);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_whitespace_tab(buf: &mut [u32], stride: usize, x: usize, y: usize, w: usize, ch: usize, color: u32) {
+    if w < 6 || ch < 6 {
+        return;
+    }
+    let mid_y = y + ch / 2;
+    let pad = 2.min(w / 4);
+    let x0 = x + pad;
+    let x1 = (x + w).saturating_sub(pad);
+    if x1 <= x0 + 2 {
+        return;
+    }
+    let mut canvas = Canvas::new(buf, stride);
+    canvas.fill(Rect { x: x0, y: mid_y, w: x1 - x0, h: 1 }, color);
+    let head = 2.min((x1 - x0) / 2).min(ch / 4);
+    for step in 1..=head {
+        canvas.pixel((x1 - 1 - step) as i64, (mid_y as i64) - step as i64, color);
+        canvas.pixel((x1 - 1 - step) as i64, (mid_y as i64) + step as i64, color);
+    }
+}
+
 struct AsciiRow<'a> {
     buf: &'a mut [u32],
     stride: usize,
@@ -3554,6 +3931,9 @@ struct AsciiRow<'a> {
     col: usize,
     columns: usize,
     bg: u32,
+    bg_spans: &'a [BgSpan],
+    show_whitespace: bool,
+    ws_color: u32,
 }
 
 impl AsciiRow<'_> {
@@ -3564,10 +3944,35 @@ impl AsciiRow<'_> {
                 break;
             }
             if b == b'\t' {
-                self.col += tab - (self.col % tab);
+                let advance = (tab - (self.col % tab)).min(self.columns - self.col);
+                if self.show_whitespace {
+                    draw_whitespace_tab(
+                        self.buf,
+                        self.stride,
+                        self.gutter + self.col * cw,
+                        self.y,
+                        advance * cw,
+                        ch,
+                        self.ws_color,
+                    );
+                }
+                self.col += advance;
                 continue;
             }
-            if b != b' ' {
+            if b == b' ' {
+                if self.show_whitespace {
+                    draw_whitespace_space(
+                        self.buf,
+                        self.stride,
+                        self.gutter + self.col * cw,
+                        self.y,
+                        cw,
+                        ch,
+                        self.ws_color,
+                    );
+                }
+            } else {
+                let cell_bg = bg_at(self.col, self.bg, self.bg_spans);
                 copy_tile(
                     self.buf,
                     self.stride,
@@ -3575,7 +3980,7 @@ impl AsciiRow<'_> {
                     self.y,
                     cw,
                     ch,
-                    font.tile(b, fg, self.bg),
+                    font.tile(b, fg, cell_bg),
                 );
             }
             self.col += 1;
@@ -3591,10 +3996,22 @@ impl AsciiRow<'_> {
             self.draw_plain(font, slice, fg);
             return;
         }
-        let (cw, tab) = (font.cw, font.tab_size().max(1));
+        let (cw, ch, tab) = (font.cw, font.ch, font.tab_size().max(1));
         for (idx, chunk) in slice.split(|&b| b == b'\t').enumerate() {
             if idx > 0 {
-                self.col += tab - (self.col % tab);
+                let advance = (tab - (self.col % tab)).min(self.columns.saturating_sub(self.col));
+                if self.show_whitespace && advance > 0 {
+                    draw_whitespace_tab(
+                        self.buf,
+                        self.stride,
+                        self.gutter + self.col * cw,
+                        self.y,
+                        advance * cw,
+                        ch,
+                        self.ws_color,
+                    );
+                }
+                self.col += advance;
                 if self.col >= self.columns {
                     break;
                 }
@@ -3603,27 +4020,80 @@ impl AsciiRow<'_> {
             if draw_len == 0 {
                 continue;
             }
-            if font.shapes_ligatures(&chunk[..draw_len]) {
-                draw_text(
-                    self.buf,
-                    self.stride,
-                    font,
-                    self.gutter + self.col * cw,
-                    self.y,
-                    &chunk[..draw_len],
-                    draw_len,
-                    fg,
-                    self.bg,
-                );
-                self.col += draw_len;
-            } else {
-                self.draw_plain(font, &chunk[..draw_len], fg);
+            // Split ligature chunks only when background span color changes so
+            // highlighted glyphs never get mismatched edge backgrounds.
+            let mut off = 0usize;
+            while off < draw_len {
+                let cur_bg = bg_at(self.col, self.bg, self.bg_spans);
+                let mut end = off + 1;
+                while end < draw_len && bg_at(self.col + (end - off), self.bg, self.bg_spans) == cur_bg {
+                    end += 1;
+                }
+                let run = &chunk[off..end];
+                if font.shapes_ligatures(run) {
+                    draw_text(
+                        self.buf,
+                        self.stride,
+                        font,
+                        self.gutter + self.col * cw,
+                        self.y,
+                        run,
+                        run.len(),
+                        fg,
+                        cur_bg,
+                    );
+                    if self.show_whitespace {
+                        for (j, &b) in run.iter().enumerate() {
+                            if b == b' ' {
+                                draw_whitespace_space(
+                                    self.buf,
+                                    self.stride,
+                                    self.gutter + (self.col + j) * cw,
+                                    self.y,
+                                    cw,
+                                    ch,
+                                    self.ws_color,
+                                );
+                            }
+                        }
+                    }
+                    self.col += run.len();
+                } else {
+                    self.draw_plain(font, run, fg);
+                }
+                off = end;
             }
         }
     }
 }
 
+#[cfg(test)]
 fn draw_row(
+    buf: &mut [u32],
+    w: usize,
+    font: &mut Font,
+    view: &View,
+    r: usize,
+    horizontal: u64,
+    spans: &[&kwil_view_model::highlighting::Span],
+) {
+    let rp = RowPaint {
+        gutter_cols: GUTTER_COLS,
+        pad_left: 0,
+        caret_w: 2,
+        caret_ins: 0,
+        show_whitespace: false,
+        active_cursor_row: None,
+        bracket_pair: None,
+        search_panel: None,
+        workspace: None,
+        _row: r,
+    };
+    draw_row_polished(buf, w, font, view, r, horizontal, spans, &rp);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_row_polished(
     buf: &mut [u32],
     w: usize,
     font: &mut Font,
@@ -3631,29 +4101,121 @@ fn draw_row(
     r: usize,
     _horizontal: u64,
     spans: &[&kwil_view_model::highlighting::Span],
+    rp: &RowPaint<'_>,
 ) {
+    use kwil_core_commands::theme::UiRole;
+    let theme = &theme_ui::chrome();
     let (cw, ch) = (font.cw, font.ch);
     let y = r * ch;
-    let gutter = GUTTER_COLS * cw;
-    Canvas::new(buf, w).fill(Rect { x: 0, y, w: gutter.min(w), h: ch }, gutter_bg());
-    Canvas::new(buf, w).fill(Rect { x: gutter, y, w: w.saturating_sub(gutter), h: ch }, bg());
-    if let Some(text) = view.line(r) {
-        let num = format!("{:>7}{}", view.line_number(r), if view.log_marked(view.line_number(r)) { '*' } else { ' ' });
-        draw_text(buf, w, font, 0, y, num.as_bytes(), GUTTER_COLS, gutter_fg(), gutter_bg());
-        let columns = w.saturating_sub(gutter + BAR) / cw;
-        let source = view.line_source(r);
-        let row_spans = source.as_ref().map_or(&[][..], |source| {
-            let first = spans.partition_point(|span| span.range.end <= source.start as usize);
-            let last = spans.partition_point(|span| span.range.start < source.end as usize);
-            &spans[first..last.max(first)]
-        });
-        if text.iter().take(columns).all(|&b| b == b'\t' || (32..127).contains(&b)) {
-            let normal_fg = fg();
-            let mut ascii = AsciiRow { buf, stride: w, gutter, y, col: 0, columns, bg: bg() };
-            if row_spans.is_empty() {
-                ascii.draw(font, text, normal_fg);
-                return;
+    let gutter_px = (rp.gutter_cols * cw).min(w);
+    let text_x = (gutter_px + rp.pad_left).min(w);
+    let editor_bg = theme_ui::rgb(theme, UiRole::Background);
+    let has_line = view.line(r).is_some();
+    let abs_row = view.top() + r as u64;
+    let is_active_row = has_line && rp.active_cursor_row == Some(abs_row);
+    let base_bg = if is_active_row { theme_ui::rgb(theme, UiRole::LineHighlight) } else { editor_bg };
+    if has_line {
+        let gbg = theme_ui::rgb(theme, UiRole::GutterBackground);
+        let border = theme_ui::rgb(theme, UiRole::Border);
+        Canvas::new(buf, w).fill(Rect { x: 0, y, w: gutter_px, h: ch }, gbg);
+        if gutter_px > 0 {
+            Canvas::new(buf, w).fill(Rect { x: gutter_px - 1, y, w: 1, h: ch }, chrome::mix(gbg, border, 0xa0));
+        }
+        Canvas::new(buf, w).fill(Rect { x: gutter_px, y, w: w.saturating_sub(gutter_px), h: ch }, base_bg);
+    } else {
+        // Leave empty space past EOF clean without heavy gutter background.
+        Canvas::new(buf, w).fill(Rect { x: 0, y, w, h: ch }, editor_bg);
+        return;
+    }
+    let Some(text) = view.line(r) else { return };
+    let line_num = view.line_number(r);
+    let num_width = rp.gutter_cols.saturating_sub(2);
+    let num = format!("{:>width$}{}", line_num, if view.log_marked(line_num) { '*' } else { ' ' }, width = num_width);
+    let num_fg = if is_active_row {
+        theme_ui::rgb(theme, UiRole::Foreground)
+    } else {
+        theme_ui::rgb(theme, UiRole::GutterForeground)
+    };
+    let gbg = theme_ui::rgb(theme, UiRole::GutterBackground);
+    draw_text(buf, w, font, 0, y, num.as_bytes(), rp.gutter_cols.saturating_sub(1), num_fg, gbg);
+
+    let columns = w.saturating_sub(text_x + BAR) / cw.max(1);
+    let mut bg_spans: Vec<BgSpan> = Vec::new();
+    // Paint highlight backgrounds BEFORE text glyphs so glyphs keep full contrast.
+    if let (Some(panel), Some(ws)) = (rp.search_panel, rp.workspace) {
+        let search_col = crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::SearchMatch), SEARCH_BLEND);
+        for range in panel.highlight_columns(ws, r, columns) {
+            let a = (range.start as usize).min(columns);
+            let b = (range.end as usize).min(columns);
+            if b > a {
+                bg_spans.push(BgSpan { start: a, end: b, color: search_col });
             }
+        }
+    }
+    let horizontal = view.line_offset(r);
+    if let Some(editor) = view.editor()
+        && let (Ok(range), Ok(selections)) = (editor.line_range(abs_row), editor.selection_ranges(abs_row))
+        && !selections.is_empty()
+    {
+        let sel_col = crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::Selection), SELECTION_BLEND);
+        let max_cols = columns.min(4096);
+        let limit = text.len().min(max_cols.saturating_mul(256).min(64 * 1024));
+        let slice = &text[..kwil_view_model::grid::boundary(text, limit)];
+        kwil_view_model::grid::visit(slice, font.tab_size(), |_, cell_bytes, cell_col, cell_width| {
+            if cell_col + cell_width > max_cols {
+                return false;
+            }
+            let source =
+                range.start + horizontal + cell_bytes.start as u64..range.start + horizontal + cell_bytes.end as u64;
+            if selections.iter().any(|selection| selection.start < source.end && source.start < selection.end) {
+                let start = cell_col;
+                let end = (cell_col + cell_width).min(columns);
+                if end > start {
+                    if let Some(last) = bg_spans.last_mut()
+                        && last.color == sel_col
+                        && last.end == start
+                    {
+                        last.end = end;
+                    } else {
+                        bg_spans.push(BgSpan { start, end, color: sel_col });
+                    }
+                }
+            }
+            cell_col + cell_width < max_cols
+        });
+    }
+    for span in &bg_spans {
+        let x0 = (text_x + span.start * cw).min(w);
+        let x1 = (text_x + span.end * cw).min(w);
+        if x1 > x0 {
+            Canvas::new(buf, w).fill(Rect { x: x0, y, w: x1 - x0, h: ch }, span.color);
+        }
+    }
+
+    let ws_color = theme_ui::rgb(theme, UiRole::Whitespace);
+    let source = view.line_source(r);
+    let row_spans = source.as_ref().map_or(&[][..], |source| {
+        let first = spans.partition_point(|span| span.range.end <= source.start as usize);
+        let last = spans.partition_point(|span| span.range.start < source.end as usize);
+        &spans[first..last.max(first)]
+    });
+    if text.iter().take(columns).all(|&b| b == b'\t' || (32..127).contains(&b)) {
+        let normal_fg = theme_ui::rgb(theme, UiRole::Foreground);
+        let mut ascii = AsciiRow {
+            buf,
+            stride: w,
+            gutter: text_x,
+            y,
+            col: 0,
+            columns,
+            bg: base_bg,
+            bg_spans: &bg_spans,
+            show_whitespace: rp.show_whitespace,
+            ws_color,
+        };
+        if row_spans.is_empty() {
+            ascii.draw(font, text, normal_fg);
+        } else {
             let base = source.unwrap().start as usize;
             let mut pos = 0usize;
             for span in row_spans {
@@ -3674,90 +4236,105 @@ fn draw_row(
             if pos < text.len() && ascii.col < columns {
                 ascii.draw(font, &text[pos..], normal_fg);
             }
-            return;
         }
-        draw_text(buf, w, font, gutter, y, text, columns, fg(), bg());
-        if let Some(source) = source
-            && !row_spans.is_empty()
-        {
-            let cells = text::cells(text, columns, font.tab_size());
-            // The existing RTL renderer owns visual placement for the whole
-            // paragraph; logical cell overlays must not disturb that ordering.
-            if !cells.iter().any(|cell| shaping::needs_bidi(&cell.text)) {
-                for cell in cells {
-                    let offset = source.start as usize + cell.bytes.start;
-                    let index = spans.partition_point(|span| span.range.end <= offset);
-                    if let Some(span) = spans.get(index).filter(|span| span.range.start <= offset)
-                        && cell.text != "\t"
-                    {
-                        let color = theme_ui::syntax_rgb(span.class);
-                        let x = gutter + cell.column * cw;
-                        Canvas::new(buf, w).fill(Rect { x, y, w: cell.width * cw, h: ch }, bg());
-                        draw_text(buf, w, font, x, y, cell.text.as_bytes(), cell.width, color, bg());
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn draw_editor_marks(buf: &mut [u32], w: usize, font: &Font, view: &View, row: usize, horizontal: u64) {
-    let Some(editor) = view.editor() else {
-        return;
-    };
-    let absolute_row = view.top() + row as u64;
-    let gutter = GUTTER_COLS * font.cw;
-    let columns = w.saturating_sub(gutter + BAR) / font.cw;
-    if let (Ok(range), Ok(selections), Some(line)) =
-        (editor.line_range(absolute_row), editor.selection_ranges(absolute_row), view.line(row))
-        && !selections.is_empty()
-    {
-        let selection = theme_ui::rgb(&theme_ui::chrome(), kwil_core_commands::theme::UiRole::Selection);
-        let max_cols = columns.min(4096);
-        let limit = line.len().min(max_cols.saturating_mul(256).min(64 * 1024));
-        let slice = &line[..kwil_view_model::grid::boundary(line, limit)];
-        let max_y = ((row + 1) * font.ch).min(buf.len() / w.max(1));
-        kwil_view_model::grid::visit(slice, font.tab_size(), |_, cell_bytes, cell_col, cell_width| {
-            if cell_col + cell_width > max_cols {
-                return false;
-            }
-            let source =
-                range.start + horizontal + cell_bytes.start as u64..range.start + horizontal + cell_bytes.end as u64;
-            if selections.iter().any(|selection| selection.start < source.end && source.start < selection.end) {
-                let start = cell_col;
-                let end = (cell_col + cell_width).min(columns);
-                if end > start {
-                    let x0 = (gutter + start * font.cw).min(w);
-                    let x1 = (gutter + end * font.cw).min(w);
-                    for y in row * font.ch..max_y {
-                        for x in x0..x1 {
-                            let pixel = &mut buf[y * w + x];
-                            *pixel = crate::canvas::blend(*pixel, selection, 100);
+    } else {
+        let normal_fg = theme_ui::rgb(theme, UiRole::Foreground);
+        if bg_spans.is_empty() {
+            draw_text(buf, w, font, text_x, y, text, columns, normal_fg, base_bg);
+            if let Some(source) = source
+                && !row_spans.is_empty()
+            {
+                let cells = text::cells(text, columns, font.tab_size());
+                if !cells.iter().any(|cell| shaping::needs_bidi(&cell.text)) {
+                    for cell in cells {
+                        let offset = source.start as usize + cell.bytes.start;
+                        let index = spans.partition_point(|span| span.range.end <= offset);
+                        if let Some(span) = spans.get(index).filter(|span| span.range.start <= offset)
+                            && cell.text != "\t"
+                        {
+                            let color = theme_ui::syntax_rgb(span.class);
+                            let x = text_x + cell.column * cw;
+                            Canvas::new(buf, w).fill(Rect { x, y, w: cell.width * cw, h: ch }, base_bg);
+                            draw_text(buf, w, font, x, y, cell.text.as_bytes(), cell.width, color, base_bg);
                         }
                     }
                 }
             }
-            cell_col + cell_width < max_cols
-        });
-    }
-    for cursor in editor.cursors() {
-        if let Ok((cursor_row, byte)) = editor.byte_position(cursor.head)
-            && cursor_row == absolute_row
-            && byte >= horizontal
-        {
-            let line = view.line(row).unwrap_or_default();
-            let local = byte - horizontal;
-            let column = kwil_view_model::grid::column_of_byte(
-                line,
-                local.min(usize::MAX as u64) as usize,
-                columns,
-                font.tab_size(),
-            );
-            if column >= columns {
-                continue;
+        } else {
+            let cells = text::cells(text, columns, font.tab_size());
+            if !cells.iter().any(|cell| shaping::needs_bidi(&cell.text)) {
+                for cell in cells {
+                    let cbg = bg_at(cell.column, base_bg, &bg_spans);
+                    let x = text_x + cell.column * cw;
+                    if cell.text == "\t" {
+                        if rp.show_whitespace {
+                            draw_whitespace_tab(buf, w, x, y, cell.width * cw, ch, ws_color);
+                        }
+                        continue;
+                    }
+                    if cell.text == " " {
+                        if rp.show_whitespace {
+                            draw_whitespace_space(buf, w, x, y, cw, ch, ws_color);
+                        }
+                        continue;
+                    }
+                    let color = source
+                        .as_ref()
+                        .and_then(|source| {
+                            let offset = source.start as usize + cell.bytes.start;
+                            let index = spans.partition_point(|span| span.range.end <= offset);
+                            spans.get(index).filter(|span| span.range.start <= offset)
+                        })
+                        .map_or(normal_fg, |span| theme_ui::syntax_rgb(span.class));
+                    draw_text(buf, w, font, x, y, cell.text.as_bytes(), cell.width, color, cbg);
+                }
+            } else {
+                draw_text(buf, w, font, text_x, y, text, columns, normal_fg, base_bg);
             }
-            Canvas::new(buf, w)
-                .fill(Rect { x: gutter + column * font.cw, y: row * font.ch, w: 2, h: font.ch }, status_fg());
+        }
+    }
+
+    // Subtle bracket-match highlight ring around matched `()[]{}` cells.
+    if let Some(pair) = rp.bracket_pair {
+        let ring = chrome::mix(base_bg, theme_ui::rgb(theme, UiRole::Accent), 0x90);
+        let mut drawn_first = None;
+        for (br_row, br_col) in pair {
+            if br_row == abs_row && br_col < columns && drawn_first != Some(br_col) {
+                drawn_first = Some(br_col);
+                let x = text_x + br_col * cw;
+                let mut canvas = Canvas::new(buf, w);
+                canvas.fill(Rect { x, y, w: cw, h: 1 }, ring);
+                canvas.fill(Rect { x, y: y + ch.saturating_sub(1), w: cw, h: 1 }, ring);
+                canvas.fill(Rect { x, y, w: 1, h: ch }, ring);
+                canvas.fill(Rect { x: x + cw.saturating_sub(1), y, w: 1, h: ch }, ring);
+            }
+        }
+    }
+
+    // Draw carets using UiRole::Cursor with DPI-scaled width and vertical inset.
+    if let Some(editor) = view.editor() {
+        let cursor_color = theme_ui::rgb(theme, UiRole::Cursor);
+        let caret_h = ch.saturating_sub(2 * rp.caret_ins).max(1);
+        for cursor in editor.cursors() {
+            if let Ok((cursor_row, byte)) = editor.byte_position(cursor.head)
+                && cursor_row == abs_row
+                && byte >= horizontal
+            {
+                let local = byte - horizontal;
+                let column = kwil_view_model::grid::column_of_byte(
+                    text,
+                    local.min(usize::MAX as u64) as usize,
+                    columns,
+                    font.tab_size(),
+                );
+                if column >= columns {
+                    continue;
+                }
+                Canvas::new(buf, w).fill(
+                    Rect { x: text_x + column * cw, y: y + rp.caret_ins, w: rp.caret_w, h: caret_h },
+                    cursor_color,
+                );
+            }
         }
     }
 }
@@ -4905,6 +5482,7 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                     self.search_unfocused = true;
+                    self.search_dirty = true;
                     if let Some(keys) = &mut self.keys {
                         keys.cancel_pending();
                         keys.set_context(kwil_core_commands::Context::Editor);
