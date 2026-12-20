@@ -1496,11 +1496,6 @@ impl App {
         }
         self.logs.owns_point(self.pointer)
     }
-    pub(super) fn logs_wheel(&mut self, up: bool) -> bool {
-        let lines = if up { 1.0 } else { -1.0 };
-        self.logs_wheel_delta(MouseScrollDelta::LineDelta(0.0, lines))
-    }
-
     pub(super) fn logs_wheel_delta(&mut self, delta: MouseScrollDelta) -> bool {
         if !self.logs.open || self.logs_blocked() {
             return false;
