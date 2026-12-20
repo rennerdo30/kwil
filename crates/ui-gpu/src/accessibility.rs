@@ -167,6 +167,219 @@ mod tests {
         assert!(changed.nodes[&NodeId(ROW)].value().unwrap().is_empty());
         document_ui::fixtures::settle_app(app);
     }
+
+    #[test]
+    fn hex_active_hides_editor_text_and_ignores_set_text_selection() {
+        let (mut app, rx) = host("secret text underneath hex");
+        app.view.editor_mut().unwrap().set_cursors(vec![kwil_view_model::Cursor::caret(0)], 0).unwrap();
+        let before = app.accessibility_snapshot(false);
+        assert!(before.nodes[&EDITOR].text_selection().is_some());
+        assert!(before.nodes[&EDITOR].supports_action(Action::SetTextSelection));
+        assert!(
+            before.text.keys().any(|id| before.nodes[id].value().is_some_and(|v| v.contains("secret"))),
+            "text mode exposes text editor lines"
+        );
+        // Open a temporary raw file in Hex mode directly and wait for worker wakes.
+        let root = crate::test_support::directory("kwil-a11y-hex").unwrap();
+        let path = root.join("physical.bin");
+        std::fs::write(&path, b"HEXDATA!").unwrap();
+        app.start_document_at(Some(root.join("recovery")));
+        let drain_until = |app: &mut App, pred: &dyn Fn(&mut App) -> bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !pred(app) {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                let event = rx.recv_timeout(rem).unwrap();
+                match event {
+                    UserEvent::DocumentReady => {
+                        app.document_ready();
+                        document_ui::fixtures::publish(app);
+                    }
+                    UserEvent::Notice(notice) => {
+                        let d = app.view.set_notice(notice);
+                        app.apply(d);
+                    }
+                    _ => {}
+                }
+            }
+        };
+        drain_until(&mut app, &|a| a.view.recovery_ready());
+        app.view.open_hex_path(path.clone(), 3).unwrap();
+        app.apply(kwil_view_model::hex_session::body_damage());
+        drain_until(&mut app, &|a| {
+            a.view.hex_active() && a.view.hex_session().is_some_and(|s| s.row(a.view.hex_source(), 0).is_some())
+        });
+        assert!(app.view.hex_active());
+        let hex_snap = app.accessibility_snapshot(false);
+        assert_eq!(hex_snap.nodes[&EDITOR].label(), Some("Hex view"));
+        assert!(hex_snap.nodes[&EDITOR].is_read_only());
+        assert!(hex_snap.nodes[&EDITOR].text_selection().is_none());
+        assert!(!hex_snap.nodes[&EDITOR].supports_action(Action::SetTextSelection));
+        let exposed: String = hex_snap.text.keys().map(|id| hex_snap.nodes[id].value().unwrap()).collect();
+        assert!(!exposed.contains("secret"), "hex view must not leak hidden text editor lines: {exposed}");
+        assert!(exposed.contains("HEXDATA!"), "hex view should expose rendered hex rows: {exposed}");
+        // Wait for worker idle and cleanly shut down before settling (matches hex_host::tests::stop).
+        let idle_pred = |a: &mut App| {
+            let t = a.document.live.transport.as_ref().unwrap().status();
+            !t.closed
+                && !t.worker_done
+                && t.failure.is_none()
+                && !t.occupied
+                && !t.retry_pending
+                && !t.retry_acknowledgement_required
+                && !a.view.document_busy(a.view.active_id())
+                && !a.view.file_saves_pending()
+                && a.view.recovery_notice().is_none()
+        };
+        drain_until(&mut app, &idle_pred);
+        app.view.request_window_close(true).unwrap();
+        drain_until(&mut app, &|a| a.view.wants_exit() && !a.view.file_saves_pending());
+        drain_until(&mut app, &|a| a.may_exit());
+        document_ui::fixtures::settle_app(app);
+        drop(rx);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn hosted_file_types_page_replaces_hidden_settings_rows() {
+        use kwil_core_commands::associations::{
+            AssociationAdapter, AssociationError, AssociationPlatform, Change, DefaultChoice, Location, StoredValue,
+            ValueBudget,
+        };
+        use kwil_view_model::file_type_registration::{FileTypeRegistration, RegistrationContext, RegistrationLimits};
+        struct Dummy;
+        impl AssociationAdapter for Dummy {
+            fn owner(&self) -> String {
+                "dummy".into()
+            }
+            fn read(&mut self, _: &Location) -> Result<Option<StoredValue>, AssociationError> {
+                Ok(None)
+            }
+            fn read_bounded(
+                &mut self,
+                _: &Location,
+                _: &mut ValueBudget,
+            ) -> Result<Option<StoredValue>, AssociationError> {
+                Ok(None)
+            }
+            fn write(&mut self, _: &Location, _: Option<&StoredValue>) -> Result<(), AssociationError> {
+                Ok(())
+            }
+            fn sync_restored(&mut self, _: &[Change]) -> Result<(), AssociationError> {
+                Ok(())
+            }
+        }
+        let mut app = start("hello");
+        let dir = std::env::temp_dir().join(format!("kwil-a11y-ft-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let service = FileTypeRegistration::start(
+            dir.join("journal.log"),
+            RegistrationContext {
+                platform: AssociationPlatform::Windows,
+                executable: dir.join("kwil.exe"),
+                content_types: Default::default(),
+                default_choice: DefaultChoice::KeepCurrent,
+                limits: RegistrationLimits::RootAdopted256,
+            },
+            || Ok(Dummy),
+            std::sync::Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut panel = kwil_view_model::settings_session::SettingsSession::start(
+            dir.join("settings.toml"),
+            std::sync::Arc::new(|| {}),
+        )
+        .unwrap();
+        panel.open();
+        app.settings_panel = Some(panel);
+        app.file_types = Some(filetypes_ui::Page { service, ui: Default::default() });
+        app.settings_view.hosted = true;
+        let snap = app.accessibility_snapshot(true);
+        assert_eq!(snap.nodes[&OVERLAY].role(), Role::Dialog);
+        assert_eq!(snap.nodes[&OVERLAY].label(), Some("File types"));
+        assert!(!snap.nodes.contains_key(&QUERY), "hosted File types page must not expose hidden Settings search box");
+        assert!(
+            snap.nodes.values().any(|n| n.role() == Role::Button && n.label() == Some("Back to Settings")),
+            "hosted File types page must expose Back to Settings"
+        );
+        assert!(
+            snap.nodes.values().any(|n| n.role() == Role::CheckBox && n.label() == Some(".txt")),
+            "hosted File types page must expose extension checkboxes"
+        );
+        let _ = app.file_types.take();
+        let _ = app.settings_panel.take();
+        let _ = std::fs::remove_dir_all(&dir);
+        document_ui::fixtures::settle_app(app);
+    }
+
+    #[test]
+    fn welcome_and_about_expose_real_dialog_nodes_instead_of_empty_listbox() {
+        let mut app = start("hello");
+        app.about.open = true;
+        let about_snap = app.accessibility_snapshot(true);
+        assert_eq!(about_snap.nodes[&OVERLAY].role(), Role::Dialog);
+        assert_eq!(about_snap.nodes[&OVERLAY].label(), Some("About Kwil"));
+        assert!(!about_snap.nodes.contains_key(&QUERY), "About must not expose a fake ListBox query input");
+        assert!(
+            about_snap.nodes.values().any(|n| n.role() == Role::Label && n.label().is_some_and(|l| l.contains("Kwil"))),
+            "About must expose readable text labels"
+        );
+        assert!(
+            about_snap.nodes.values().any(|n| n.role() == Role::Button && n.label() == Some("Copy diagnostics")),
+            "About must expose Copy diagnostics button"
+        );
+        app.about.open = false;
+
+        let mut welcome = welcome::Model::default();
+        welcome.ready(true);
+        app.welcome = welcome;
+        let welcome_snap = app.accessibility_snapshot(true);
+        assert_eq!(welcome_snap.nodes[&OVERLAY].role(), Role::Dialog);
+        assert_eq!(welcome_snap.nodes[&OVERLAY].label(), Some("Welcome to Kwil"));
+        assert!(!welcome_snap.nodes.contains_key(&QUERY), "Welcome must not expose a fake ListBox query input");
+        assert!(
+            welcome_snap.nodes.values().any(|n| n.role() == Role::Button && n.label() == Some("Continue")),
+            "Welcome must expose Continue button"
+        );
+        assert!(
+            welcome_snap.nodes.values().any(|n| n.role() == Role::Button && n.label() == Some("Not now")),
+            "Welcome must expose Not now button"
+        );
+        document_ui::fixtures::settle_app(app);
+    }
+
+    #[test]
+    fn escaped_cell_positions_never_jump_mid_byte_or_past_start() {
+        let mut text = String::new();
+        let mut positions = Vec::new();
+        let raw = b"a\x00\xC2\x80b";
+        let cells = text::cells(raw, 40, 4);
+        for cell in cells {
+            push_mapped(&mut text, &mut positions, raw, 10, &cell);
+        }
+        assert!(text.contains("\\x00"), "{text}");
+        for window in positions.windows(2) {
+            assert!(window[0] <= window[1], "positions must be monotonic: {positions:?}");
+        }
+        // Every character of the escaped "\x00" maps cleanly to source byte 11.
+        let esc_start = text.find("\\x00").unwrap();
+        let char_idx = text[..esc_start].chars().count();
+        assert_eq!(&positions[char_idx..char_idx + 4], &[11, 11, 11, 11]);
+    }
+
+    #[test]
+    fn focusing_prompt_option_does_not_mutate_save_path_or_prompt_text() {
+        let mut app = start("dirty");
+        app.view.file_command("file.setLineEnding").unwrap();
+        app.save_path = Some("original".into());
+        if let Some(prompt) = app.view.file_prompt_mut() {
+            prompt.text = "keep-me".into();
+        }
+        let target = Target::Prompt("2".into());
+        app.handle_focus_or_click_prompt(target, Action::Focus);
+        assert_eq!(app.save_path.as_deref(), Some("original"));
+        assert_eq!(app.view.file_prompt().unwrap().text, "keep-me");
+        document_ui::fixtures::settle_app(app);
+    }
 }
 impl Handler {
     fn send(&self, window_event: accesskit_winit::WindowEvent) {
@@ -227,6 +440,14 @@ impl Host {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum AboutTarget {
+    Copy,
+    License,
+    Website,
+    Close,
+}
+
 #[derive(Clone, PartialEq)]
 enum Target {
     Editor,
@@ -236,8 +457,26 @@ enum Target {
     Palette(kwil_core_commands::palette::PaletteAction),
     Setting(usize),
     Panel(usize),
+    Hosted(u32),
+    HostedBack,
+    About(AboutTarget),
+    Welcome(welcome_ui::Action),
     Prompt(String),
     Query,
+}
+
+fn push_mapped_span(text: &mut String, positions: &mut Vec<u64>, span: &str, start: u64, end: u64, exact: bool) {
+    for (offset, ch) in span.char_indices() {
+        positions.push(if exact { (start + offset as u64).min(end) } else { start });
+        text.push(ch);
+    }
+}
+
+fn push_mapped(text: &mut String, positions: &mut Vec<u64>, line_bytes: &[u8], source: u64, cell: &text::Cell) {
+    let start = source + cell.bytes.start as u64;
+    let end = source + cell.bytes.end as u64;
+    let exact = line_bytes.get(cell.bytes.clone()).is_some_and(|raw| raw == cell.text.as_bytes());
+    push_mapped_span(text, positions, &cell.text, start, end, exact);
 }
 
 #[derive(Default)]
@@ -299,6 +538,78 @@ impl Snapshot {
         }
         self.children(OVERLAY, children);
         self.focus = Some(selected.map_or(QUERY, |index| NodeId(ITEM + index as u64)));
+    }
+    fn dialog(&mut self, title: &str) {
+        self.insert(OVERLAY, Role::Dialog, title, None);
+    }
+    fn add_label(&mut self, next: &mut u64, children: &mut Vec<NodeId>, text: impl Into<String>) {
+        let id = NodeId(*next);
+        *next += 1;
+        self.insert(id, Role::Label, text, None);
+        children.push(id);
+    }
+    fn add_button(
+        &mut self,
+        next: &mut u64,
+        children: &mut Vec<NodeId>,
+        label: impl Into<String>,
+        target: Target,
+        enabled: bool,
+        toggled: Option<bool>,
+    ) -> NodeId {
+        let id = NodeId(*next);
+        *next += 1;
+        let node = self.insert(id, Role::Button, label, enabled.then_some(target));
+        if !enabled {
+            node.set_disabled();
+        }
+        if let Some(on) = toggled {
+            node.set_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False });
+        }
+        children.push(id);
+        id
+    }
+    fn add_hosted_file_types<F>(
+        &mut self,
+        next: &mut u64,
+        children: &mut Vec<NodeId>,
+        page: &filetypes_ui::Page,
+        wrap: F,
+    ) where
+        F: Fn(u32) -> Target,
+    {
+        let info = page.accessibility_state();
+        for note in info.notes {
+            self.add_label(next, children, note);
+        }
+        for preset in info.presets {
+            self.add_button(next, children, preset.label, wrap(preset.code), preset.enabled, preset.checked);
+        }
+        let field_id = NodeId(*next);
+        *next += 1;
+        self.insert(field_id, Role::TextInput, "Add an extension", Some(wrap(info.field_code)))
+            .set_value(info.custom_text);
+        children.push(field_id);
+        self.add_button(next, children, "Add", wrap(info.add_code), true, None);
+        for (title, toggle) in info.groups {
+            self.add_label(next, children, title);
+            self.add_button(next, children, toggle.label, wrap(toggle.code), toggle.enabled, None);
+        }
+        for ext in info.extensions {
+            let id = NodeId(*next);
+            *next += 1;
+            let node = self.insert(id, Role::CheckBox, ext.label, ext.enabled.then(|| wrap(ext.code)));
+            if let Some(on) = ext.checked {
+                node.set_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False });
+            }
+            if !ext.enabled {
+                node.set_disabled();
+            }
+            children.push(id);
+        }
+        for action in info.actions {
+            self.add_button(next, children, action.label, wrap(action.code), action.enabled, None);
+        }
     }
     fn position(&self, byte: u64) -> Option<TextPosition> {
         // Clamp an offscreen endpoint to the nearest exposed boundary. This
@@ -425,97 +736,138 @@ impl App {
                 tabs.push(id);
             }
             tree.children(TABS, tabs);
-            tree.insert(EDITOR, Role::MultilineTextInput, "Editor", Some(Target::Editor));
+            let hex_active = self.view.hex_active();
+            tree.insert(
+                EDITOR,
+                Role::MultilineTextInput,
+                if hex_active { "Hex view" } else { "Editor" },
+                Some(Target::Editor),
+            );
             let mut lines = Vec::new();
             let body = self.body_area();
             let columns = self.columns() as usize;
-            for row in 0..self.text_rows() {
-                let mut text = String::new();
-                let mut positions = Vec::new();
-                if let Some(page) = self.wrap_page() {
-                    let Some(line) = page.rows().get(row) else { break };
-                    for atom in page.atoms(row) {
-                        for (offset, ch) in atom.text().char_indices() {
-                            positions.push((atom.source.start + offset as u64).min(atom.source.end));
-                            text.push(ch);
-                        }
+            if hex_active {
+                if let Some(session) = self.view.hex_session() {
+                    let source = self.view.hex_source();
+                    for row in 0..self.text_rows().min(session.view().rows()) {
+                        let Some(hex_row) = session.row(source, row) else { continue };
+                        let line_text = hex_row.text();
+                        let len = line_text.chars().count();
+                        let positions = (0..=len).map(|i| hex_row.offset + i as u64).collect();
+                        let bounds = accesskit::Rect::new(
+                            body.x as f64,
+                            (body.y + row * self.ch()) as f64,
+                            (body.x + body.width) as f64,
+                            (body.y + (row + 1) * self.ch()) as f64,
+                        );
+                        lines.push(tree.line(row, line_text, positions, bounds));
                     }
-                    positions.push(line.source_coverage.end);
-                    // A hard line end also describes EOF. Only actual line
-                    // separators belong in TextPattern's document text.
-                    if line.hard_line_end && !(page.at_end && row + 1 == page.rows().len()) {
-                        text.push('\n');
-                        positions.push(line.source_coverage.end);
-                    }
-                } else {
-                    let Some(bytes) = self.view.line(row) else { break };
-                    let source = self.view.line_source(row).map_or(0, |range| range.start);
-                    let mut end = source;
-                    for cell in text::cells(bytes, columns, self.settings.editor.tab_size as usize) {
-                        end = source + cell.bytes.end as u64;
-                        for (offset, ch) in cell.text.char_indices() {
-                            positions.push(
-                                (source + cell.bytes.start as u64 + offset as u64).min(source + cell.bytes.end as u64),
+                }
+                if lines.is_empty() {
+                    let summary = self.hex_status();
+                    let len = summary.chars().count();
+                    let positions = (0..=len).map(|i| i as u64).collect();
+                    let bounds = accesskit::Rect::new(
+                        body.x as f64,
+                        body.y as f64,
+                        (body.x + body.width) as f64,
+                        (body.y + self.ch()) as f64,
+                    );
+                    lines.push(tree.line(0, summary, positions, bounds));
+                }
+                tree.children(EDITOR, lines);
+                tree.nodes.get_mut(&EDITOR).unwrap().set_read_only();
+            } else {
+                for row in 0..self.text_rows() {
+                    let mut text = String::new();
+                    let mut positions = Vec::new();
+                    if let Some(page) = self.wrap_page() {
+                        let Some(line) = page.rows().get(row) else { break };
+                        for atom in page.atoms(row) {
+                            let span = atom.text();
+                            let source_len = atom.source.end.saturating_sub(atom.source.start);
+                            let exact = span.len() as u64 == source_len;
+                            push_mapped_span(
+                                &mut text,
+                                &mut positions,
+                                span,
+                                atom.source.start,
+                                atom.source.end,
+                                exact,
                             );
-                            text.push(ch);
+                        }
+                        positions.push(line.source_coverage.end);
+                        // A hard line end also describes EOF. Only actual line
+                        // separators belong in TextPattern's document text.
+                        if line.hard_line_end && !(page.at_end && row + 1 == page.rows().len()) {
+                            text.push('\n');
+                            positions.push(line.source_coverage.end);
+                        }
+                    } else {
+                        let Some(bytes) = self.view.line(row) else { break };
+                        let source = self.view.line_source(row).map_or(0, |range| range.start);
+                        let mut end = source;
+                        for cell in text::cells(bytes, columns, self.settings.editor.tab_size as usize) {
+                            end = source + cell.bytes.end as u64;
+                            push_mapped(&mut text, &mut positions, bytes, source, &cell);
+                        }
+                        positions.push(end);
+                        if self.view.line_count().is_none_or(|count| self.view.line_number(row) < count) {
+                            text.push('\n');
+                            positions.push(end);
                         }
                     }
-                    positions.push(end);
-                    if self.view.line_count().is_none_or(|count| self.view.line_number(row) < count) {
-                        text.push('\n');
-                        positions.push(end);
+                    let bounds = accesskit::Rect::new(
+                        body.x as f64,
+                        (body.y + row * self.ch()) as f64,
+                        (body.x + body.width) as f64,
+                        (body.y + (row + 1) * self.ch()) as f64,
+                    );
+                    lines.push(tree.line(row, text, positions, bounds));
+                }
+                if lines.is_empty()
+                    && self.settings.editor.word_wrap
+                    && self.view.body_policy() == kwil_view_model::ViewBodyPolicy::Prepared
+                    && self.view.editor().is_some()
+                    && let Some(old) = previous.filter(|old| old.identity == tree.identity)
+                    && let Some(editor) = old.nodes.get(&EDITOR)
+                {
+                    // A temporary empty run would invalidate ranges already handed
+                    // to a reader (missing runs or out-of-bounds character indices).
+                    // Retain only this unchanged document's last bounded viewport.
+                    for id in editor.children() {
+                        if let Some(positions) = old.text.get(id) {
+                            tree.nodes.insert(*id, old.nodes[id].clone());
+                            tree.text.insert(*id, positions.clone());
+                            lines.push(*id);
+                        }
                     }
                 }
-                let bounds = accesskit::Rect::new(
-                    body.x as f64,
-                    (body.y + row * self.ch()) as f64,
-                    (body.x + body.width) as f64,
-                    (body.y + (row + 1) * self.ch()) as f64,
-                );
-                lines.push(tree.line(row, text, positions, bounds));
-            }
-            if lines.is_empty()
-                && self.settings.editor.word_wrap
-                && self.view.body_policy() == kwil_view_model::ViewBodyPolicy::Prepared
-                && self.view.editor().is_some()
-                && let Some(old) = previous.filter(|old| old.identity == tree.identity)
-                && let Some(editor) = old.nodes.get(&EDITOR)
-            {
-                // A temporary empty run would invalidate ranges already handed
-                // to a reader (missing runs or out-of-bounds character indices).
-                // Retain only this unchanged document's last bounded viewport.
-                for id in editor.children() {
-                    if let Some(positions) = old.text.get(id) {
-                        tree.nodes.insert(*id, old.nodes[id].clone());
-                        tree.text.insert(*id, positions.clone());
-                        lines.push(*id);
-                    }
+                if lines.is_empty() {
+                    // Keep TextPattern available while the prepared viewport is
+                    // pending. Otherwise the native adapter sees an unsupported ->
+                    // supported transition and cannot announce the new selection.
+                    let at = self.view.editor().map_or(0, |editor| editor.primary_cursor().head);
+                    let bounds = accesskit::Rect::new(
+                        body.x as f64,
+                        body.y as f64,
+                        (body.x + body.width) as f64,
+                        (body.y + self.ch()) as f64,
+                    );
+                    lines.push(tree.line(0, String::new(), vec![at], bounds));
                 }
-            }
-            if lines.is_empty() {
-                // Keep TextPattern available while the prepared viewport is
-                // pending. Otherwise the native adapter sees an unsupported ->
-                // supported transition and cannot announce the new selection.
-                let at = self.view.editor().map_or(0, |editor| editor.primary_cursor().head);
-                let bounds = accesskit::Rect::new(
-                    body.x as f64,
-                    body.y as f64,
-                    (body.x + body.width) as f64,
-                    (body.y + self.ch()) as f64,
-                );
-                lines.push(tree.line(0, String::new(), vec![at], bounds));
-            }
-            tree.children(EDITOR, lines);
-            if let Some(cursor) = self.view.editor().map(|editor| editor.primary_cursor())
-                && let (Some(anchor), Some(focus)) = (tree.position(cursor.anchor), tree.position(cursor.head))
-            {
-                let node = tree.nodes.get_mut(&EDITOR).unwrap();
-                node.set_text_selection(TextSelection { anchor, focus });
-                node.add_action(Action::SetTextSelection);
-            } else if let Some(position) = tree.position(0) {
-                let node = tree.nodes.get_mut(&EDITOR).unwrap();
-                node.set_text_selection(TextSelection { anchor: position, focus: position });
-                node.set_read_only();
+                tree.children(EDITOR, lines);
+                if let Some(cursor) = self.view.editor().map(|editor| editor.primary_cursor())
+                    && let (Some(anchor), Some(focus)) = (tree.position(cursor.anchor), tree.position(cursor.head))
+                {
+                    let node = tree.nodes.get_mut(&EDITOR).unwrap();
+                    node.set_text_selection(TextSelection { anchor, focus });
+                    node.add_action(Action::SetTextSelection);
+                } else if let Some(position) = tree.position(0) {
+                    let node = tree.nodes.get_mut(&EDITOR).unwrap();
+                    node.set_text_selection(TextSelection { anchor: position, focus: position });
+                    node.set_read_only();
+                }
             }
             let (notice, mut segments) = if self.view.hex_active() {
                 (self.hex_status(), vec![chrome::Segment { text: "Physical bytes".into(), command: None, warn: false }])
@@ -543,7 +895,18 @@ impl App {
         }
         if dialog {
             if let Some(panel) = self.settings_panel.as_ref().filter(|panel| panel.is_open()) {
-                if let Ok(Some(first)) = panel.panel_window(0, 1) {
+                if self.settings_view.hosted {
+                    tree.dialog("File types");
+                    let mut next = ITEM;
+                    let mut children = Vec::new();
+                    let back =
+                        tree.add_button(&mut next, &mut children, "Back to Settings", Target::HostedBack, true, None);
+                    if let Some(page) = &self.file_types {
+                        tree.add_hosted_file_types(&mut next, &mut children, page, Target::Hosted);
+                    }
+                    tree.children(OVERLAY, children);
+                    tree.focus = Some(back);
+                } else if let Ok(Some(first)) = panel.panel_window(0, 1) {
                     let offset = first.selection.saturating_sub(6);
                     if let Ok(Some(window)) = panel.panel_window(offset, 32) {
                         let rows = window
@@ -594,8 +957,120 @@ impl App {
                         (!panel.is_searching() && !panel.is_editing()).then_some(panel.selected()),
                     );
                 }
+            } else if self.about.open {
+                tree.dialog("About Kwil");
+                let mut next = ITEM;
+                let mut children = Vec::new();
+                tree.add_label(&mut next, &mut children, format!("Kwil {}", env!("CARGO_PKG_VERSION")));
+                for (key, value) in self.about_facts() {
+                    tree.add_label(&mut next, &mut children, format!("{key}: {value}"));
+                }
+                if !self.about.notice.is_empty() {
+                    tree.add_label(&mut next, &mut children, self.about.notice.clone());
+                }
+                let copy = tree.add_button(
+                    &mut next,
+                    &mut children,
+                    "Copy diagnostics",
+                    Target::About(AboutTarget::Copy),
+                    true,
+                    None,
+                );
+                tree.add_button(
+                    &mut next,
+                    &mut children,
+                    if self.about.license { "Diagnostics" } else { "Licenses" },
+                    Target::About(AboutTarget::License),
+                    true,
+                    None,
+                );
+                tree.add_button(&mut next, &mut children, "Website", Target::About(AboutTarget::Website), true, None);
+                tree.add_button(&mut next, &mut children, "Close", Target::About(AboutTarget::Close), true, None);
+                tree.children(OVERLAY, children);
+                tree.focus = Some(copy);
             } else {
-                tree.list(if self.about.open { "About Kwil" } else { "Welcome to Kwil" }, "", Vec::new(), None);
+                tree.dialog("Welcome to Kwil");
+                let mut next = ITEM;
+                let mut children = Vec::new();
+                if self.welcome.stage() == welcome::Stage::About {
+                    tree.add_label(&mut next, &mut children, "Make room for your text.");
+                    tree.add_label(
+                        &mut next,
+                        &mut children,
+                        "A fast, focused place for notes, code and big files. Open your work and get straight to it.",
+                    );
+                    for benefit in welcome::BENEFITS {
+                        tree.add_label(&mut next, &mut children, *benefit);
+                    }
+                    for tech in welcome::TECHNOLOGY {
+                        tree.add_label(&mut next, &mut children, *tech);
+                    }
+                    let cont = tree.add_button(
+                        &mut next,
+                        &mut children,
+                        "Continue",
+                        Target::Welcome(welcome_ui::Action::Next),
+                        true,
+                        None,
+                    );
+                    tree.add_button(
+                        &mut next,
+                        &mut children,
+                        "Not now",
+                        Target::Welcome(welcome_ui::Action::Skip),
+                        true,
+                        None,
+                    );
+                    tree.focus = Some(cont);
+                } else {
+                    if let Some(page) = &self.file_types {
+                        tree.add_hosted_file_types(&mut next, &mut children, page, |code| {
+                            Target::Welcome(welcome_ui::Action::FileType(code))
+                        });
+                    } else {
+                        tree.add_label(
+                            &mut next,
+                            &mut children,
+                            self.welcome_view.problem.as_deref().unwrap_or(
+                                "Preparing file-type registration… You can also set this up later in Settings.",
+                            ),
+                        );
+                    }
+                    if let Some(row) = self.command_line.row(true) {
+                        let id = NodeId(next);
+                        next += 1;
+                        let node = tree.insert(
+                            id,
+                            Role::CheckBox,
+                            format!("Use Kwil from the command line and Win+R. {}", row.detail),
+                            (!row.busy).then_some(Target::Welcome(welcome_ui::Action::CommandLine)),
+                        );
+                        node.set_toggled(if row.on { accesskit::Toggled::True } else { accesskit::Toggled::False });
+                        if row.busy {
+                            node.set_disabled();
+                        }
+                        children.push(id);
+                    }
+                    let back = tree.add_button(
+                        &mut next,
+                        &mut children,
+                        "Back",
+                        Target::Welcome(welcome_ui::Action::Back),
+                        true,
+                        None,
+                    );
+                    let registering = self.welcome.stage() == welcome::Stage::Registering;
+                    tree.add_button(
+                        &mut next,
+                        &mut children,
+                        if registering { "Working…" } else { "Skip for now" },
+                        Target::Welcome(welcome_ui::Action::Skip),
+                        !registering,
+                        None,
+                    );
+                    tree.focus = Some(back);
+                }
+                tree.children(OVERLAY, children);
             }
         } else if let Some(prompt) = self.view.file_prompt() {
             let choices: Vec<String> = if prompt.kind == kwil_view_model::FilePromptKind::Recent {
@@ -677,6 +1152,9 @@ impl App {
                     return;
                 }
                 if request.action == Action::SetTextSelection && matches!(target, Target::Editor) {
+                    if self.view.hex_active() {
+                        return;
+                    }
                     if let Some(ActionData::SetTextSelection(selection)) = request.data
                         && let (Some(anchor), Some(head)) =
                             (current.source(selection.anchor), current.source(selection.focus))
@@ -713,7 +1191,46 @@ impl App {
                         }
                         Target::Tab(id) => {
                             self.view.activate(id);
+                            self.sync_file_ui();
+                            self.close_search();
+                            self.view.checkpoint_session();
                             self.apply(Damage { full: true, status: true, ..Default::default() });
+                        }
+                        Target::Hosted(code) => {
+                            if request.action == Action::Click {
+                                self.settings_hosted_click(code);
+                            } else {
+                                self.palette_redraw();
+                            }
+                        }
+                        Target::HostedBack => {
+                            if request.action == Action::Click {
+                                self.settings_view.hosted = false;
+                                self.settings_epoch = self.settings_epoch.wrapping_add(1);
+                            }
+                            self.palette_redraw();
+                        }
+                        Target::About(action) => {
+                            if request.action == Action::Click {
+                                match action {
+                                    AboutTarget::Copy => self.about_action(about::Action::Copy),
+                                    AboutTarget::License => self.about_action(about::Action::License),
+                                    AboutTarget::Website => self.about_action(about::Action::Website),
+                                    AboutTarget::Close => {
+                                        self.about.open = false;
+                                        self.sync_desktop_window(el);
+                                    }
+                                }
+                            }
+                            self.palette_redraw();
+                        }
+                        Target::Welcome(action) => {
+                            if request.action == Action::Click {
+                                self.welcome_action(action);
+                                self.sync_desktop_window(el);
+                            } else {
+                                self.palette_redraw();
+                            }
                         }
                         Target::Setting(index) => {
                             if let Some(panel) = &mut self.settings_panel {
@@ -733,16 +1250,8 @@ impl App {
                             }
                             self.request_frame();
                         }
-                        Target::Prompt(value) => {
-                            self.save_path = Some(value.clone());
-                            if let Some(prompt) = self.view.file_prompt_mut() {
-                                prompt.text = value;
-                            }
-                            if request.action == Action::Click {
-                                let damage = file_prompt::submit(&mut self.view);
-                                self.apply(damage);
-                            }
-                            self.sync_file_ui();
+                        Target::Prompt(_) => {
+                            self.handle_focus_or_click_prompt(target, request.action);
                         }
                         Target::Palette(action) if request.action == Action::Click => {
                             if let Some(palette) = &mut self.palette {
@@ -780,6 +1289,7 @@ impl App {
                                 && panel.panel().is_none()
                             {
                                 self.settings_input(kwil_view_model::settings_session::SettingsInput::Search);
+                                self.palette_redraw();
                             }
                         }
                         Target::Editor => {
@@ -800,5 +1310,21 @@ impl App {
             }
         }
         self.accessibility_dirty = true;
+    }
+
+    fn handle_focus_or_click_prompt(&mut self, target: Target, action: Action) {
+        if let Target::Prompt(value) = target {
+            if action == Action::Click {
+                self.save_path = Some(value.clone());
+                if let Some(prompt) = self.view.file_prompt_mut() {
+                    prompt.text = value;
+                }
+                let damage = file_prompt::submit(&mut self.view);
+                self.apply(damage);
+                self.sync_file_ui();
+            } else {
+                self.request_frame();
+            }
+        }
     }
 }
