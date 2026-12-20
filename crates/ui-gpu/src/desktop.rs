@@ -379,6 +379,22 @@ pub(super) fn text_field(
     c: &Colors,
     s: &Sizes,
 ) -> Option<Rect> {
+    text_field_with_clear_hover(buf, stride, font, rect, field, false, c, s)
+}
+
+/// Like [`text_field`], highlighting the trailing clear X button when
+/// `clear_hovered` is true.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn text_field_with_clear_hover(
+    buf: &mut [u32],
+    stride: usize,
+    font: &mut font::UiFont,
+    rect: Rect,
+    field: Field<'_>,
+    clear_hovered: bool,
+    c: &Colors,
+    s: &Sizes,
+) -> Option<Rect> {
     let border = if field.focused { c.accent } else { c.border };
     Canvas::new(buf, stride).round_rect(rect, s.radius, border);
     let bg = if field.hovered && !field.focused { c.control_hover } else { c.control };
@@ -391,16 +407,25 @@ pub(super) fn text_field(
     }
     let mut left = rect.x + s.inner;
     if field.search {
-        let size = s.icon.min(rect.h);
-        let center = (left as f32 + size as f32 / 2.0, rect.y as f32 + rect.h as f32 / 2.0 - 1.0);
+        let size = (s.icon * 3 / 2).min(rect.h);
+        let center = (left as f32 + size as f32 / 2.0, rect.y as f32 + rect.h as f32 / 2.0);
         icon(buf, stride, Icon::Search, center, size, c.muted, bg, s);
         left += size + s.gap;
     }
     let mut right = (rect.x + rect.w).saturating_sub(s.inner);
     if field.clear && !field.text.is_empty() {
         let clear = field_clear(rect, s);
+        let clear_bg = if clear_hovered {
+            let pill = inset(clear, s.xs);
+            let hover_bg = chrome::hover_color(bg, c.fg);
+            Canvas::new(buf, stride).round_rect(pill, s.radius, hover_bg);
+            hover_bg
+        } else {
+            bg
+        };
+        let fg = if clear_hovered { c.fg } else { c.muted };
         let center = (clear.x as f32 + clear.w as f32 / 2.0, clear.y as f32 + clear.h as f32 / 2.0);
-        icon(buf, stride, Icon::Close, center, s.icon * 3 / 4, c.muted, bg, s);
+        icon(buf, stride, Icon::Close, center, s.icon.min(clear.h), fg, clear_bg, s);
         right = clear.x;
     }
     let clip = Rect { x: left, y: rect.y, w: right.saturating_sub(left), h: rect.h };
@@ -509,6 +534,87 @@ pub(super) enum Icon {
     Check,
 }
 
+/// Side length (in pixels) of the embedded straight-alpha RGBA app logo.
+pub(super) const LOGO_SIZE: usize = 128;
+
+/// Blits the embedded Kwil logo at `origin` scaled smoothly to `edge x edge`.
+/// Uses premultiplied-alpha area averaging when downscaling and bilinear
+/// interpolation when upscaling, clipping strictly to `stride` and buffer height.
+pub(super) fn blit_logo(pixels: &mut [u32], stride: usize, origin: (usize, usize), edge: usize) {
+    if stride == 0 || edge == 0 {
+        return;
+    }
+    let logo = include_bytes!("icon.rgba");
+    debug_assert_eq!(logo.len(), LOGO_SIZE * LOGO_SIZE * 4);
+    let rows = pixels.len() / stride;
+    let src = LOGO_SIZE as f32;
+    let max_y = edge.min(rows.saturating_sub(origin.1));
+    let max_x = edge.min(stride.saturating_sub(origin.0));
+    let sample_prem = |sx: usize, sy: usize| -> (f32, f32, f32, f32) {
+        let i = (sy.min(LOGO_SIZE - 1) * LOGO_SIZE + sx.min(LOGO_SIZE - 1)) * 4;
+        let a = f32::from(logo[i + 3]) / 255.0;
+        (f32::from(logo[i]) * a, f32::from(logo[i + 1]) * a, f32::from(logo[i + 2]) * a, a)
+    };
+    for dy in 0..max_y {
+        for dx in 0..max_x {
+            let (pr, pg, pb, pa) = if edge <= LOGO_SIZE {
+                // Area-averaged box filter over [x0, x1] x [y0, y1] in source space.
+                let y0 = dy as f32 * src / edge as f32;
+                let y1 = (dy + 1) as f32 * src / edge as f32;
+                let x0 = dx as f32 * src / edge as f32;
+                let x1 = (dx + 1) as f32 * src / edge as f32;
+                let (mut r, mut g, mut b, mut a, mut wsum) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                let sy_start = y0.floor() as usize;
+                let sy_end = y1.ceil() as usize;
+                let sx_start = x0.floor() as usize;
+                let sx_end = x1.ceil() as usize;
+                for sy in sy_start..sy_end.min(LOGO_SIZE) {
+                    let wy = (y1.min((sy + 1) as f32) - y0.max(sy as f32)).max(0.0);
+                    for sx in sx_start..sx_end.min(LOGO_SIZE) {
+                        let wx = (x1.min((sx + 1) as f32) - x0.max(sx as f32)).max(0.0);
+                        let w = wx * wy;
+                        if w > 0.0 {
+                            let (sr, sg, sb, sa) = sample_prem(sx, sy);
+                            r += sr * w;
+                            g += sg * w;
+                            b += sb * w;
+                            a += sa * w;
+                            wsum += w;
+                        }
+                    }
+                }
+                if wsum > 0.0 { (r / wsum, g / wsum, b / wsum, a / wsum) } else { (0.0, 0.0, 0.0, 0.0) }
+            } else {
+                // Smooth bilinear interpolation when upscaling past LOGO_SIZE.
+                let sy = ((dy as f32 + 0.5) * src / edge as f32 - 0.5).clamp(0.0, src - 1.0);
+                let sx = ((dx as f32 + 0.5) * src / edge as f32 - 0.5).clamp(0.0, src - 1.0);
+                let (x0, y0) = (sx.floor() as usize, sy.floor() as usize);
+                let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+                let (r00, g00, b00, a00) = sample_prem(x0, y0);
+                let (r10, g10, b10, a10) = sample_prem(x0 + 1, y0);
+                let (r01, g01, b01, a01) = sample_prem(x0, y0 + 1);
+                let (r11, g11, b11, a11) = sample_prem(x0 + 1, y0 + 1);
+                let lerp = |u, v, t: f32| u + (v - u) * t;
+                let r = lerp(lerp(r00, r10, fx), lerp(r01, r11, fx), fy);
+                let g = lerp(lerp(g00, g10, fx), lerp(g01, g11, fx), fy);
+                let b = lerp(lerp(b00, b10, fx), lerp(b01, b11, fx), fy);
+                let a = lerp(lerp(a00, a10, fx), lerp(a01, a11, fx), fy);
+                (r, g, b, a)
+            };
+            let alpha = (pa * 255.0).round().clamp(0.0, 255.0) as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let r = (pr / pa).round().clamp(0.0, 255.0) as u32;
+            let g = (pg / pa).round().clamp(0.0, 255.0) as u32;
+            let b = (pb / pa).round().clamp(0.0, 255.0) as u32;
+            let color = (r << 16) | (g << 8) | b;
+            let idx = (origin.1 + dy) * stride + origin.0 + dx;
+            pixels[idx] = crate::canvas::blend(pixels[idx], color, alpha);
+        }
+    }
+}
+
 /// Vector glyphs; `bg` is the colour the icon sits on (for the ring cut-out).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn icon(
@@ -531,7 +637,7 @@ pub(super) fn icon(
         Icon::Check => icons::Icon::Check,
     };
     let _ = (bg, s); // SVG masks blend against the actual destination surface.
-    icons::draw(buf, stride, kind, center, size.saturating_mul(3) / 2, color);
+    icons::draw(buf, stride, kind, center, size, color);
 }
 
 /// Square icon button (close, back, page arrows).
@@ -552,7 +658,7 @@ pub(super) fn icon_button(
     }
     let color = if enabled { c.fg } else { c.disabled };
     let center = (rect.x as f32 + rect.w as f32 / 2.0, rect.y as f32 + rect.h as f32 / 2.0);
-    icon(buf, stride, kind, center, s.icon.min(rect.w / 2).min(rect.h / 2).max(1), color, bg, s);
+    icon(buf, stride, kind, center, (s.icon * 3 / 2).min(rect.w / 2).min(rect.h / 2).max(1), color, bg, s);
 }
 
 /// Windows 11 style toggle switch, drawn at the left of `rect` and vertically
@@ -694,7 +800,7 @@ pub(super) fn checkbox(
         };
         Canvas::new(buf, stride).round_rect(r, s.radius, fill);
         let center = (r.x as f32 + size as f32 / 2.0, r.y as f32 + size as f32 / 2.0);
-        icon(buf, stride, Icon::Check, center, size / 2, c.on_accent, fill, s);
+        icon(buf, stride, Icon::Check, center, size * 3 / 4, c.on_accent, fill, s);
     } else {
         Canvas::new(buf, stride).round_rect(r, s.radius, if enabled { c.muted } else { c.disabled });
         let fill = if hovered && enabled { c.control_hover } else { c.control };
@@ -1279,5 +1385,68 @@ mod tests {
         assert!(segments(&mut font, Rect { x: 0, y: 0, w: 60, h: 32 }, &["horizontal", "vertical"], &s).is_none());
         let fits = segments(&mut font, Rect { x: 0, y: 0, w: 300, h: 32 }, &["auto", "on", "off"], &s).unwrap();
         assert!(fits.windows(2).all(|pair| pair[0].x + pair[0].w == pair[1].x));
+    }
+
+    #[test]
+    fn desktop_icon_draws_exact_requested_size_without_multiplier() {
+        let (w, h) = (64, 64);
+        let s = Sizes::new(&Metrics::new(1.0));
+        let mut via_desktop = vec![0x10141c; w * h];
+        let mut via_icons = via_desktop.clone();
+        icon(&mut via_desktop, w, Icon::Search, (32.0, 32.0), 16, 0xffffff, 0x10141c, &s);
+        icons::draw(&mut via_icons, w, icons::Icon::Search, (32.0, 32.0), 16, 0xffffff);
+        assert_eq!(via_desktop, via_icons, "desktop::icon must draw at exact requested size");
+    }
+
+    #[test]
+    fn blit_logo_clips_cleanly_at_right_and_bottom_edges() {
+        let (w, h) = (80, 60);
+        let mut buf = vec![0x10141c; w * h];
+        blit_logo(&mut buf, w, (50, 30), 52);
+        // Pixels outside [50..80) x [30..60) must remain untouched (no row wrap).
+        for y in 0..h {
+            for x in 0..w {
+                if x < 50 || y < 30 {
+                    assert_eq!(buf[y * w + x], 0x10141c, "blit_logo leaked to ({x},{y})");
+                }
+            }
+        }
+        assert!(buf[35 * w + 65] != 0x10141c, "visible portion of logo must draw");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn clear_button_hover_highlights_only_the_clear_control() {
+        let mut font = font::UiFont::load(14.0).expect("Windows chrome face");
+        let c = colors();
+        let s = Sizes::new(&Metrics::new(1.0));
+        let (w, h) = (240, 52);
+        let rect = Rect { x: 10, y: 10, w: 200, h: 32 };
+        let field = Field {
+            text: "query",
+            cursor: 5,
+            placeholder: "",
+            focused: false,
+            hovered: false,
+            search: true,
+            clear: true,
+        };
+        let mut idle = vec![0; w * h];
+        let mut hovered = vec![0; w * h];
+        text_field_with_clear_hover(&mut idle, w, &mut font, rect, field, false, &c, &s);
+        text_field_with_clear_hover(&mut hovered, w, &mut font, rect, field, true, &c, &s);
+        let clear = field_clear(rect, &s);
+        assert!(
+            (clear.y..clear.y + clear.h)
+                .any(|y| (clear.x..clear.x + clear.w).any(|x| hovered[y * w + x] != idle[y * w + x])),
+            "hovering clear X must change pixels inside clear button"
+        );
+        for y in 0..h {
+            for x in 0..w {
+                if !clear.contains((x, y)) {
+                    assert_eq!(hovered[y * w + x], idle[y * w + x], "clear hover leaked to ({x},{y})");
+                }
+            }
+        }
     }
 }

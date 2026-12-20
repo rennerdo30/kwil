@@ -3858,7 +3858,12 @@ impl ApplicationHandler<UserEvent> for App {
         }
         // Drag and drop starts OLE, which costs ~10 ms of window creation;
         // it is registered after the first frame (KW-11).
-        let icon = winit::window::Icon::from_rgba(include_bytes!("icon.rgba").to_vec(), 32, 32).ok();
+        let icon = winit::window::Icon::from_rgba(
+            include_bytes!("icon.rgba").to_vec(),
+            desktop::LOGO_SIZE as u32,
+            desktop::LOGO_SIZE as u32,
+        )
+        .ok();
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
             .with_title("Kwil")

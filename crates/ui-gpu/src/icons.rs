@@ -90,16 +90,17 @@ fn distance(p: (f32, f32), shape: Primitive) -> f32 {
 fn raster(icon: Icon, size: usize) -> Vec<u8> {
     let mut mask = vec![0; size * size];
     let shapes = geometry(icon);
+    let px_per_unit = size as f32 / 24.0;
+    // Nominal stroke is 1.75 SVG units (half-width 0.875). At <= 16 px, clamp
+    // to a minimum ~1.15 px physical stroke so thin chevrons stay crisp.
+    let half_w = if size <= 16 { 0.875_f32.max(0.575 / px_per_unit) } else { 0.875 };
     for y in 0..size {
+        let py = (y as f32 + 0.5) / px_per_unit;
         for x in 0..size {
-            let mut samples = 0;
-            for oy in [0.25, 0.75] {
-                for ox in [0.25, 0.75] {
-                    let p = ((x as f32 + ox) * 24. / size as f32, (y as f32 + oy) * 24. / size as f32);
-                    samples += u16::from(shapes.iter().any(|shape| distance(p, *shape) <= 0.875));
-                }
-            }
-            mask[y * size + x] = (samples * 255 / 4) as u8;
+            let px = (x as f32 + 0.5) / px_per_unit;
+            let min_d = shapes.iter().map(|shape| distance((px, py), *shape)).fold(f32::INFINITY, f32::min);
+            let coverage = (0.5 - (min_d - half_w) * px_per_unit).clamp(0.0, 1.0);
+            mask[y * size + x] = (coverage * 255.0).round() as u8;
         }
     }
     mask
@@ -129,8 +130,8 @@ pub(super) fn draw(buf: &mut [u32], stride: usize, icon: Icon, center: (f32, f32
         return;
     }
     let size = size.min(256);
-    let left = (center.0 - size as f32 / 2.).floor() as i64;
-    let top = (center.1 - size as f32 / 2.).floor() as i64;
+    let left = (center.0 - size as f32 / 2.).round() as i64;
+    let top = (center.1 - size as f32 / 2.).round() as i64;
     let rows = buf.len() / stride;
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -192,5 +193,50 @@ mod tests {
         let mut pixels = vec![0x101010; 49];
         draw(&mut pixels, 7, Icon::Search, (0., 0.), 32, 0xffffff);
         assert_eq!(pixels.len(), 49);
+    }
+
+    #[test]
+    fn analytic_sdf_produces_smooth_alpha_and_crisp_small_chevrons() {
+        let search = raster(Icon::Search, 24);
+        let levels: std::collections::BTreeSet<u8> = search.iter().copied().collect();
+        assert!(levels.len() > 8, "expected smooth SDF AA levels at 24px, got {}", levels.len());
+        let gear = raster(Icon::Settings, 32);
+        let gear_levels: std::collections::BTreeSet<u8> = gear.iter().copied().collect();
+        assert!(gear_levels.len() > 16, "expected smooth SDF AA levels at 32px, got {}", gear_levels.len());
+
+        for size in [10, 12, 14] {
+            for icon in [Icon::Up, Icon::Down, Icon::Back, Icon::Forward] {
+                let mask = raster(icon, size);
+                let peak = mask.iter().copied().max().unwrap_or(0);
+                assert!(peak >= 180, "{icon:?} at {size}px should stay crisp, peak={peak}");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_gear_is_symmetric() {
+        let size = 32;
+        let mask = raster(Icon::Settings, size);
+        for y in 0..size {
+            for x in 0..size {
+                let a = mask[y * size + x] as i16;
+                let mx = mask[y * size + (size - 1 - x)] as i16;
+                let my = mask[(size - 1 - y) * size + x] as i16;
+                assert!((a - mx).abs() <= 2, "horizontal asymmetry at ({x},{y}): {a} vs {mx}");
+                assert!((a - my).abs() <= 2, "vertical asymmetry at ({x},{y}): {a} vs {my}");
+            }
+        }
+    }
+
+    #[test]
+    fn draw_rounds_center_offset_instead_of_flooring() {
+        let mut pixels = vec![0; 10 * 10];
+        // Center 4.9 with size 2 -> (4.9 - 1.0) = 3.9 -> rounds to 4 (floor would give 3).
+        draw(&mut pixels, 10, Icon::Close, (4.9, 4.9), 2, 0xffffff);
+        let col3 = (0..10).map(|y| pixels[y * 10 + 3]).max().unwrap_or(0);
+        let col4 = (0..10).map(|y| pixels[y * 10 + 4]).max().unwrap_or(0);
+        let col5 = (0..10).map(|y| pixels[y * 10 + 5]).max().unwrap_or(0);
+        assert_eq!(col3, 0, "floor would spill into column 3");
+        assert!(col4 > 0 && col5 > 0, "rounded placement fills columns 4..=5");
     }
 }

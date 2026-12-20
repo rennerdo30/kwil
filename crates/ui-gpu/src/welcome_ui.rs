@@ -187,16 +187,7 @@ fn draw_about(
     let mut y = area.y;
     if !compact {
         let icon_size = m.dip(48.0);
-        let rgba = include_bytes!("icon.rgba");
-        for dy in 0..icon_size {
-            for dx in 0..icon_size {
-                let i = ((dy * 32 / icon_size) * 32 + dx * 32 / icon_size) * 4;
-                if let Some(pixel) = pixels.get_mut((y + dy) * stride + area.x + dx) {
-                    let color = (u32::from(rgba[i]) << 16) | (u32::from(rgba[i + 1]) << 8) | u32::from(rgba[i + 2]);
-                    *pixel = crate::canvas::blend(*pixel, color, rgba[i + 3]);
-                }
-            }
-        }
+        desktop::blit_logo(pixels, stride, (area.x, y), icon_size);
         desktop::label(
             pixels,
             stride,

@@ -292,7 +292,7 @@ pub(super) fn draw(
         let focused = panel.field() == field;
         // Only the Find query offers a clear button, and only with text.
         let clear = field == SearchField::Query && !text.is_empty();
-        desktop::text_field(
+        desktop::text_field_with_clear_hover(
             pixels,
             stride,
             font,
@@ -306,6 +306,7 @@ pub(super) fn draw(
                 search: index == 0,
                 clear,
             },
+            clear && view.hover == Some(Target::Clear),
             &c,
             &s,
         );
@@ -513,7 +514,7 @@ fn draw_files(
         }
         let (text, cursor) = panel.text(field);
         let clear = field == SearchField::Query && !text.is_empty();
-        desktop::text_field(
+        desktop::text_field_with_clear_hover(
             pixels,
             stride,
             font,
@@ -527,6 +528,7 @@ fn draw_files(
                 search: field == SearchField::Query,
                 clear,
             },
+            clear && view.hover == Some(Target::Clear),
             &c,
             &s,
         );

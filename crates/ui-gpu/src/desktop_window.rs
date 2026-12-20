@@ -105,7 +105,14 @@ impl App {
             .with_position(position)
             .with_resizable(true)
             .with_enabled_buttons(WindowButtons::CLOSE)
-            .with_window_icon(winit::window::Icon::from_rgba(include_bytes!("icon.rgba").to_vec(), 32, 32).ok())
+            .with_window_icon(
+                winit::window::Icon::from_rgba(
+                    include_bytes!("icon.rgba").to_vec(),
+                    desktop::LOGO_SIZE as u32,
+                    desktop::LOGO_SIZE as u32,
+                )
+                .ok(),
+            )
             .with_visible(false);
         #[cfg(windows)]
         {
