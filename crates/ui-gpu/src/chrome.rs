@@ -290,8 +290,9 @@ pub(super) fn tab_geometry(
             for (local, (index, id)) in ids.iter().enumerate().skip(geometry.first).take(capacity).enumerate() {
                 let area = TabArea { x: strip.x, y: strip.y + nav + local * row, width: strip.width, height: row };
                 let size = m.close.min(row).min(strip.width);
+                let inset = close_inset(m, row);
                 let close = TabArea {
-                    x: area.x + strip.width.saturating_sub(m.md / 2 + size),
+                    x: area.x + strip.width.saturating_sub(inset + size),
                     y: area.y + (row - size) / 2,
                     width: size,
                     height: size,
@@ -456,7 +457,7 @@ pub(super) fn draw_status(
     let field_pad = m.dip(tok::SM);
     let mut right = area.x + area.width.saturating_sub(m.md / 2);
     for (index, segment) in segments.iter().enumerate().rev() {
-        let dropdown = segment.command == Some("file.setType");
+        let dropdown = matches!(segment.command, Some("file.setType" | "file.setLineEnding"));
         let arrow = if dropdown { m.dip(tok::LG) } else { 0 };
         let width = font.width(&segment.text) + 2 * field_pad + arrow;
         if width + m.md > right.saturating_sub(area.x) {
@@ -643,5 +644,18 @@ mod tests {
         assert_eq!(pixels[9 * w + 14], 0xffffff, "interior is solid");
         assert_eq!(pixels[4 * w + 4], 0, "corner is rounded off");
         assert_eq!(pixels[3 * w + 14], 0, "nothing outside the rectangle");
+    }
+
+    #[test]
+    fn vertical_tab_close_inset_matches_horizontal_helper() {
+        let m = Metrics::new(1.5);
+        let lay = layout((1200, 800), &m, TabLayout::Vertical);
+        let ids = [SessionDocumentId(0)];
+        let geom = tab_geometry(&lay, &m, TabLayout::Vertical, &ids, Some(0), &[80], 20);
+        let slot = &geom.slots[0];
+        let right_inset = (slot.area.x + slot.area.width) - (slot.close.x + slot.close.width);
+        let top_inset = slot.close.y - slot.area.y;
+        assert_eq!(right_inset, close_inset(&m, slot.area.height));
+        assert_eq!(top_inset, (slot.area.height - slot.close.height) / 2);
     }
 }

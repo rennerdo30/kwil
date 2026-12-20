@@ -97,6 +97,11 @@ pub(super) fn hover(frame: &Frame, x: usize, y: usize) -> Hover {
     Hover::None
 }
 
+fn is_markdown_title(title: &str) -> bool {
+    let lower = title.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx")
+}
+
 pub(super) fn draw(
     frame: &Frame,
     pixels: &mut [u32],
@@ -190,8 +195,7 @@ pub(super) fn draw(
         }
         let close = slot.close;
         if let Some(font) = font.as_deref_mut() {
-            let icon =
-                if title.to_ascii_lowercase().ends_with(".md") { icons::Icon::Markdown } else { icons::Icon::File };
+            let icon = if is_markdown_title(title) { icons::Icon::Markdown } else { icons::Icon::File };
             icons::draw(
                 pixels,
                 stride,
@@ -336,5 +340,15 @@ mod tests {
             assert_eq!(hover(&frame, slot.area.x + 3, cy), Hover::Tab(index));
         }
         assert_eq!(hover(&frame, 500, 400), Hover::None, "the editor body is not a tab target");
+    }
+
+    #[test]
+    fn markdown_tab_icon_matches_md_markdown_and_mdx() {
+        for name in ["notes.md", "README.MD", "guide.markdown", "post.mdx", "PAGE.MDX"] {
+            assert!(is_markdown_title(name), "{name} should use Icon::Markdown");
+        }
+        for name in ["notes.txt", "main.rs", "markdown", "md.rs"] {
+            assert!(!is_markdown_title(name), "{name} should use Icon::File");
+        }
     }
 }

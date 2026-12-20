@@ -35,6 +35,62 @@ pub fn clip_shortcut(key: &Key, mods: ModifiersState) -> Option<Clip> {
     }
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Byte offset of the previous word boundary at or before `cursor` (snapped to
+/// a valid UTF-8 boundary). Skips non-word characters, then word characters.
+pub(super) fn prev_word_boundary(text: &str, cursor: usize) -> usize {
+    let mut end = cursor.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut iter = text[..end].char_indices().rev().peekable();
+    while let Some(&(_, c)) = iter.peek() {
+        if is_word_char(c) {
+            break;
+        }
+        iter.next();
+    }
+    let mut start = 0;
+    for (idx, c) in iter {
+        if !is_word_char(c) {
+            start = idx + c.len_utf8();
+            break;
+        }
+        start = idx;
+    }
+    start
+}
+
+/// Byte offset of the next word boundary at or after `cursor` (snapped to a
+/// valid UTF-8 boundary). Skips word characters, then non-word characters.
+pub(super) fn next_word_boundary(text: &str, cursor: usize) -> usize {
+    let mut start = cursor.min(text.len());
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let mut iter = text[start..].char_indices().peekable();
+    let starts_in_word = iter.peek().is_some_and(|&(_, c)| is_word_char(c));
+    if starts_in_word {
+        while let Some(&(_, c)) = iter.peek() {
+            if !is_word_char(c) {
+                break;
+            }
+            iter.next();
+        }
+    } else {
+        while let Some(&(_, c)) = iter.peek() {
+            if is_word_char(c) {
+                break;
+            }
+            iter.next();
+        }
+    }
+    iter.peek().map_or(text.len(), |&(rel, _)| start + rel)
+}
+
 pub fn commit(text: String, path: &mut Option<String>, insert_mode: bool) -> Option<Action> {
     if let Some(path) = path {
         path.push_str(&text);
@@ -254,5 +310,22 @@ mod tests {
         assert_eq!(clip_shortcut(&Key::Character("c".into()), ctrl | ModifiersState::ALT), None);
         assert_eq!(clip_shortcut(&Key::Character("v".into()), ctrl | shift), None);
         assert_eq!(clip_shortcut(&Key::Character("v".into()), ModifiersState::empty()), None);
+    }
+
+    #[test]
+    fn word_boundaries_handle_ascii_punctuation_and_unicode() {
+        let s = "hello  world_2! foo";
+        assert_eq!(prev_word_boundary(s, s.len()), 16);
+        assert_eq!(prev_word_boundary(s, 16), 7);
+        assert_eq!(prev_word_boundary(s, 7), 0);
+        assert_eq!(prev_word_boundary(s, 0), 0);
+        assert_eq!(next_word_boundary(s, 0), 5);
+        assert_eq!(next_word_boundary(s, 5), 7);
+        assert_eq!(next_word_boundary(s, 7), 14);
+        assert_eq!(next_word_boundary(s, 14), 16);
+        assert_eq!(next_word_boundary(s, s.len()), s.len());
+        let u = "café 日本語";
+        assert_eq!(prev_word_boundary(u, u.len()), "café ".len());
+        assert_eq!(next_word_boundary(u, 0), "café".len());
     }
 }
