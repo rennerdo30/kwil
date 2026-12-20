@@ -318,28 +318,29 @@ fn wrap_license_line(font: &mut font::UiFont, line: &str, width: usize) -> Vec<S
     let mut used = 0usize;
     for word in line.split(' ').filter(|w| !w.is_empty()) {
         let w = font.measure(word, width.saturating_add(1));
-        if cur.is_empty() {
-            if w > width {
-                let mut part = String::new();
-                for ch in word.chars() {
-                    let next_w = font.measure(&(part.clone() + &ch.to_string()), width.saturating_add(1));
-                    if !part.is_empty() && next_w > width {
-                        out.push(std::mem::take(&mut part));
-                    }
-                    part.push(ch);
-                }
-                cur = part;
-                used = font.measure(&cur, width.saturating_add(1));
-            } else {
-                cur.push_str(word);
-                used = w;
-            }
-        } else if used + space + w <= width {
+        if !cur.is_empty() && used + space + w <= width {
             cur.push(' ');
             cur.push_str(word);
             used += space + w;
-        } else {
+            continue;
+        }
+        if !cur.is_empty() {
             out.push(std::mem::take(&mut cur));
+        }
+        if w > width {
+            let mut part = String::new();
+            for ch in word.chars() {
+                part.push(ch);
+                let next_w = font.measure(&part, width.saturating_add(1));
+                if next_w > width && part.chars().count() > 1 {
+                    part.pop();
+                    out.push(std::mem::take(&mut part));
+                    part.push(ch);
+                }
+            }
+            cur = part;
+            used = font.measure(&cur, width.saturating_add(1));
+        } else {
             cur.push_str(word);
             used = w;
         }
@@ -570,5 +571,20 @@ mod tests {
         assert_eq!(state.focus, Some(0));
         state.cycle_focus(true);
         assert_eq!(state.focus, Some(state.button_count() - 1));
+    }
+
+    #[test]
+    fn about_license_wraps_overlong_url_after_preceding_word() {
+        let Some(mut font) = font::UiFont::load(15.0) else { return };
+        let width = 160;
+        let line = "See https://github.com/rennerdo30/kwil/blob/main/LICENSE for details";
+        let wrapped = wrap_license_line(&mut font, line, width);
+        assert!(wrapped.len() > 2, "overlong URL after word must break across lines: {wrapped:?}");
+        for part in &wrapped {
+            assert!(
+                font.measure(part, usize::MAX) <= width || part.chars().count() == 1,
+                "wrapped part exceeds width: {part:?}"
+            );
+        }
     }
 }

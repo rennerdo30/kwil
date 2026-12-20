@@ -205,13 +205,24 @@ fn draw_about(
     let visible = (area.h / row_h).max(1);
     let offset_y = scroll.saturating_mul(row_h);
     let in_view = |top: usize, h: usize| -> Option<usize> {
-        let shifted = top.checked_sub(offset_y)?;
-        (shifted + h <= area.h).then_some(area.y + shifted)
+        let shifted = top as isize - offset_y as isize;
+        let end = shifted + h as isize;
+        (end > 0 && shifted < area.h as isize).then_some(shifted.max(0) as usize + area.y)
+    };
+    let in_view_rect = |top: usize, h: usize| -> Option<Rect> {
+        let shifted = top as isize - offset_y as isize;
+        let start = shifted.max(0);
+        let end = (shifted + h as isize).min(area.h as isize);
+        (end > start).then_some(Rect { x: area.x, y: area.y + start as usize, w: area.w, h: (end - start) as usize })
+    };
+    let fits_line = |top: usize, h: usize| -> Option<usize> {
+        let shifted = top as isize - offset_y as isize;
+        (shifted >= 0 && shifted + h as isize <= area.h as isize).then_some(area.y + shifted as usize)
     };
     let mut rel_y = 0usize;
     if !compact {
         let icon_size = m.dip(48.0);
-        if let Some(y) = in_view(rel_y, icon_size) {
+        if let Some(y) = fits_line(rel_y, icon_size) {
             desktop::blit_logo(pixels, stride, (area.x, y), icon_size);
             desktop::label(
                 pixels,
@@ -224,20 +235,18 @@ fn draw_about(
         }
         rel_y += icon_size + m.dip(20.0);
     }
-    if let Some(y) = in_view(rel_y, m.dip(46.0)) {
-        desktop::label(
-            pixels,
-            stride,
-            font.heading(),
-            Rect { y, h: m.dip(46.0), ..area },
-            "Make room for your text.",
-            c.fg,
-        );
+    if let Some(r) = in_view_rect(rel_y, m.dip(46.0))
+        && let Some(y) = in_view(rel_y, m.dip(46.0))
+    {
+        let h = m.dip(46.0).min(r.y + r.h - y);
+        if h > 0 {
+            desktop::label(pixels, stride, font.heading(), Rect { y, h, ..area }, "Make room for your text.", c.fg);
+        }
     }
     rel_y += m.dip(48.0);
     let subtitle = "A fast, focused place for notes, code and big files. Open your work and get straight to it.";
     for line in desktop::wrap(font, subtitle, area.w, 2) {
-        if let Some(y) = in_view(rel_y, s.text) {
+        if let Some(y) = fits_line(rel_y, s.text) {
             desktop::label(pixels, stride, font, Rect { y, h: s.text, ..area }, &line, c.muted);
         }
         rel_y += s.text;
@@ -250,7 +259,7 @@ fn draw_about(
     ];
     if compact {
         for (title, _) in features {
-            if let Some(y) = in_view(rel_y, s.text) {
+            if let Some(y) = fits_line(rel_y, s.text) {
                 desktop::label(pixels, stride, font, Rect { y, h: s.text, ..area }, title, c.fg);
             }
             rel_y += s.text + m.dip(5.0);
@@ -259,36 +268,65 @@ fn draw_about(
         let gap = m.dip(12.0);
         let width = area.w.saturating_sub(2 * gap) / 3;
         let height = m.dip(126.0);
-        if let Some(y) = in_view(rel_y, height) {
+        if let Some(clip) = in_view_rect(rel_y, height) {
+            let base_y = area.y as isize + (rel_y as isize - offset_y as isize);
+            let clip_bottom = clip.y + clip.h;
             for (i, (title, detail)) in features.iter().enumerate() {
-                let card = Rect { x: area.x + i * (width + gap), y, w: width, h: height };
+                let x = area.x + i * (width + gap);
+                let card = Rect { x, y: clip.y, w: width, h: clip.h };
                 desktop::row(pixels, stride, card, desktop::RowState::new(false, false), c, s);
-                let content = desktop::inset(card, m.dip(14.0));
-                Canvas::new(pixels, stride)
-                    .fill(Rect { x: content.x, y: content.y, w: m.dip(22.0), h: m.dip(3.0) }, c.accent);
-                let mut line_y = content.y + m.dip(12.0);
-                for line in desktop::wrap(font, title, content.w, 2) {
-                    desktop::label(pixels, stride, font, Rect { y: line_y, h: s.text, ..content }, &line, c.fg);
-                    line_y += s.text;
+                let pad = m.dip(14.0);
+                let content_x = x + pad;
+                let content_w = width.saturating_sub(2 * pad);
+                let bar_top = base_y + pad as isize;
+                let bar_h = m.dip(3.0) as isize;
+                let bar_y0 = bar_top.max(clip.y as isize);
+                let bar_y1 = (bar_top + bar_h).min(clip_bottom as isize);
+                if bar_y1 > bar_y0 {
+                    Canvas::new(pixels, stride).fill(
+                        Rect { x: content_x, y: bar_y0 as usize, w: m.dip(22.0), h: (bar_y1 - bar_y0) as usize },
+                        c.accent,
+                    );
                 }
-                line_y += m.dip(6.0);
-                for line in desktop::wrap(font, detail, content.w, 3) {
-                    if line_y + s.text <= card.y + card.h {
-                        desktop::label(pixels, stride, font, Rect { y: line_y, h: s.text, ..content }, &line, c.muted);
-                        line_y += s.text;
+                let mut line_y = base_y + (pad + m.dip(12.0)) as isize;
+                for line in desktop::wrap(font, title, content_w, 2) {
+                    if line_y >= clip.y as isize && line_y + s.text as isize <= clip_bottom as isize {
+                        desktop::label(
+                            pixels,
+                            stride,
+                            font,
+                            Rect { x: content_x, y: line_y as usize, w: content_w, h: s.text },
+                            &line,
+                            c.fg,
+                        );
                     }
+                    line_y += s.text as isize;
+                }
+                line_y += m.dip(6.0) as isize;
+                for line in desktop::wrap(font, detail, content_w, 3) {
+                    if line_y >= clip.y as isize && line_y + s.text as isize <= clip_bottom as isize {
+                        desktop::label(
+                            pixels,
+                            stride,
+                            font,
+                            Rect { x: content_x, y: line_y as usize, w: content_w, h: s.text },
+                            &line,
+                            c.muted,
+                        );
+                    }
+                    line_y += s.text as isize;
                 }
             }
         }
         rel_y += height;
     }
     rel_y += m.dip(if compact { 8.0 } else { 20.0 });
-    if let Some(y) = in_view(rel_y, s.text) {
+    if let Some(y) = fits_line(rel_y, s.text) {
         desktop::label(pixels, stride, font, Rect { y, h: s.text, ..area }, welcome::TECHNOLOGY[0], c.accent);
     }
     rel_y += s.text + m.dip(4.0);
     for line in desktop::wrap(font, welcome::TECHNOLOGY[1], area.w, 3) {
-        if let Some(y) = in_view(rel_y, s.text) {
+        if let Some(y) = fits_line(rel_y, s.text) {
             desktop::label(pixels, stride, font, Rect { y, h: s.text, ..area }, &line, c.muted);
         }
         rel_y += s.text;
@@ -674,5 +712,29 @@ mod tests {
         app.welcome_view.focus = 3;
         app.welcome_action(Action::CommandLine);
         assert_eq!(app.welcome_view.focus, 3, "CommandLine toggle preserves focus");
+    }
+
+    #[test]
+    fn welcome_about_draws_partially_clipped_cards_on_short_window() {
+        let Some(mut font) = font::UiFont::load(15.0) else { return };
+        let m = chrome::Metrics::new(1.0);
+        let theme = theme_ui::chrome();
+        let c = desktop::Colors::new(&theme);
+        let s = Sizes::new(&m);
+        let size = (760, 480);
+        let mut pixels = vec![c.surface; size.0 * size.1];
+        // Area >= 430 tall selects the 3-card layout. Scrolling into the middle
+        // of the 126 DIP card row (offset_y ~ 200) previously hid the entire card
+        // block because `top.checked_sub(offset_y)` returned None.
+        let area = Rect { x: 20, y: 20, w: 720, h: 432 };
+        let _ = draw_about(&mut pixels, size.0, &mut font, area, 10, &c, &s, &m);
+        let top_painted = (area.y..area.y + 80)
+            .any(|y| pixels[y * size.0 + area.x..y * size.0 + area.x + area.w].iter().any(|&px| px != c.surface));
+        assert!(top_painted, "partially clipped cards straddling scroll offset must still render");
+        let leaked_above =
+            (0..area.y).any(|y| pixels[y * size.0..y * size.0 + size.0].iter().any(|&px| px != c.surface));
+        let leaked_below = (area.y + area.h..size.1)
+            .any(|y| pixels[y * size.0..y * size.0 + size.0].iter().any(|&px| px != c.surface));
+        assert!(!leaked_above && !leaked_below, "clipped card drawing must stay inside area bounds");
     }
 }
