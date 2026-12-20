@@ -17,7 +17,13 @@ pub(super) fn key(view: &mut Workspace, keys: &mut KeymapEngine, k: KeyEvent) ->
         KeyCode::Up => view.compare.action(Action::Scroll(-1)),
         KeyCode::PageDown => view.compare.action(Action::Scroll(view.rows().saturating_sub(2) as i64)),
         KeyCode::PageUp => view.compare.action(Action::Scroll(-(view.rows().saturating_sub(2) as i64))),
-        KeyCode::Enter | KeyCode::Char(' ') => view.compare.expand_row(0),
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            if let Some(index) =
+                view.compare.page.as_ref().and_then(|page| page.rows.iter().position(|row| row.hidden > 0))
+            {
+                view.compare.expand_row(index);
+            }
+        }
         _ => {}
     }
     KeyResult::Changed(true)
@@ -186,6 +192,44 @@ mod tests {
         let VimResult::Command(call) = keys.invoke_named("edit.deleteLine") else { panic!("edit command registered") };
         invoke(&mut view, call, false, Duration::ZERO, Preset::VsCode);
         assert_eq!(view.editor().unwrap().document().revision(), revision);
+        view.compare.close();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        view.poll_compare();
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn compare_enter_and_space_expand_first_collapsed_row_not_row_zero() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1000);
+        let path = std::env::temp_dir().join(format!(
+            "kwil-tui-compare-expand-{}-{}.txt",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let disk = (0..40).map(|n| format!("disk word {n}\n")).collect::<String>();
+        let buffer = disk.replace("disk word 0\n", "buffer word 0\n").replace("disk word 30\n", "buffer word 30\n");
+        std::fs::write(&path, disk).unwrap();
+        let mut view = Workspace::new(View::new(None)).unwrap();
+        view.execute("edit.insert", &CommandArgs { text: Some(buffer), ..Default::default() }, 1).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        view.compare.set_wake(std::sync::Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        let mut keys = KeymapEngine::new(Preset::VsCode, &[]).unwrap();
+        let VimResult::Command(call) = keys.invoke_named("compare.files") else { panic!("compare command registered") };
+        let KeyResult::File(id) = invoke(&mut view, call, false, Duration::ZERO, Preset::VsCode) else {
+            panic!("frontend routes comparison")
+        };
+        assert!(view.compare_command(id));
+        view.file_prompt_mut().unwrap().text = path.to_string_lossy().into();
+        view.submit_file_prompt().unwrap();
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        view.poll_compare();
+        let hidden = view.compare.page.as_ref().unwrap().rows.iter().position(|r| r.hidden > 0).unwrap();
+        assert!(hidden > 0, "first row is a diff, collapsed row is below row 0");
+        key(&mut view, &mut keys, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        view.poll_compare();
+        assert_eq!(view.compare.page.as_ref().unwrap().rows[hidden].hidden, 0);
         view.compare.close();
         rx.recv_timeout(Duration::from_secs(5)).unwrap();
         view.poll_compare();
