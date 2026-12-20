@@ -1,7 +1,7 @@
-# Kwil 0.1.0-beta.11
+# Kwil 0.1.0-beta.12
 
 An early beta for evaluation and feedback. This is not an RC or a claim that the
-full [v1 specification](https://github.com/rennerdo30/kwil/blob/v0.1.0-beta.11/docs/SPEC.md)
+full [v1 specification](https://github.com/rennerdo30/kwil/blob/v0.1.0-beta.12/docs/SPEC.md)
 is complete. Test with copies of important files.
 
 ## Downloads and installation
@@ -28,7 +28,57 @@ without independent signature verification. beta.2 copies update to
 this release by themselves; frozen beta.1 copies must be replaced manually. Stable download installers do not
 select betas.
 
-## Changes since beta.10
+## Changes since beta.11
+
+- **Main editor window overhaul:** selection and search highlights now paint
+  behind glyphs so text keeps full contrast; cold start applies
+  `font.line_height` (`1.4`), `ligatures`, and `tab_size`; Windows prefers
+  `Cascadia Mono` before `Consolas`; dark theme joins the active tab seamlessly
+  to the editor; crisp 1 px hairlines separate menu, tabs, gutter, and status;
+  menu/tab/status bars use tighter 13 DIP text with grouped toolbar separators,
+  status dividers, and display-cased `Rust`; active tab content centers in the
+  raised sheet with a 3 DIP dirty dot and hover-reveal inactive close `×`;
+  dynamic gutter width stops at EOF with monospace line numbers in word wrap;
+  DPI-scaled `UiRole::Cursor` caret with left padding; active-line highlight,
+  whitespace glyphs, bracket-match highlight, and quiet empty scrollbar tracks;
+  click-outside-Find clears its visual focus border and caret.
+- **Safety fixes and beta.11 regressions:** non-Windows close confirmation
+  creates its `rfd` dialog on the main thread; Unix file dialog workers catch
+  panics so shutdown never hangs; `Open` omits `suggested_name`; fixed hex
+  fixed-header partial composite, scroll-by-copy, EOF row count, and binary
+  offer preview sizing; restored modal `save_path` wheel priority and clamped
+  `save_path` cursor moves to UTF-8 boundaries; fixed Welcome partial clipping,
+  About overlong URL wrapping & focus redraw, `language_wheel` DPI scaling,
+  `theme_ui` stale hover, bare-modifier `keyboard_focus`, `compare_hover_row`
+  under overlays, `last_cursor` caching, `prompt_view` I-beam rect,
+  `activate_window` edge cases, and non-blocking DX12 wait backoff.
+- **Accessibility, File types, Diagrams and TUI:** exposed hosted File types,
+  Hex view (suppressing hidden text lines/selection), Welcome, and About in
+  AccessKit; fixed `Target::Query` redraw, `Target::Tab` cleanup, and
+  `Target::Prompt` focus; added File types Retry button, custom field cursor /
+  paste / Escape-blur, compact group buttons, and narrow badge fallback;
+  refreshed Command-line PATH status on reopen; rounded and horizontally
+  clipped Mermaid diagram labels; fixed TUI Compare tab clicks/`[x]`, focused
+  expand, and unhandled mouse passthrough.
+- **Startup and runtime performance:** cached system `fontdb::Database` and
+  default monospace font read, deferred `DISPLAY`/`monospace` UI faces and
+  ligature probing, started Windows/Linux font workers immediately after window
+  creation, batched/deduped positioned `validate_source()`, precomputed
+  `memmem::Finder`, hoisted `LogAppearance` `Arc`, binary-searched fallback
+  keywords, prevented offscreen Markdown mermaid layout & recursive double-draw
+  with partial height eviction and scaled image caching, skipped redundant
+  `log_ui`/`compare_ui`/`hex_ui`/`tooltips_windows`/`bars`/`spans` work.
+- **Platform, updater and packaging safety:** added macOS updater lock, version
+  check, Team ID `73L5ZHST4Q` pin, bounded PID-reuse-safe wait, and quarantine
+  ordering; bounded `SHA256SUMS` to `MAX_METADATA` and skipped check stamp on
+  errors; hardened Unix atomic save `chown` `EPERM` handling and session/lock
+  permissions; fixed `kwil.com` exit-75 TUI fallback, `--tui`/`--renderer`
+  bypass, redirected stderr preservation, Unix IPC runtime dir, and detached
+  Unix window restore; expanded KW-57 unsafe extension denylist; hardened Linux
+  association writes; tightened `package-macos.py`, `macos.json`, NSIS
+  uninstall timeout/mutex/cleanup, and `package-windows.ps1`.
+
+## Changes in beta.11
 
 - **Single-instance foreground activation:** double-clicking a file or running a
   second `kwil <file>` now restores the running window if minimized, targets the

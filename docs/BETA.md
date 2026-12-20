@@ -6,6 +6,10 @@ changes and its known limitations.
 
 ## Published
 
+- **0.1.0-beta.11**, published 2026-12-20 from `f6169a3`: single-instance
+  foreground activation, SDF icons and multi-size app icon, smooth HiDPI logo,
+  core UX/input/menu and dialog polish, horizontal-scroll and cache perf fixes,
+  and macOS `.app`/`.dmg`/`.pkg` packaging with bundle self-updating.
 - **0.1.0-beta.10**, published 2026-12-08 from `2df38f0`: copy, cut and paste
   in every one-line field (palette, Find and Replace, log filter, Settings,
   Save As path), Ctrl+Insert and Shift+Insert, and clipboard busy retry.
@@ -34,12 +38,14 @@ changes and its known limitations.
   files match the published checksums.
 - **0.1.0-beta.1** was never published; its tag stays as history.
 
-## Next candidate: 0.1.0-beta.11
+## Next candidate: 0.1.0-beta.12
 
-Single-instance foreground activation, crisp SDF icons and multi-size app
-icon, smooth HiDPI logo, double/triple-click selection, proper mouse cursors,
-core UX and dialog polish, horizontal-scroll and cache performance fixes, and
-macOS `.app`/`.dmg`/`.pkg` packaging with bundle self-updating.
+Main editor window visual overhaul (joined dark tab, hairlines, AA contrast,
+highlights behind glyphs, cold-start line height and ligatures, dynamic gutter,
+DPI caret, active-line band, whitespace glyphs, bracket match, quiet empty
+scrollbars), non-Windows dialog safety, hex header fixes, AccessKit and TUI
+Compare fixes, faster font startup and rendering, and updater/installer/KW-57
+safety hardening.
 
 ## In beta.3
 
