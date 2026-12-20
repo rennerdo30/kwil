@@ -698,10 +698,94 @@ impl View {
     /// Bounded byte window for long-line layout. The frontend chooses a
     /// visible column range; the default never caches an entire giant line.
     pub fn set_horizontal_window(&mut self, first_byte: u64, max_bytes: usize) -> Damage {
+        let clamped = max_bytes.clamp(1, 64 << 10);
+        let first_changed = self.first_byte_column != first_byte;
+        if !first_changed && self.line_byte_limit == clamped {
+            return Damage::default();
+        }
+        let old_first = self.first_byte_column;
         self.first_byte_column = first_byte;
-        self.line_byte_limit = max_bytes.clamp(1, 64 << 10);
+        self.line_byte_limit = clamped;
+        if self.body_policy == ViewBodyPolicy::Prepared {
+            self.cached_valid = false;
+            return Damage { rows: (0..self.rows).collect(), ..Damage::default() };
+        }
+        if let Some(editor) = &self.editor {
+            self.preview = None;
+            let snapshot = editor.document().snapshot();
+            let revision = editor.document().revision();
+            let can_diff = self.cached_valid
+                && self.cached_top == self.top
+                && self.cached_rows == self.rows
+                && self.cached_doc_len == snapshot.len()
+                && self.cached_line_count == snapshot.line_count()
+                && self.cached_doc_revision == revision
+                && self.lines.len() == self.line_offsets.len()
+                && self.lines.len() == self.line_sources.len();
+            if can_diff {
+                let expected_rows = self.rows.min(snapshot.line_count().saturating_sub(self.top) as usize);
+                if self.lines.len() == expected_rows {
+                    let mut changed = Vec::new();
+                    for row in 0..expected_rows {
+                        // A line already shorter than the previous origin remains empty
+                        // at any origin at or beyond its length.
+                        if self.lines[row].is_empty()
+                            && self.line_offsets[row] < old_first
+                            && first_byte >= self.line_offsets[row]
+                        {
+                            continue;
+                        }
+                        match self.load_editor_row(&snapshot, self.top + row as u64) {
+                            Ok((offset, source, bytes)) => {
+                                if self.line_offsets[row] != offset
+                                    || self.line_sources[row] != source
+                                    || self.lines[row] != bytes
+                                {
+                                    self.line_offsets[row] = offset;
+                                    self.line_sources[row] = source;
+                                    self.lines[row] = bytes;
+                                    changed.push(row);
+                                }
+                            }
+                            Err(error) => {
+                                self.cached_valid = false;
+                                self.notice = error.to_string();
+                                return Damage { rows: (0..self.rows).collect(), status: true, ..Damage::default() };
+                            }
+                        }
+                    }
+                    self.record_editor_cache(revision, snapshot.len(), snapshot.line_count());
+                    return if !changed.is_empty() {
+                        Damage { rows: changed, ..Damage::default() }
+                    } else if first_changed {
+                        // Keep unchanged rows and chrome intact; refresh scrollbar state.
+                        Damage { status: true, ..Damage::default() }
+                    } else {
+                        Damage::default()
+                    };
+                }
+            }
+        }
+        let old_offsets = std::mem::take(&mut self.line_offsets);
+        let old_lines = std::mem::take(&mut self.lines);
+        let old_sources = std::mem::take(&mut self.line_sources);
         self.reload();
-        Damage { full: true, ..Damage::default() }
+        let mut changed = Vec::new();
+        for row in 0..self.lines.len().max(old_lines.len()) {
+            if self.line_offsets.get(row) != old_offsets.get(row)
+                || self.lines.get(row) != old_lines.get(row)
+                || self.line_sources.get(row) != old_sources.get(row)
+            {
+                changed.push(row);
+            }
+        }
+        if !changed.is_empty() {
+            Damage { rows: changed, ..Damage::default() }
+        } else if first_changed {
+            Damage { status: true, ..Damage::default() }
+        } else {
+            Damage::default()
+        }
     }
 
     pub fn execute(&mut self, id: &str, args: &CommandArgs, count: u32) -> std::io::Result<CommandResult> {
@@ -925,6 +1009,41 @@ mod viewer_tests {
         assert_eq!(v.lines, expected.lines);
         assert_eq!(v.line_offsets, expected.line_offsets);
         assert_eq!(v.line_sources, expected.line_sources);
+    }
+
+    #[test]
+    fn horizontal_window_damages_only_changed_rows_and_skips_noops() {
+        let content = format!("{}\nshort\n{}\n", "a".repeat(40), "b".repeat(40));
+        let mut v = View::new(None);
+        v.set_rows(4);
+        v.execute("edit.insert", &CommandArgs { text: Some(content), ..Default::default() }, 1).unwrap();
+
+        assert_eq!(v.set_horizontal_window(0, 16 << 10), Damage::default());
+
+        let d = v.set_horizontal_window(10, 16 << 10);
+        assert!(!d.full, "horizontal scroll must not force full frame damage");
+        assert_eq!(d.scroll, 0);
+        assert_eq!(d.rows, vec![0, 1, 2]);
+        assert_eq!(v.line(0), Some(&b"a".repeat(30)[..]));
+        assert_eq!(v.line(1), Some(&b""[..]));
+        assert_eq!(v.line(2), Some(&b"b".repeat(30)[..]));
+
+        // Moving further past the short line must not mark row 1 dirty.
+        let d2 = v.set_horizontal_window(20, 16 << 10);
+        assert!(!d2.full);
+        assert_eq!(d2.rows, vec![0, 2]);
+
+        // Moving past every visible line preserves rows and only nudges status/scrollbars.
+        let d3 = v.set_horizontal_window(100, 16 << 10);
+        assert!(!d3.full);
+        assert_eq!(d3.rows, vec![0, 2]);
+        let d4 = v.set_horizontal_window(200, 16 << 10);
+        assert!(!d4.full);
+        assert!(d4.rows.is_empty());
+        assert!(d4.status);
+
+        // Unchanged call is a complete no-op.
+        assert_eq!(v.set_horizontal_window(200, 16 << 10), Damage::default());
     }
 }
 

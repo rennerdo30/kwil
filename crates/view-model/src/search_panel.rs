@@ -188,6 +188,26 @@ pub struct ReplacementAcknowledgement {
     epoch: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HitOrder {
+    NonOverlapping,
+    SortedOverlapping,
+    Unsorted,
+}
+
+fn classify_hits(hits: &[Match]) -> HitOrder {
+    let mut non_overlapping = true;
+    for w in hits.windows(2) {
+        if w[0].offset > w[1].offset {
+            return HitOrder::Unsorted;
+        }
+        if w[0].offset.saturating_add(w[0].len) > w[1].offset {
+            non_overlapping = false;
+        }
+    }
+    if non_overlapping { HitOrder::NonOverlapping } else { HitOrder::SortedOverlapping }
+}
+
 pub struct SearchPanel {
     folder: folder::Folder,
     open: bool,
@@ -211,6 +231,7 @@ pub struct SearchPanel {
     request_key: Option<SearchKey>,
     paint_key: Option<SearchKey>,
     paint_hits: Vec<Match>,
+    paint_hits_order: Option<HitOrder>,
     result_rows: Vec<SearchResultRow>,
     file_first: u64,
     files_seen: u64,
@@ -259,6 +280,7 @@ impl Default for SearchPanel {
             request_key: None,
             paint_key: None,
             paint_hits: Vec::new(),
+            paint_hits_order: None,
             result_rows: Vec::new(),
             file_first: 0,
             files_seen: 0,
@@ -488,6 +510,7 @@ impl SearchPanel {
         let rows = self.hit_rows(view);
         self.paint_key = None;
         self.paint_hits.clear();
+        self.paint_hits_order = Some(HitOrder::NonOverlapping);
         self.result_rows.clear();
         self.signal = [0; SIGNAL_BINS];
         self.refresh_needed = false;
@@ -947,6 +970,7 @@ impl SearchPanel {
             self.refresh_needed = false;
             self.paint_key = None;
             self.paint_hits.clear();
+            self.paint_hits_order = Some(HitOrder::NonOverlapping);
             self.result_rows.clear();
             self.signal = [0; SIGNAL_BINS];
             self.count = 0;
@@ -1037,6 +1061,7 @@ impl SearchPanel {
         self.identity_epoch = view.input_epoch();
         session.cancel();
         self.paint_hits.clear();
+        self.paint_hits_order = Some(HitOrder::NonOverlapping);
         self.paint_key = None;
         self.signal = [0; SIGNAL_BINS];
         self.followup = None;
@@ -1168,12 +1193,13 @@ impl SearchPanel {
             self.paint_hits = state.hits.clone();
             // Navigation can lie outside the first bounded hit page. Keep its
             // exact match visible too; the cache remains at most PAGE_HITS + 1.
-            if let Some(hit) = state.navigation {
-                if !self.paint_hits.contains(&hit) {
-                    self.paint_hits.push(hit);
-                }
+            if let Some(hit) = state.navigation
+                && !self.paint_hits.contains(&hit)
+            {
+                self.paint_hits.push(hit);
                 self.paint_hits.sort_unstable_by_key(|hit| hit.offset);
             }
+            self.paint_hits_order = Some(classify_hits(&self.paint_hits));
             self.signal = state.signal;
             self.count = state.count;
             self.file_first = state.file_first;
@@ -1337,18 +1363,9 @@ impl SearchPanel {
         let limit = bytes.len().min(columns.saturating_mul(256).min(64 * 1024));
         let slice = &bytes[..crate::grid::boundary(bytes, limit)];
         let tab_size = view.editor().map_or(4, |editor| editor.settings.editor.tab_size as usize);
-        let mut sorted = true;
-        let mut non_overlapping = true;
-        for w in hits.windows(2) {
-            if w[0].offset > w[1].offset {
-                sorted = false;
-                non_overlapping = false;
-                break;
-            }
-            if w[0].offset.saturating_add(w[0].len) > w[1].offset {
-                non_overlapping = false;
-            }
-        }
+        let order = self.paint_hits_order.unwrap_or_else(|| classify_hits(hits));
+        let sorted = order != HitOrder::Unsorted;
+        let non_overlapping = order == HitOrder::NonOverlapping;
         let mut hit_idx = if non_overlapping {
             hits.partition_point(|hit| {
                 if hit.len == 0 {
@@ -1948,12 +1965,26 @@ mod tests {
             ],
             ..Default::default()
         };
+        assert_eq!(panel.paint_hits_order, None, "Default must not assume NonOverlapping");
         assert_eq!(panel.highlight_columns(&view, 0, 20), vec![0..4, 4..6, 7..8]);
         assert_eq!(panel.highlight_columns(&view, 1, 20), vec![0..1, 1..2]);
         // Overlapping sorted hits also work identically.
         panel.paint_hits = vec![Match { offset: 1, len: 5 }, Match { offset: 4, len: 1 }];
         assert_eq!(panel.highlight_columns(&view, 0, 20), vec![4..6, 6..7, 7..8]);
         assert_eq!(panel.highlight_columns(&view, 0, 0), Vec::<Range<u64>>::new());
+        // Cached hit order avoids re-validating on every row.
+        assert_eq!(
+            classify_hits(&[Match { offset: 0, len: 2 }, Match { offset: 2, len: 1 }]),
+            HitOrder::NonOverlapping
+        );
+        assert_eq!(
+            classify_hits(&[Match { offset: 1, len: 5 }, Match { offset: 4, len: 1 }]),
+            HitOrder::SortedOverlapping
+        );
+        assert_eq!(classify_hits(&[Match { offset: 5, len: 1 }, Match { offset: 1, len: 1 }]), HitOrder::Unsorted);
+        panel.paint_hits = vec![Match { offset: 5, len: 1 }, Match { offset: 1, len: 2 }];
+        panel.paint_hits_order = Some(classify_hits(&panel.paint_hits));
+        assert_eq!(panel.highlight_columns(&view, 0, 20), vec![4..6, 7..8]);
         let _ = &mut view;
     }
 }
