@@ -26,11 +26,44 @@ impl Wheel {
         }
         (output[0], output[1])
     }
+
+    /// Accumulate a vertical scroll gesture (either discrete line notches or
+    /// smooth pixel deltas) into whole row steps. Positive return means down.
+    pub fn take_vertical(
+        &mut self,
+        context: [u64; 5],
+        line_y: Option<f64>,
+        pixel_y: Option<f64>,
+        px_per_row: f64,
+        lines_per_notch: f64,
+    ) -> i64 {
+        let rows = if let Some(lines) = line_y {
+            -lines * lines_per_notch
+        } else if let Some(pixels) = pixel_y {
+            -pixels / px_per_row.max(1.0)
+        } else {
+            return 0;
+        };
+        self.take(context, 0.0, rows).1
+    }
 }
 
 #[cfg(test)]
 mod wheel_tests {
     use super::Wheel;
+    #[test]
+    fn pixel_deltas_accumulate_instead_of_jumping_a_full_step() {
+        let mut wheel = Wheel::default();
+        let context = [9, 0, 20, 1, 0];
+        // A tiny positive pixel delta (up) does not trigger a full jump.
+        assert_eq!(wheel.take_vertical(context, None, Some(2.0), 20.0, 3.0), 0);
+        assert_eq!(wheel.take_vertical(context, None, Some(10.0), 20.0, 3.0), 0);
+        assert_eq!(wheel.take_vertical(context, None, Some(10.0), 20.0, 3.0), -1);
+        // Discrete line notches emit the configured step immediately.
+        wheel.clear();
+        assert_eq!(wheel.take_vertical(context, Some(-1.0), None, 20.0, 3.0), 3);
+        assert_eq!(wheel.take_vertical(context, Some(1.0), None, 20.0, 3.0), -3);
+    }
     #[test]
     fn fractional_events_accumulate_and_reverse_without_idle_work() {
         let mut wheel = Wheel::default();

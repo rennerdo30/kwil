@@ -111,10 +111,11 @@ pub(super) fn mouse(
     if !session.is_open() || !body.contains(at) {
         return None;
     }
-    Some(dispatch(
-        session,
-        Input::Click { row: (at.1 - body.y) / font.ch.max(1), column: (at.0 - body.x) / font.cw.max(1), extend },
-    ))
+    let visual_row = (at.1 - body.y) / font.ch.max(1);
+    if visual_row == 0 {
+        return None;
+    }
+    Some(dispatch(session, Input::Click { row: visual_row - 1, column: (at.0 - body.x) / font.cw.max(1), extend }))
 }
 pub(super) fn wheel(session: &mut Session, rows: i64) -> Result<Outcome, String> {
     dispatch(session, Input::Scroll(rows))
@@ -127,6 +128,21 @@ pub(super) struct Paint<'a> {
     pub read_only: bool,
     pub damage: &'a Damage,
 }
+/// Fixed 00..0F header aligned to `hex::hex_column` and `hex::ASCII_COLUMN`.
+fn header_text() -> String {
+    let mut out = String::with_capacity(ASCII_COLUMN + 16);
+    out.push_str("Offset            ");
+    for byte in 0..16u8 {
+        if byte == 8 {
+            out.push(' ');
+        }
+        use std::fmt::Write;
+        write!(out, "{byte:02X} ").expect("String write cannot fail");
+    }
+    out.push_str(" | ASCII");
+    out
+}
+
 /// Apply the hex scroll copy to this body-local retained buffer, then paint
 /// only damaged/exposed rows. ROOT forwards the same copy/dirty rectangles to
 /// the backend present; it must not copy this buffer a second time.
@@ -149,7 +165,8 @@ pub(super) fn draw_borrowed(
         return true;
     }
     let (columns, height) = (stride / cw, pixels.len() / stride);
-    let rows = (height / ch).min(session.view().rows());
+    let total_rows = height / ch;
+    let rows = total_rows.saturating_sub(1).min(session.view().rows());
     let full = damage.full || current != session.source();
     if full {
         pixels.fill(bg());
@@ -157,24 +174,60 @@ pub(super) fn draw_borrowed(
     if !full && damage.scroll != 0 {
         let shift = damage.scroll.unsigned_abs() as usize;
         if shift < rows {
+            let start = ch * stride;
             let count = shift * ch * stride;
-            let end = rows * ch * stride;
+            let end = (1 + rows) * ch * stride;
             if damage.scroll > 0 {
-                pixels.copy_within(count..end, 0);
+                pixels.copy_within(start + count..end, start);
             } else {
-                pixels.copy_within(0..end - count, count);
+                pixels.copy_within(start..end - count, start + count);
             }
         }
     }
+    let theme = theme_ui::chrome();
+    let header_bg = super::chrome::mix(bg(), fg(), 0x0e);
+    let header_fg = super::chrome::mix(bg(), fg(), 0x98);
+    let separator = super::chrome::mix(bg(), fg(), 0x1c);
+    let selected_bg = theme_ui::rgb(&theme, UiRole::Selection);
+    let paired_bg = super::chrome::mix(bg(), theme_ui::rgb(&theme, UiRole::Accent), 0x30);
+    let draw_separators = |pixels: &mut [u32], y: usize, h: usize| {
+        for col in [17usize, 42usize] {
+            if let Some(screen) = col.checked_sub(horizontal) {
+                let x = screen * cw + cw / 2;
+                if x < stride {
+                    Canvas::new(pixels, stride).fill(Rect { x, y, w: 1, h }, separator);
+                }
+            }
+        }
+    };
+    if total_rows > 0 {
+        let header = header_text();
+        Canvas::new(pixels, stride).fill(Rect { x: 0, y: 0, w: stride, h: ch }, header_bg);
+        draw_text(
+            pixels,
+            stride,
+            font,
+            0,
+            0,
+            header.as_bytes().get(horizontal..).unwrap_or_default(),
+            columns,
+            header_fg,
+            header_bg,
+        );
+        draw_separators(pixels, 0, ch);
+        Canvas::new(pixels, stride).fill(Rect { x: 0, y: ch.saturating_sub(1), w: stride, h: 1 }, separator);
+    }
     let selection = session.view().selection();
-    let selected_bg = theme_ui::rgb(&theme_ui::chrome(), UiRole::Selection);
+    let view = session.view();
+    let cursor_offset = (current == session.source()).then_some(view.cursor());
     for index in 0..rows {
         if !full && !dirty(index) {
             continue;
         }
-        let y = index * ch;
+        let y = (index + 1) * ch;
         Canvas::new(pixels, stride).fill(Rect { x: 0, y, w: stride, h: ch }, bg());
         let Some(row) = session.row(current, index) else {
+            draw_separators(pixels, y, ch);
             continue;
         };
         let line = row.text();
@@ -190,9 +243,13 @@ pub(super) fn draw_borrowed(
             bg(),
         );
         for (byte, _) in row.bytes.iter().enumerate() {
-            if !selection.contains(&(row.offset + byte as u64)) {
+            let abs = row.offset + byte as u64;
+            let is_selected = selection.contains(&abs);
+            let is_cursor = cursor_offset == Some(abs);
+            if !is_selected && !is_cursor {
                 continue;
             }
+            let fill = if is_selected { selected_bg } else { paired_bg };
             for (column, width) in [(hex_column(byte), 2), (ASCII_COLUMN + byte, 1)] {
                 let Some(screen) = column.checked_sub(horizontal) else {
                     continue;
@@ -200,46 +257,38 @@ pub(super) fn draw_borrowed(
                 if screen + width > columns {
                     continue;
                 }
-                Canvas::new(pixels, stride).fill(Rect { x: screen * cw, y, w: width * cw, h: ch }, selected_bg);
-                draw_text(
-                    pixels,
-                    stride,
-                    font,
-                    screen * cw,
-                    y,
-                    &line.as_bytes()[column..column + width],
-                    width,
-                    fg(),
-                    selected_bg,
-                );
+                let text_slice = line.as_bytes().get(column..column + width).unwrap_or_default();
+                Canvas::new(pixels, stride).fill(Rect { x: screen * cw, y, w: width * cw, h: ch }, fill);
+                draw_text(pixels, stride, font, screen * cw, y, text_slice, width, fg(), fill);
             }
         }
+        draw_separators(pixels, y, ch);
     }
     // Caret and pending high digit are scalar UI state; no page read needed.
-    if !read_only && current == session.source() {
-        let view = session.view();
-        if let Some(row) = (view.cursor() / 16).checked_sub(view.top()).filter(|&r| r < view.rows() as u64) {
-            let caret = if session.ascii_column() {
-                ASCII_COLUMN + (view.cursor() % 16) as usize
-            } else {
-                hex_column((view.cursor() % 16) as usize)
-            };
-            let Some(column) = caret.checked_sub(horizontal) else {
-                return true;
-            };
-            let y = row as usize * ch;
-            if y + ch <= height
-                && column + if session.ascii_column() { 1 } else { 2 } <= columns
-                && (full || dirty(row as usize))
-            {
-                if let Some(high) = view.pending_high_nibble() {
-                    let text = format!("{high:X}_");
-                    Canvas::new(pixels, stride).fill(Rect { x: column * cw, y, w: 2 * cw, h: ch }, bg());
-                    draw_text(pixels, stride, font, column * cw, y, text.as_bytes(), 2, fg(), bg());
-                }
-                let nibble = usize::from(view.pending_high_nibble().is_some());
-                Canvas::new(pixels, stride).fill(Rect { x: (column + nibble) * cw, y: y + ch - 1, w: cw, h: 1 }, fg());
+    if !read_only
+        && current == session.source()
+        && let Some(row) = (view.cursor() / 16).checked_sub(view.top()).filter(|&r| r < rows as u64)
+    {
+        let caret = if session.ascii_column() {
+            ASCII_COLUMN + (view.cursor() % 16) as usize
+        } else {
+            hex_column((view.cursor() % 16) as usize)
+        };
+        let Some(column) = caret.checked_sub(horizontal) else {
+            return true;
+        };
+        let y = (row as usize + 1) * ch;
+        if y + ch <= height
+            && column + if session.ascii_column() { 1 } else { 2 } <= columns
+            && (full || dirty(row as usize))
+        {
+            if let Some(high) = view.pending_high_nibble() {
+                let text = format!("{high:X}_");
+                Canvas::new(pixels, stride).fill(Rect { x: column * cw, y, w: 2 * cw, h: ch }, bg());
+                draw_text(pixels, stride, font, column * cw, y, text.as_bytes(), 2, fg(), bg());
             }
+            let nibble = usize::from(view.pending_high_nibble().is_some());
+            Canvas::new(pixels, stride).fill(Rect { x: (column + nibble) * cw, y: y + ch - 1, w: cw, h: 1 }, fg());
         }
     }
     true
@@ -274,5 +323,19 @@ mod tests {
         assert!(text(&mut session, source, epoch, "F").is_err());
         let epoch = session.input_epoch();
         assert!(text(&mut session, source, epoch, "F").unwrap().edit.is_some());
+    }
+
+    #[test]
+    fn hex_header_aligns_columns_and_mouse_ignores_header_row() {
+        let header = header_text();
+        assert_eq!(header.find("00"), Some(hex_column(0)));
+        assert_eq!(header.find("07"), Some(hex_column(7)));
+        assert_eq!(header.find("08"), Some(hex_column(8)));
+        assert_eq!(header.find("0F"), Some(hex_column(15)));
+        assert_eq!(header.find("ASCII"), Some(ASCII_COLUMN));
+        let Some(font) = Font::load(14.0) else { return };
+        let mut session = session();
+        let body = Rect { x: 0, y: 0, w: 1000, h: font.ch * 4 };
+        assert!(mouse(&mut session, body, &font, (10, font.ch / 2), false).is_none(), "header row ignores clicks");
     }
 }
