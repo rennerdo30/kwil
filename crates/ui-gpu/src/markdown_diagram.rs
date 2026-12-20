@@ -513,6 +513,18 @@ fn intersection(a: Rect, b: Rect) -> Rect {
     }
 }
 
+/// Horizontal inset for a circular corner arc of `radius` at row distance `d`
+/// from the nearest horizontal edge (`0` is the outermost row).
+fn rounded_inset(radius: usize, d: usize) -> usize {
+    if radius == 0 || d >= radius {
+        return 0;
+    }
+    let center = radius as f64 - 0.5;
+    let dy = center - d as f64;
+    let dx = (radius as f64 * radius as f64 - dy * dy).max(0.0).sqrt();
+    (center - dx).round().max(0.0) as usize
+}
+
 struct Painter<'a> {
     pixels: &'a mut [u32],
     stride: usize,
@@ -557,16 +569,22 @@ impl Painter<'_> {
         let last = (top.y + r.h as i64).min((self.clip.y + self.clip.h) as i64);
         for y in first..last {
             let local = (y - top.y) as usize;
-            let inset = match node.shape {
-                Shape::Box => 0,
+            let (inset, arc_edge) = match node.shape {
+                Shape::Box => (0, thickness),
                 Shape::Rounded => {
                     let radius = (r.h / 5).min(r.w / 5);
                     let d = local.min(r.h - 1 - local);
-                    radius.saturating_sub(d)
+                    let inset = rounded_inset(radius, d);
+                    let edge = if d > 0 && d < radius {
+                        thickness.max(rounded_inset(radius, d - 1).saturating_sub(inset))
+                    } else {
+                        thickness
+                    };
+                    (inset, edge)
                 }
                 Shape::Decision => {
                     let distance = (y - center.y).unsigned_abs() as usize;
-                    distance * (r.w / 2) / (r.h / 2).max(1)
+                    (distance * (r.w / 2) / (r.h / 2).max(1), thickness)
                 }
             };
             let left = top.x + inset.min(r.w / 2) as i64;
@@ -574,8 +592,8 @@ impl Painter<'_> {
             for x in left.max(self.clip.x as i64)..right.min((self.clip.x + self.clip.w) as i64) {
                 let border = local < thickness
                     || local + thickness >= r.h
-                    || x < left + thickness as i64
-                    || x + thickness as i64 >= right;
+                    || x < left + arc_edge as i64
+                    || x + arc_edge as i64 >= right;
                 self.pixel(x, y, if border { c.accent } else { c.control });
             }
         }
@@ -593,25 +611,86 @@ impl Painter<'_> {
             // UiFont uses unsigned baselines. Lines wholly above zero are
             // invisible; a partially visible line can still have a valid baseline.
             let baseline = top.y + font.baseline(0, line_height) as i64;
-            if top.x < 0
-                || baseline < 0
+            let line_right = top.x + text.rect.w as i64;
+            if baseline < 0
+                || line_right <= self.clip.x as i64
+                || top.x >= (self.clip.x + self.clip.w) as i64
                 || top.y + line_height as i64 <= self.clip.y as i64
                 || top.y >= (self.clip.y + self.clip.h) as i64
             {
                 continue;
             }
-            let x = top.x as usize;
-            let clip = intersection(
-                self.clip,
-                Rect {
-                    x,
-                    y: top.y.max(0) as usize,
-                    w: text.rect.w,
-                    h: (top.y + line_height as i64).max(0) as usize - top.y.max(0) as usize,
-                },
-            );
-            if clip.w != 0 && clip.h != 0 {
-                font.draw(self.pixels, self.stride, clip, x, baseline as usize, line, color);
+            let clip_y = top.y.max(0) as usize;
+            let clip_h = (top.y + line_height as i64).max(0) as usize - clip_y;
+            let clip_x = top.x.max(0) as usize;
+            let clip_w = (line_right.max(0) as usize).saturating_sub(clip_x);
+            let clip = intersection(self.clip, Rect { x: clip_x, y: clip_y, w: clip_w, h: clip_h });
+            if clip.w == 0 || clip.h == 0 {
+                continue;
+            }
+            if top.x >= 0 {
+                font.draw(self.pixels, self.stride, clip, top.x as usize, baseline as usize, line, color);
+                continue;
+            }
+            // Horizontally shifted left of x=0: skip fully off-screen leading chars,
+            // render at most one straddling glyph via a bounded line scratch strip,
+            // then draw the rest directly.
+            let mut byte_start = 0usize;
+            let mut prev_w = 0usize;
+            for (idx, ch) in line.char_indices() {
+                let end = idx + ch.len_utf8();
+                let w = font.width(&line[..end]);
+                if top.x + w as i64 > clip.x as i64 {
+                    byte_start = idx;
+                    break;
+                }
+                prev_w = w;
+                byte_start = end;
+            }
+            if byte_start >= line.len() {
+                continue;
+            }
+            let shifted_x = top.x + prev_w as i64;
+            if shifted_x >= 0 {
+                font.draw(
+                    self.pixels,
+                    self.stride,
+                    clip,
+                    shifted_x as usize,
+                    baseline as usize,
+                    &line[byte_start..],
+                    color,
+                );
+            } else {
+                let rest = &line[byte_start..];
+                let first_len = rest.chars().next().map_or(0, char::len_utf8);
+                let first = &rest[..first_len];
+                let after = &rest[first_len..];
+                let left_crop = (clip.x as i64 - shifted_x) as usize;
+                let first_w = font.width(first);
+                let copy_w = clip.w.min(first_w.saturating_sub(left_crop));
+                if copy_w > 0 {
+                    let scratch_w = left_crop + copy_w;
+                    let scratch_h = clip.h;
+                    let mut scratch = vec![0u32; scratch_w * scratch_h];
+                    for sy in 0..scratch_h {
+                        let dst_row = (clip.y + sy) * self.stride + clip.x;
+                        let src_off = sy * scratch_w + left_crop;
+                        scratch[src_off..src_off + copy_w].copy_from_slice(&self.pixels[dst_row..dst_row + copy_w]);
+                    }
+                    let scratch_clip = Rect { x: left_crop, y: 0, w: copy_w, h: scratch_h };
+                    let scratch_baseline = baseline.saturating_sub(clip.y as i64) as usize;
+                    font.draw(&mut scratch, scratch_w, scratch_clip, 0, scratch_baseline, first, color);
+                    for sy in 0..scratch_h {
+                        let dst_row = (clip.y + sy) * self.stride + clip.x;
+                        let src_off = sy * scratch_w + left_crop;
+                        self.pixels[dst_row..dst_row + copy_w].copy_from_slice(&scratch[src_off..src_off + copy_w]);
+                    }
+                }
+                if !after.is_empty() {
+                    let after_x = (shifted_x + first_w as i64).max(0) as usize;
+                    font.draw(self.pixels, self.stride, clip, after_x, baseline as usize, after, color);
+                }
             }
         }
     }
@@ -856,5 +935,62 @@ mod tests {
         }
         assert_eq!(a.placement(0, 0, 0, 0), Err(Error::InvalidGeometry));
         assert_eq!(a.placement(usize::MAX, 0, 0, 25), Err(Error::InvalidGeometry));
+    }
+    #[test]
+    fn rounded_corner_uses_circular_arc_not_linear_chamfer() {
+        let radius = 10;
+        assert_eq!(rounded_inset(0, 0), 0);
+        assert_eq!(rounded_inset(radius, radius), 0);
+        assert_eq!(rounded_inset(radius, radius + 3), 0);
+        assert!(rounded_inset(radius, 0) < radius, "top corner arc must not inset by full radius");
+        assert!(rounded_inset(radius, 5) < 5, "mid arc must curve outward past 45-degree chamfer");
+        for d in 0..radius {
+            assert!(rounded_inset(radius, d) >= rounded_inset(radius, d + 1), "inset must decrease toward body");
+        }
+    }
+    #[test]
+    fn left_shifted_label_renders_visible_suffix_inside_clip() {
+        let Some(mut font) = font::UiFont::load(14.0) else { return };
+        let stride = 80;
+        let height = 30;
+        let bg = 0x101010;
+        let fg = 0xffffff;
+        let mut pixels = vec![bg; stride * height];
+        let clip = Rect { x: 0, y: 0, w: stride, h: height };
+        let label = "MMMMMMMMMMMM";
+        let full_w = font.width(label);
+        let shift = (full_w / 2) as i64;
+        let text = Text { rect: Rect { x: 0, y: 4, w: full_w, h: 20 }, lines: vec![label.into()] };
+        let mut painter = Painter { pixels: &mut pixels, stride, clip, origin: Point { x: -shift, y: 0 } };
+        painter.text(&text, &mut font, fg, None);
+        assert!(pixels.iter().any(|&p| p != bg), "left-shifted label must draw its visible right portion");
+        assert!(pixels[..stride * 3].iter().all(|&p| p == bg), "pixels outside label y-range stay untouched");
+
+        // Also verify pixel-exact alignment when clip.x > 0 (e.g. padded markdown pane).
+        let pad = 6usize;
+        let small_shift = 2i64;
+        let mut expected = vec![bg; stride * height];
+        let full_clip = Rect { x: 0, y: 0, w: stride, h: height };
+        let baseline = 4 + font.baseline(0, 20);
+        // Reference: draw label starting at pad, then compare columns pad + small_shift..
+        font.draw(&mut expected, stride, full_clip, pad, baseline, "M", fg);
+        let mut actual = vec![bg; stride * height];
+        let padded_clip = Rect { x: pad, y: 0, w: stride - pad, h: height };
+        let padded_text = Text { rect: Rect { x: 0, y: 4, w: full_w, h: 20 }, lines: vec!["M".into()] };
+        let mut painter =
+            Painter { pixels: &mut actual, stride, clip: padded_clip, origin: Point { x: -small_shift, y: 0 } };
+        painter.text(&padded_text, &mut font, fg, None);
+        // Left of clip.x must be completely untouched.
+        for y in 0..height {
+            assert!(actual[y * stride..y * stride + pad].iter().all(|&p| p == bg));
+            // Drawn glyph columns at screen `pad..` match glyph columns `pad + small_shift..` of reference.
+            for dx in 0..font.width("M").saturating_sub(pad + small_shift as usize) {
+                assert_eq!(
+                    actual[y * stride + pad + dx],
+                    expected[y * stride + pad + (pad + small_shift as usize) + dx],
+                    "mismatch at y={y}, dx={dx}"
+                );
+            }
+        }
     }
 }

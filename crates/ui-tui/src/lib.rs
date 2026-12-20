@@ -947,8 +947,7 @@ fn run_workspace_with_terminal_init(
                                 || content.mouse(view, &m)
                         }
                         Msg::Input(Event::Mouse(m)) if view.compare.open => {
-                            compare_ui::mouse(view, &m, Rect::new(0, 0, size.width, size.height), settings.tabs.layout);
-                            true
+                            compare_mouse(view, &m, Rect::new(0, 0, size.width, size.height), settings.tabs.layout)
                         }
                         Msg::Input(Event::Mouse(m))
                             if tabs::mouse(view, &m, size.width, size.height, settings.tabs.layout) =>
@@ -3032,6 +3031,18 @@ fn keep_visible(view: &mut View, horizontal: &mut u64, columns: usize, tab: usiz
     }
 }
 
+fn compare_mouse(
+    view: &mut Workspace,
+    m: &event::MouseEvent,
+    size: Rect,
+    layout: kwil_core_commands::settings::TabLayout,
+) -> bool {
+    if !tabs::mouse(view, m, size.width, size.height, layout) {
+        compare_ui::mouse(view, m, size, layout);
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4218,5 +4229,36 @@ mod tests {
         assert_eq!(buf[(13, 0)].symbol(), "\u{FF76}\u{FF9E}");
         assert_eq!(buf[(14, 0)].symbol(), " ");
         assert_eq!(buf[(15, 0)].symbol(), "X");
+    }
+
+    #[test]
+    fn compare_mouse_allows_tab_switch_and_close_while_compare_is_open() {
+        let mut view = Workspace::new(View::new(None)).unwrap();
+        let first = view.active_id();
+        view.file_command("file.new").unwrap();
+        let second = view.active_id();
+        assert_ne!(first, second);
+        view.compare.open = true;
+        let layout = kwil_core_commands::settings::TabLayout::Horizontal;
+        let geom = tabs::geometry(&view, 80, 20, layout);
+        let first_slot = geom.slots.iter().find(|s| s.document == first).unwrap();
+        let click_tab = event::MouseEvent {
+            kind: MouseEventKind::Down(event::MouseButton::Left),
+            column: first_slot.area.x as u16 + 1,
+            row: first_slot.area.y as u16,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(compare_mouse(&mut view, &click_tab, Rect::new(0, 0, 80, 20), layout));
+        assert_eq!(view.active_id(), first, "clicking a tab while compare is open switches tabs");
+        let geom = tabs::geometry(&view, 80, 20, layout);
+        let second_slot = geom.slots.iter().find(|s| s.document == second).unwrap();
+        let click_close = event::MouseEvent {
+            kind: MouseEventKind::Down(event::MouseButton::Left),
+            column: second_slot.close.x as u16,
+            row: second_slot.close.y as u16,
+            modifiers: KeyModifiers::NONE,
+        };
+        assert!(compare_mouse(&mut view, &click_close, Rect::new(0, 0, 80, 20), layout));
+        assert_eq!(view.session().tabs().len(), 1, "clicking [x] while compare is open closes the tab");
     }
 }

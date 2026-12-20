@@ -23,6 +23,7 @@ const UNREGISTER: u32 = 3;
 const ADD: u32 = 4;
 const FIELD: u32 = 5;
 const REGISTER_ALL: u32 = 6;
+const RETRY: u32 = 7;
 const MASK: u32 = 0xf000_0000;
 
 const PRESETS: [(Preset, &str); 4] = [
@@ -118,8 +119,30 @@ fn registered(service: &FileTypeRegistration, extension: &Extension) -> bool {
         .is_some_and(|types| types.contains(extension))
 }
 
+/// What badge fits in the remaining width of a registered extension cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegisteredBadge {
+    Full,
+    Compact,
+    Dot,
+    None,
+}
+
+fn registered_badge(available: usize, full_w: usize, compact_w: usize, dot_w: usize) -> RegisteredBadge {
+    if available >= full_w {
+        RegisteredBadge::Full
+    } else if available >= compact_w {
+        RegisteredBadge::Compact
+    } else if available >= dot_w {
+        RegisteredBadge::Dot
+    } else {
+        RegisteredBadge::None
+    }
+}
+
 /// One rule for every type: the checkbox reads ".ext"; a registered type adds
-/// a quiet accent "registered" after it. Unregistered types carry no label.
+/// a quiet accent "registered" (or compact fallback in narrow cells) after it.
+/// Unregistered types carry no label.
 #[allow(clippy::too_many_arguments)]
 fn type_cell(
     buf: &mut [u32],
@@ -138,7 +161,22 @@ fn type_cell(
     if registered(service, extension) {
         let x = check.x + check.w + s.gap + font.measure(&label, cell.w) + s.gap;
         let mark = Rect { x, w: (cell.x + cell.w).saturating_sub(x), ..cell };
-        desktop::label(buf, stride, font.small(), mark, "registered", c.accent);
+        let full_w = font.small().width("registered");
+        let compact_w = font.small().width("reg.");
+        let dot_size = (s.hairline.max(2) * 3).min(mark.h);
+        match registered_badge(mark.w, full_w, compact_w, dot_size) {
+            RegisteredBadge::Full => {
+                desktop::label(buf, stride, font.small(), mark, "registered", c.accent);
+            }
+            RegisteredBadge::Compact => {
+                desktop::label(buf, stride, font.small(), mark, "reg.", c.accent);
+            }
+            RegisteredBadge::Dot => {
+                let y = mark.y + (mark.h.saturating_sub(dot_size)) / 2;
+                crate::canvas::Canvas::new(buf, stride).fill(Rect { x: mark.x, y, w: dot_size, h: dot_size }, c.accent);
+            }
+            RegisteredBadge::None => {}
+        }
     }
 }
 
@@ -150,8 +188,28 @@ pub(super) struct RegistrationUi {
     scroll: usize,
     rows: (usize, usize),
     custom: String,
+    cursor: usize,
+    select_all: bool,
     field_focused: bool,
     error: Option<String>,
+}
+
+pub(super) struct AccessibleItem {
+    pub code: u32,
+    pub label: String,
+    pub checked: Option<bool>,
+    pub enabled: bool,
+}
+
+pub(super) struct AccessibilitySnapshot {
+    pub notes: Vec<String>,
+    pub custom_text: String,
+    pub field_code: u32,
+    pub add_code: u32,
+    pub presets: Vec<AccessibleItem>,
+    pub groups: Vec<(String, AccessibleItem)>,
+    pub extensions: Vec<AccessibleItem>,
+    pub actions: Vec<AccessibleItem>,
 }
 
 pub(super) struct Page {
@@ -258,7 +316,7 @@ impl HostedPage for Page {
             field,
             Field {
                 text: &self.ui.custom,
-                cursor: self.ui.custom.len(),
+                cursor: self.ui.cursor.min(self.ui.custom.len()),
                 placeholder: "Add an extension, like .cfg",
                 focused: self.ui.field_focused,
                 hovered: hot(FIELD),
@@ -272,7 +330,7 @@ impl HostedPage for Page {
         desktop::button(buf, stride, font, add, "Add", Style::Secondary, hot(ADD), false, c, s);
         hits.push(add, Target::Hosted(ADD));
         y += s.control + s.gap;
-        let bottom_y = self.draw_actions(buf, stride, font, area, c, s, hover, hits);
+        let bottom_y = self.draw_actions(buf, stride, font, area, y, c, s, hover, hits);
         // Scrollable grid of the catalog, bounded to the visible lines.
         let list = Rect { x: area.x, y, w: area.w, h: bottom_y.saturating_sub(y) };
         let cell_w = (s.control * 9).min(list.w.saturating_sub(s.thumb + s.gap)).max(1);
@@ -292,15 +350,7 @@ impl HostedPage for Page {
                     let title = file_types::groups().get(*group).map_or("Added by you", |g| group_title(*g));
                     let pen = desktop::label(buf, stride, font, Rect { w: r.w / 2, ..r }, title, c.fg);
                     if let Some(group) = file_types::groups().get(*group) {
-                        let all_on = file_types::catalog().iter().filter(|e| e.group == *group).all(|e| {
-                            Extension::parse(e.extension).is_ok_and(|x| self.service.selection().contains(&x))
-                        });
-                        let label = if all_on { "Clear group" } else { "Select group" };
-                        let code = GROUP | *group as u32;
-                        let w = desktop::button_width(font, label, s);
-                        let b = Rect { x: pen + s.gap, y: r.y + (r.h - s.control) / 2, w, h: s.control };
-                        desktop::button(buf, stride, font, b, label, Style::Link, hot(code), false, c, s);
-                        hits.push(b, Target::Hosted(code));
+                        Self::group_toggle(buf, stride, font, r, pen, *group, &self.service, hover, c, s, hits);
                     }
                 }
                 Line::Cells(cells) => {
@@ -333,7 +383,57 @@ impl HostedPage for Page {
 }
 
 impl Page {
-    /// Keep all three actions visible. Wrap whole buttons on narrow pages.
+    #[allow(clippy::too_many_arguments)]
+    fn group_toggle(
+        buf: &mut [u32],
+        stride: usize,
+        font: &mut font::UiFont,
+        row: Rect,
+        pen: usize,
+        group: Group,
+        service: &FileTypeRegistration,
+        hover: Option<u32>,
+        c: &Colors,
+        s: &Sizes,
+        hits: &mut Hits<Target>,
+    ) {
+        let all_on = file_types::catalog()
+            .iter()
+            .filter(|e| e.group == group)
+            .all(|e| Extension::parse(e.extension).is_ok_and(|x| service.selection().contains(&x)));
+        let label = if all_on { "Clear group" } else { "Select group" };
+        let code = GROUP | group as u32;
+        let w = desktop::button_width(font, label, s);
+        let max_w = (row.x + row.w).saturating_sub(pen + s.gap);
+        if max_w < w.min(s.control * 2) {
+            return;
+        }
+        let w = w.min(max_w);
+        let h = s.control.min(row.h);
+        let b = Rect { x: pen + s.gap, y: row.y + (row.h.saturating_sub(h)) / 2, w, h };
+        desktop::button(buf, stride, font, b, label, Style::Link, hover == Some(code), false, c, s);
+        hits.push(b, Target::Hosted(code));
+    }
+
+    fn action_specs(&self) -> Vec<(u32, &'static str, Style, bool)> {
+        let status = self.service.registration_status();
+        let pending = matches!(status, RegistrationStatus::Pending);
+        let failed = matches!(status, RegistrationStatus::Failed { .. });
+        let ready = self.service.registered().is_some() && !pending;
+        let has_selection = !self.service.selection().extensions().is_empty();
+        let mut actions = vec![
+            (PRIMARY, "Register selected", Style::Primary, ready && has_selection),
+            (UNREGISTER, "Unregister selected", Style::Danger, ready && has_selection),
+            (REGISTER_ALL, "Register all text types", Style::Secondary, ready),
+        ];
+        if failed {
+            actions.push((RETRY, "Retry", Style::Primary, !pending));
+        }
+        actions
+    }
+
+    /// Keep all actions visible (including Retry when status failed). Wrap whole
+    /// buttons on narrow pages and never overlap content above `min_y`.
     #[allow(clippy::too_many_arguments)]
     fn draw_actions(
         &self,
@@ -341,34 +441,32 @@ impl Page {
         stride: usize,
         font: &mut font::UiFont,
         area: Rect,
+        min_y: usize,
         c: &Colors,
         s: &Sizes,
         hover: Option<u32>,
         hits: &mut Hits<Target>,
     ) -> usize {
-        let actions = [
-            (PRIMARY, "Register selected", Style::Primary),
-            (UNREGISTER, "Unregister selected", Style::Danger),
-            (REGISTER_ALL, "Register all text types", Style::Secondary),
-        ];
+        let actions = self.action_specs();
         let mut placed = Vec::new();
         let (mut x, mut row) = (0, 0);
-        for (code, label, style) in actions {
+        for (code, label, style, active) in actions {
             let w = desktop::button_width(font, label, s).min(area.w);
             if x > 0 && x + w > area.w {
                 row += 1;
                 x = 0;
             }
-            placed.push((code, label, style, x, row, w));
+            placed.push((code, label, style, active, x, row, w));
             x += w + s.gap;
         }
         let height = (row + 1) * (s.control + s.gap) - s.gap;
-        let y = (area.y + area.h).saturating_sub(height);
-        let ready = self.service.registered().is_some()
-            && !matches!(self.service.registration_status(), RegistrationStatus::Pending);
-        for (code, label, style, x, row, w) in placed {
-            let active = ready && (code == REGISTER_ALL || !self.service.selection().extensions().is_empty());
-            let r = Rect { x: area.x + x, y: y + row * (s.control + s.gap), w, h: s.control };
+        let y = (area.y + area.h).saturating_sub(height).max(min_y);
+        for (code, label, style, active, x, row, w) in placed {
+            let by = y + row * (s.control + s.gap);
+            if by >= area.y + area.h {
+                continue;
+            }
+            let r = Rect { x: area.x + x, y: by, w, h: s.control.min((area.y + area.h).saturating_sub(by)) };
             desktop::button(
                 buf,
                 stride,
@@ -389,18 +487,22 @@ impl Page {
         let text = self.ui.error.as_deref().unwrap_or(&state);
         let wrapped = desktop::wrap(font, text, area.w, 2);
         let top = y.saturating_sub(s.gap + wrapped.len() * s.text);
-        for (index, line) in wrapped.iter().enumerate() {
-            let r = Rect { x: area.x, y: top + index * s.text, w: area.w, h: s.text };
-            desktop::label(
-                buf,
-                stride,
-                font,
-                r,
-                line,
-                if attention || self.ui.error.is_some() { c.error } else { c.muted },
-            );
+        if top >= min_y {
+            for (index, line) in wrapped.iter().enumerate() {
+                let r = Rect { x: area.x, y: top + index * s.text, w: area.w, h: s.text };
+                desktop::label(
+                    buf,
+                    stride,
+                    font,
+                    r,
+                    line,
+                    if attention || self.ui.error.is_some() { c.error } else { c.muted },
+                );
+            }
+            top.saturating_sub(s.gap)
+        } else {
+            min_y
         }
-        top.saturating_sub(s.gap)
     }
     /// Small windows scroll the entire form, not just the extension grid. The
     /// explicit action stays in its own reserved row and cannot cover a field.
@@ -420,7 +522,7 @@ impl Page {
         if area.h < s.control {
             return;
         }
-        let bottom_y = self.draw_actions(buf, stride, font, area, c, s, hover, hits);
+        let bottom_y = self.draw_actions(buf, stride, font, area, area.y, c, s, hover, hits);
         let top = Rect { h: bottom_y.saturating_sub(area.y + s.hairline * 2), ..area };
         let columns = (top.w.saturating_sub(s.thumb + s.gap) / (s.control * 9).max(1)).max(1);
         let rows = lines(self.service.selection(), columns);
@@ -450,9 +552,6 @@ impl Page {
             }
             let index = index - notes.len() + 1;
             match index {
-                0 => {
-                    desktop::label(buf, stride, font, row, "Scroll for all types · Open with only", c.muted);
-                }
                 1 | 2 => {
                     let first = (index - 1) * 2;
                     for (i, (preset, _)) in PRESETS.iter().enumerate().skip(first).take(2) {
@@ -485,7 +584,7 @@ impl Page {
                         field,
                         Field {
                             text: &self.ui.custom,
-                            cursor: self.ui.custom.len(),
+                            cursor: self.ui.cursor.min(self.ui.custom.len()),
                             placeholder: "Custom extension",
                             focused: self.ui.field_focused,
                             hovered: hover == Some(FIELD),
@@ -502,14 +601,11 @@ impl Page {
                 }
                 _ => match &rows[index - 4] {
                     Line::Header(group) => {
-                        desktop::label(
-                            buf,
-                            stride,
-                            font,
-                            row,
-                            file_types::groups().get(*group).map_or("Added by you", |g| group_title(*g)),
-                            c.muted,
-                        );
+                        let title = file_types::groups().get(*group).map_or("Added by you", |g| group_title(*g));
+                        let pen = desktop::label(buf, stride, font, Rect { w: row.w / 2, ..row }, title, c.muted);
+                        if let Some(group) = file_types::groups().get(*group) {
+                            Self::group_toggle(buf, stride, font, row, pen, *group, &self.service, hover, c, s, hits);
+                        }
                     }
                     Line::Cells(cells) => {
                         for (i, code) in cells.iter().enumerate() {
@@ -547,6 +643,89 @@ impl Page {
     }
     pub(super) fn blur_custom(&mut self) {
         self.ui.field_focused = false;
+        self.ui.select_all = false;
+    }
+    pub(super) fn accessibility_state(&self) -> AccessibilitySnapshot {
+        let mut notes = vec![platform_note().to_owned()];
+        if self.service.registers_build_folder() {
+            notes.push(BUILD_NOTE.to_owned());
+        }
+        let (status, _) = status_text(&self.service);
+        notes.push(self.ui.error.clone().unwrap_or(status));
+        let current_preset = self.service.selection().preset();
+        let presets = PRESETS
+            .iter()
+            .enumerate()
+            .map(|(i, (preset, label))| AccessibleItem {
+                code: PRESET | i as u32,
+                label: (*label).to_owned(),
+                checked: Some(*preset == current_preset),
+                enabled: true,
+            })
+            .collect();
+        let mut groups = Vec::new();
+        let mut extensions = Vec::new();
+        for (g, group) in file_types::groups().iter().enumerate() {
+            let group_entries: Vec<(usize, Extension)> = file_types::catalog()
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| entry.group == *group)
+                .filter_map(|(index, entry)| Extension::parse(entry.extension).ok().map(|ext| (index, ext)))
+                .collect();
+            let all_on = group_entries.iter().all(|(_, ext)| self.service.selection().contains(ext));
+            groups.push((
+                group_title(*group).to_owned(),
+                AccessibleItem {
+                    code: GROUP | g as u32,
+                    label: if all_on { "Clear group".into() } else { "Select group".into() },
+                    checked: None,
+                    enabled: true,
+                },
+            ));
+            for (index, ext) in group_entries {
+                let is_reg = registered(&self.service, &ext);
+                extensions.push(AccessibleItem {
+                    code: TOGGLE | index as u32,
+                    label: if is_reg {
+                        format!(".{} (registered)", ext.as_str())
+                    } else {
+                        format!(".{}", ext.as_str())
+                    },
+                    checked: Some(self.service.selection().contains(&ext)),
+                    enabled: true,
+                });
+            }
+        }
+        for (index, ext) in self.service.selection().extensions().iter().enumerate() {
+            if !file_types::catalog().iter().any(|entry| entry.extension == ext.as_str()) {
+                let is_reg = registered(&self.service, ext);
+                extensions.push(AccessibleItem {
+                    code: CUSTOM | index as u32,
+                    label: if is_reg {
+                        format!(".{} (registered)", ext.as_str())
+                    } else {
+                        format!(".{}", ext.as_str())
+                    },
+                    checked: Some(true),
+                    enabled: true,
+                });
+            }
+        }
+        let actions = self
+            .action_specs()
+            .into_iter()
+            .map(|(code, label, _, enabled)| AccessibleItem { code, label: label.to_owned(), checked: None, enabled })
+            .collect();
+        AccessibilitySnapshot {
+            notes,
+            custom_text: self.ui.custom.clone(),
+            field_code: FIELD,
+            add_code: ADD,
+            presets,
+            groups,
+            extensions,
+            actions,
+        }
     }
     /// One click; every action is a real service call or a local selection edit.
     pub(super) fn click(&mut self, code: u32) {
@@ -562,7 +741,8 @@ impl Page {
                             let _ = self.service.selection_mut().toggle(first, true);
                         }
                         self.ui.field_focused = true;
-                        self.ui.scroll = 3;
+                        self.ui.cursor = self.ui.custom.len();
+                        self.ui.select_all = false;
                     }
                 }
                 Ok(())
@@ -594,17 +774,23 @@ impl Page {
                     .map_err(|_| "Too many types selected".into())
             }
             (_, FIELD) => {
+                if !self.ui.field_focused {
+                    self.ui.cursor = self.ui.custom.len();
+                }
                 self.ui.field_focused = true;
+                self.ui.select_all = false;
                 Ok(())
             }
             (_, ADD) => self.add_custom(),
             (_, PRIMARY) => self.service.register_checked().map_err(|e| error_text(&e)),
             (_, UNREGISTER) => self.service.unregister_checked().map_err(|e| error_text(&e)),
             (_, REGISTER_ALL) => self.service.register_all_text().map_err(|e| error_text(&e)),
+            (_, RETRY) => self.service.status().map(|_| ()).map_err(|e| error_text(&e)),
             _ => Ok(()),
         };
         if code != FIELD && code != ADD && code != (PRESET | 3) {
             self.ui.field_focused = false;
+            self.ui.select_all = false;
         }
         self.ui.error = result.err();
     }
@@ -621,21 +807,96 @@ impl Page {
             })
         })?;
         self.ui.custom.clear();
+        self.ui.cursor = 0;
+        self.ui.select_all = false;
         Ok(())
+    }
+
+    fn clear_selected_custom(&mut self) {
+        self.ui.custom.clear();
+        self.ui.cursor = 0;
+        self.ui.select_all = false;
+    }
+
+    pub(super) fn paste(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !trimmed.chars().all(|c| c.is_ascii_graphic()) {
+            self.ui.error = Some("Use letters, digits, _, - or + (up to 64), like “log” or “.cfg”.".into());
+            return;
+        }
+        self.ui.field_focused = true;
+        if self.ui.select_all {
+            self.clear_selected_custom();
+        }
+        let max = file_types::MAX_EXTENSION_BYTES + 1;
+        let room = max.saturating_sub(self.ui.custom.len());
+        let insert = &trimmed[..trimmed.len().min(room)];
+        let cursor = self.ui.cursor.min(self.ui.custom.len());
+        self.ui.custom.insert_str(cursor, insert);
+        self.ui.cursor = cursor + insert.len();
     }
 
     /// Keys while the page is showing. Text goes only to the custom field;
     /// extensions are ASCII, so IME commits are not accepted here.
-    pub(super) fn key(&mut self, key: &Key, text: Option<&str>, mods: ModifiersState) {
+    /// Returns `true` when the key was handled (e.g. Escape blurred the field).
+    pub(super) fn key(&mut self, key: &Key, text: Option<&str>, mods: ModifiersState) -> bool {
         self.ui.error = None;
+        self.ui.cursor = self.ui.cursor.min(self.ui.custom.len());
         match key {
+            Key::Named(NamedKey::Escape) if self.ui.field_focused => {
+                self.blur_custom();
+                return true;
+            }
+            Key::Named(NamedKey::Escape) => return false,
+            Key::Named(NamedKey::Home) if self.ui.field_focused => {
+                self.ui.cursor = 0;
+                self.ui.select_all = false;
+            }
+            Key::Named(NamedKey::End) if self.ui.field_focused => {
+                self.ui.cursor = self.ui.custom.len();
+                self.ui.select_all = false;
+            }
+            Key::Named(NamedKey::ArrowLeft) if self.ui.field_focused => {
+                self.ui.cursor = if self.ui.select_all { 0 } else { self.ui.cursor.saturating_sub(1) };
+                self.ui.select_all = false;
+            }
+            Key::Named(NamedKey::ArrowRight) if self.ui.field_focused => {
+                self.ui.cursor = if self.ui.select_all {
+                    self.ui.custom.len()
+                } else {
+                    (self.ui.cursor + 1).min(self.ui.custom.len())
+                };
+                self.ui.select_all = false;
+            }
             Key::Named(NamedKey::Home) => self.ui.scroll = 0,
             Key::Named(NamedKey::End) => self.ui.scroll = usize::MAX,
             Key::Named(NamedKey::Enter) if !self.ui.custom.is_empty() => {
                 self.ui.error = self.add_custom().err();
             }
-            Key::Named(NamedKey::Backspace) => {
-                self.ui.custom.pop();
+            Key::Named(NamedKey::Backspace) if self.ui.field_focused => {
+                if self.ui.select_all {
+                    self.clear_selected_custom();
+                } else if self.ui.cursor > 0 {
+                    let prev = self.ui.custom[..self.ui.cursor].char_indices().next_back().map_or(0, |(idx, _)| idx);
+                    self.ui.custom.remove(prev);
+                    self.ui.cursor = prev;
+                }
+            }
+            Key::Named(NamedKey::Delete) if self.ui.field_focused => {
+                if self.ui.select_all {
+                    self.clear_selected_custom();
+                } else if self.ui.cursor < self.ui.custom.len() {
+                    self.ui.custom.remove(self.ui.cursor);
+                }
+            }
+            Key::Character(c)
+                if self.ui.field_focused && (mods.control_key() || mods.super_key()) && c.eq_ignore_ascii_case("a") =>
+            {
+                self.ui.select_all = !self.ui.custom.is_empty();
+                self.ui.cursor = self.ui.custom.len();
             }
             Key::Named(NamedKey::ArrowDown | NamedKey::PageDown) => {
                 let (visible, total) = self.ui.rows;
@@ -648,13 +909,20 @@ impl Page {
             _ if !(mods.control_key() || mods.super_key()) => {
                 if let Some(text) = text.filter(|t| t.chars().all(|c| c.is_ascii_graphic())) {
                     self.ui.field_focused = true;
-                    if self.ui.custom.len() + text.len() <= file_types::MAX_EXTENSION_BYTES + 1 {
-                        self.ui.custom.push_str(text);
+                    if self.ui.select_all {
+                        self.clear_selected_custom();
+                    }
+                    let max = file_types::MAX_EXTENSION_BYTES + 1;
+                    if self.ui.custom.len() + text.len() <= max {
+                        let cursor = self.ui.cursor.min(self.ui.custom.len());
+                        self.ui.custom.insert_str(cursor, text);
+                        self.ui.cursor = cursor + text.len();
                     }
                 }
             }
-            _ => {}
+            _ => return false,
         }
+        true
     }
 }
 
@@ -675,7 +943,16 @@ impl App {
         if event.state != ElementState::Pressed {
             return;
         }
-        if let Some(page) = &mut self.file_types {
+        let is_paste = (self.mods.control_key() || self.mods.super_key())
+            && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"));
+        if is_paste {
+            let hwnd = self.desktop_window.as_ref().map_or(0, |d| d.gfx.hwnd);
+            if let Ok(Some(text)) = clipboard::SystemClipboard(hwnd).get_text(file_types::MAX_EXTENSION_BYTES + 1)
+                && let Some(page) = &mut self.file_types
+            {
+                page.paste(&text);
+            }
+        } else if let Some(page) = &mut self.file_types {
             page.key(&event.logical_key, event.text.as_deref(), self.mods);
         }
         self.settings_epoch = self.settings_epoch.wrapping_add(1);
@@ -771,5 +1048,159 @@ mod tests {
         if cfg!(windows) {
             assert!(platform_note().contains("Open with") && platform_note().contains("your choice"));
         }
+    }
+
+    #[test]
+    fn custom_field_editing_backspace_escape_paste_and_custom_preset_scroll() {
+        use kwil_core_commands::associations::{
+            AssociationAdapter, AssociationError, AssociationPlatform, Change, DefaultChoice, Location, StoredValue,
+            ValueBudget,
+        };
+        use kwil_view_model::file_type_registration::{RegistrationContext, RegistrationLimits};
+        struct Dummy;
+        impl AssociationAdapter for Dummy {
+            fn owner(&self) -> String {
+                "dummy".into()
+            }
+            fn read(&mut self, _: &Location) -> Result<Option<StoredValue>, AssociationError> {
+                Ok(None)
+            }
+            fn read_bounded(
+                &mut self,
+                _: &Location,
+                _: &mut ValueBudget,
+            ) -> Result<Option<StoredValue>, AssociationError> {
+                Ok(None)
+            }
+            fn write(&mut self, _: &Location, _: Option<&StoredValue>) -> Result<(), AssociationError> {
+                Ok(())
+            }
+            fn sync_restored(&mut self, _: &[Change]) -> Result<(), AssociationError> {
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kwil-ft-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let service = FileTypeRegistration::start(
+            dir.join("journal.log"),
+            RegistrationContext {
+                platform: AssociationPlatform::Windows,
+                executable: dir.join("kwil.exe"),
+                content_types: Default::default(),
+                default_choice: DefaultChoice::KeepCurrent,
+                limits: RegistrationLimits::RootAdopted256,
+            },
+            || Ok(Dummy),
+            std::sync::Arc::new(|| {}),
+        )
+        .unwrap();
+        let mut page = Page { service, ui: RegistrationUi::default() };
+        page.ui.custom = "abc".into();
+        page.ui.cursor = 3;
+        page.ui.field_focused = false;
+        let none = ModifiersState::empty();
+        // Backspace must NOT pop when custom field is unfocused.
+        page.key(&Key::Named(NamedKey::Backspace), None, none);
+        assert_eq!(page.ui.custom, "abc");
+        // Focus field, move cursor left, insert in the middle, delete, and Escape blurs first.
+        page.click(FIELD);
+        assert!(page.custom_focused());
+        page.key(&Key::Named(NamedKey::ArrowLeft), None, none);
+        assert_eq!(page.ui.cursor, 2);
+        page.key(&Key::Character("X".into()), Some("X"), none);
+        assert_eq!(page.ui.custom, "abXc");
+        page.key(&Key::Named(NamedKey::Backspace), None, none);
+        assert_eq!(page.ui.custom, "abc");
+        page.key(&Key::Named(NamedKey::Delete), None, none);
+        assert_eq!(page.ui.custom, "ab");
+        // Ctrl+A + paste replaces selection.
+        page.key(&Key::Character("a".into()), None, ModifiersState::CONTROL);
+        assert!(page.ui.select_all);
+        page.paste(" .cfg \n");
+        assert_eq!(page.ui.custom, ".cfg");
+        // Escape blurs focused field first instead of falling through.
+        assert!(page.key(&Key::Named(NamedKey::Escape), None, none));
+        assert!(!page.custom_focused());
+        assert!(!page.key(&Key::Named(NamedKey::Escape), None, none));
+        // Clicking Custom preset must NOT jump to hardcoded scroll = 3.
+        page.ui.scroll = 1;
+        page.click(PRESET | 3);
+        assert_eq!(page.ui.scroll, 1);
+        assert!(page.custom_focused());
+        drop(page);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_status_exposes_retry_action_and_retry_reissues_status() {
+        use kwil_core_commands::associations::{
+            AssociationAdapter, AssociationError, AssociationPlatform, Change, DefaultChoice, Location, StoredValue,
+            ValueBudget,
+        };
+        use kwil_view_model::file_type_registration::{RegistrationContext, RegistrationLimits};
+        struct Failing;
+        impl AssociationAdapter for Failing {
+            fn owner(&self) -> String {
+                "failing".into()
+            }
+            fn read(&mut self, _: &Location) -> Result<Option<StoredValue>, AssociationError> {
+                Err(AssociationError("status unavailable".into()))
+            }
+            fn read_bounded(
+                &mut self,
+                _: &Location,
+                _: &mut ValueBudget,
+            ) -> Result<Option<StoredValue>, AssociationError> {
+                Err(AssociationError("status unavailable".into()))
+            }
+            fn write(&mut self, _: &Location, _: Option<&StoredValue>) -> Result<(), AssociationError> {
+                Err(AssociationError("status unavailable".into()))
+            }
+            fn sync_restored(&mut self, _: &[Change]) -> Result<(), AssociationError> {
+                Ok(())
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("kwil-ft-retry-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut service = FileTypeRegistration::start(
+            dir.join("journal.log"),
+            RegistrationContext {
+                platform: AssociationPlatform::Windows,
+                executable: dir.join("kwil.exe"),
+                content_types: Default::default(),
+                default_choice: DefaultChoice::KeepCurrent,
+                limits: RegistrationLimits::RootAdopted256,
+            },
+            || Ok(Failing),
+            std::sync::Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .unwrap();
+        let _ = service.status().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !matches!(service.registration_status(), RegistrationStatus::Failed { .. }) {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            rx.recv_timeout(rem).unwrap();
+            let _ = service.worker_ready();
+        }
+        let mut page = Page { service, ui: RegistrationUi::default() };
+        let snap = page.accessibility_state();
+        let retry = snap.actions.iter().find(|a| a.label == "Retry").expect("Retry action must be exposed on failure");
+        assert_eq!(retry.code, RETRY);
+        assert!(retry.enabled, "Retry must stay enabled after initial status failure");
+        page.click(RETRY);
+        assert!(page.ui.error.is_none(), "Retry must reissue status without error: {:?}", page.ui.error);
+        drop(page);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn registered_badge_falls_back_cleanly_in_narrow_cells() {
+        assert_eq!(registered_badge(80, 60, 24, 6), RegisteredBadge::Full);
+        assert_eq!(registered_badge(40, 60, 24, 6), RegisteredBadge::Compact);
+        assert_eq!(registered_badge(10, 60, 24, 6), RegisteredBadge::Dot);
+        assert_eq!(registered_badge(3, 60, 24, 6), RegisteredBadge::None);
     }
 }
