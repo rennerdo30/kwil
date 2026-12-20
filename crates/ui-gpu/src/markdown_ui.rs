@@ -1456,6 +1456,7 @@ pub(super) fn draw(
             host.block_scroll = None;
             let height_cached = !host.large && !probing && host.content_key == Some(content_key);
             let mut broke_early = false;
+            let mut estimated_height = false;
             for (index, block) in model.blocks.iter().enumerate() {
                 if block.source_lines.end <= anchor {
                     continue;
@@ -1526,7 +1527,9 @@ pub(super) fn draw(
                             let key = (width, flow.font.id(), ui.scale.to_bits());
                             let cached_ok = host.layouts.get(&index).is_some_and(|(old, _)| *old == key);
                             if !cached_ok && !flow.paint {
-                                // Skip expensive offscreen diagram preparation while measuring total height.
+                                // Skip expensive offscreen diagram preparation while measuring total height;
+                                // leave `content_key` unset so scrolling to the diagram updates `content_lines`.
+                                estimated_height = true;
                                 flow.advance(raw.lines().count().max(6));
                                 drawn = true;
                             } else {
@@ -1633,7 +1636,7 @@ pub(super) fn draw(
                 host.visible_lines = visible.max(1);
                 if !broke_early {
                     host.content_lines = flow.line;
-                    host.content_key = Some(content_key);
+                    host.content_key = (!estimated_height).then_some(content_key);
                 }
                 let last = host.content_lines.saturating_sub(visible.saturating_sub(1));
                 if host.scroll > last && attempt == 0 {
@@ -2402,6 +2405,48 @@ mod tests {
         let mut buffer = kwil_core_text::Buffer::default();
         buffer.insert(0, b"\xff").unwrap();
         assert!(parse(&buffer.snapshot(), &stop).unwrap_err().contains("opaque"));
+    }
+    #[test]
+    fn offscreen_mermaid_does_not_pin_estimated_content_key() {
+        let mut source = "Paragraph line.\n\n".repeat(16);
+        source.push_str("```mermaid\ngraph TD\nA-->B\n```\n");
+        let model = kwil_core_markdown::parse(&source).unwrap();
+        let diagrams = diagrams(&model);
+        let mut host = Host { model: Some(model), diagrams, ..Default::default() };
+        let ui = chrome::Metrics::new(1.0);
+        let mut font = font::UiFont::load(ui.text_px()).expect("test needs the platform UI font");
+        let theme = kwil_core_commands::theme::Theme::builtin(kwil_core_commands::theme::Scheme::Dark);
+        let (width, height) = (540, 200);
+        let mut pixels = vec![0; width * height];
+        draw(
+            &mut host,
+            Mode::Preview,
+            true,
+            0,
+            &mut pixels,
+            (width, height),
+            Rect { x: 0, y: 0, w: width, h: height },
+            &mut font,
+            &ui,
+            &theme,
+        );
+        assert!(host.layouts.is_empty(), "offscreen mermaid must not be prepared during initial paint");
+        assert!(host.content_key.is_none(), "estimated height must not lock content_key");
+        host.scroll = 28;
+        draw(
+            &mut host,
+            Mode::Preview,
+            true,
+            0,
+            &mut pixels,
+            (width, height),
+            Rect { x: 0, y: 0, w: width, h: height },
+            &mut font,
+            &ui,
+            &theme,
+        );
+        assert!(!host.layouts.is_empty(), "scrolling to the mermaid diagram must prepare its layout");
+        assert!(host.content_key.is_some(), "measured total height caches content_key once diagram is laid out");
     }
     #[test]
     fn heights_eviction_keeps_nearby_blocks_and_scaled_image_cache_reuses_entries() {
