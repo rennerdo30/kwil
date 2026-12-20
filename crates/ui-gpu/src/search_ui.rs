@@ -351,6 +351,7 @@ impl App {
             self.search_outcome(outcome);
         }
         self.search_ime = None;
+        self.search_unfocused = false;
     }
     pub(super) fn search_settings_ready(&mut self) {
         let result = match &mut self.search {
@@ -395,6 +396,7 @@ impl App {
             let _ = palette.input(kwil_view_model::palette_session::PaletteInput::Cancel);
         }
         self.menu_set(menu::State::Closed, false);
+        self.search_unfocused = false;
         self.search_origin = Origin::capture(&self.view);
         if self.search.is_none() {
             let mode = match command {
@@ -640,9 +642,7 @@ impl App {
                     self.search_origin = Origin::capture(&self.view);
                     self.search_ime = None;
                     self.search_dirty = true;
-                    let damage = self.view.set_notice(
-                        "Opened search result at its line; exact match-range highlighting is unavailable".into(),
-                    );
+                    let damage = self.view.set_notice(String::new());
                     self.apply(damage);
                 }
                 Err(error) => self.search_notice(format!("Search result was not opened: {error}")),
@@ -732,7 +732,7 @@ impl App {
         }
     }
     pub(super) fn search_key(&mut self, event: &HostKey<'_>) -> bool {
-        if !self.search_panel.is_open() {
+        if !self.search_panel.is_open() || self.search_unfocused {
             return false;
         }
         if self.keys.is_none() {
@@ -784,11 +784,31 @@ impl App {
                     "motion.right" => Some(SearchInput::Right),
                     "motion.lineStart" => Some(SearchInput::Home),
                     "motion.lineEnd" => Some(SearchInput::End),
+                    "edit.selectAll" => Some(SearchInput::SelectAll),
                     _ => None,
                 };
                 if let Some(input) = input {
                     self.search_input(input);
                     return true;
+                }
+                match call.id {
+                    "motion.wordBackward" => {
+                        self.search_word_move(false);
+                        return true;
+                    }
+                    "motion.wordForward" => {
+                        self.search_word_move(true);
+                        return true;
+                    }
+                    "edit.deleteWordBackward" => {
+                        self.search_word_delete(false);
+                        return true;
+                    }
+                    "edit.deleteWordForward" => {
+                        self.search_word_delete(true);
+                        return true;
+                    }
+                    _ => {}
                 }
                 if call.id == "edit.paste" {
                     let hwnd = self.gfx.as_ref().map_or(0, |gfx| gfx.hwnd);
@@ -819,6 +839,28 @@ impl App {
             }
             _ => {}
         }
+        let ctrl = self.mods.control_key() || self.mods.super_key();
+        if ctrl && !self.mods.alt_key() {
+            match event.logical_key {
+                Key::Named(NamedKey::Backspace) => {
+                    self.search_word_delete(false);
+                    return true;
+                }
+                Key::Named(NamedKey::Delete) => {
+                    self.search_word_delete(true);
+                    return true;
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    self.search_word_move(false);
+                    return true;
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    self.search_word_move(true);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match input_for_key(&self.search_panel, event, self.mods) {
             Ok(Some(input)) => self.search_input(input),
             Ok(None) => {}
@@ -826,8 +868,47 @@ impl App {
         }
         true
     }
+    fn search_word_move(&mut self, forward: bool) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let field = self.search_panel.field();
+        let (text, cursor) = self.search_panel.text(field);
+        let text = text.to_owned();
+        let target =
+            if forward { input::next_word_boundary(&text, cursor) } else { input::prev_word_boundary(&text, cursor) };
+        if target == cursor {
+            return;
+        }
+        let (lo, hi) = if target < cursor { (target, cursor) } else { (cursor, target) };
+        let steps = text[lo..hi].graphemes(true).count();
+        for _ in 0..steps {
+            self.search_input(if forward { SearchInput::Right } else { SearchInput::Left });
+        }
+    }
+    fn search_word_delete(&mut self, forward: bool) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let field = self.search_panel.field();
+        let (text, cursor) = self.search_panel.text(field);
+        let mut text = text.to_owned();
+        let target =
+            if forward { input::next_word_boundary(&text, cursor) } else { input::prev_word_boundary(&text, cursor) };
+        if target == cursor {
+            return;
+        }
+        let (start, end) = if forward { (cursor, target) } else { (target, cursor) };
+        text.replace_range(start..end, "");
+        let tail_steps = text[start..].graphemes(true).count();
+        self.search_input(SearchInput::SelectAll);
+        if text.is_empty() {
+            self.search_input(SearchInput::Backspace);
+        } else {
+            self.search_input(SearchInput::Text(&text));
+            for _ in 0..tail_steps {
+                self.search_input(SearchInput::Left);
+            }
+        }
+    }
     pub(super) fn capture_search_composition(&self) -> Option<Composition> {
-        if self.save_path.is_some() || self.settings_open() || self.menu.state.is_open() {
+        if self.search_unfocused || self.save_path.is_some() || self.settings_open() || self.menu.state.is_open() {
             return None;
         }
         Some(Composition { destination: self.search_panel.destination()?, origin: Origin::capture(&self.view)? })
@@ -860,32 +941,44 @@ impl App {
             }
         }
     }
-    pub(super) fn search_mouse(&mut self) {
-        let Some(rect) = self.search_area else { return };
+    pub(super) fn search_mouse(&mut self) -> bool {
+        let Some(rect) = self.search_area else { return false };
         if host_area(&self.search_panel, self.size, &self.ui, self.body_area().y) != Some(rect) {
-            self.search_dirty = true;
-            self.request_frame();
-            return;
+            if rect.contains(self.pointer) {
+                self.search_dirty = true;
+                self.request_frame();
+                return true;
+            }
+            return false;
         }
         match search_view::click(&self.search_view, &self.search_panel, Some(rect), self.pointer) {
-            search_view::Click::Input(SearchInput::SelectRow(row)) => {
-                if self
-                    .search
-                    .as_ref()
-                    .and_then(|session| session.file_action(row, 0))
-                    .is_some_and(|action| self.search_view.painted_action_matches(row, action))
-                {
-                    self.search_input(SearchInput::SelectRow(row));
+            search_view::Click::Outside => false,
+            click => {
+                self.search_unfocused = false;
+                if let Some(keys) = &mut self.keys {
+                    self.search_panel.enter_context(keys);
                 }
-            }
-            search_view::Click::Input(input) => self.search_input(input),
-            search_view::Click::Clear => {
-                for input in search_view::CLEAR_QUERY {
-                    self.search_input(input);
+                match click {
+                    search_view::Click::Input(SearchInput::SelectRow(row)) => {
+                        if self
+                            .search
+                            .as_ref()
+                            .and_then(|session| session.file_action(row, 0))
+                            .is_some_and(|action| self.search_view.painted_action_matches(row, action))
+                        {
+                            self.search_input(SearchInput::SelectRow(row));
+                        }
+                    }
+                    search_view::Click::Input(input) => self.search_input(input),
+                    search_view::Click::Clear => {
+                        for input in search_view::CLEAR_QUERY {
+                            self.search_input(input);
+                        }
+                    }
+                    search_view::Click::Inside | search_view::Click::Outside => {}
                 }
+                true
             }
-            search_view::Click::Outside => self.search_input(SearchInput::Cancel),
-            search_view::Click::Inside => {}
         }
     }
 }
@@ -962,6 +1055,7 @@ pub(crate) mod host_dispatch_tests {
                 search_origin: None,
                 search_ime: None,
                 search_dirty: false,
+                search_unfocused: false,
                 search_area: None,
                 search_view: Default::default(),
                 goto: None,
@@ -1019,7 +1113,10 @@ pub(crate) mod host_dispatch_tests {
                 error: None,
                 horizontal: 0,
                 wheel: Default::default(),
+                overlay_wheel: Default::default(),
                 pointer: (0, 0),
+                last_cursor: std::cell::Cell::new(None),
+                click_count: Default::default(),
                 drag: None,
                 started: Instant::now(),
                 composing: false,
@@ -1972,5 +2069,37 @@ pub(crate) mod host_dispatch_tests {
             finish(&mut app, &rx);
         }
         worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn find_supports_ctrl_a_and_ctrl_word_navigation_and_deletion_without_closing() {
+        let (mut app, _rx) = host("alpha beta gamma");
+        app.dispatch_search("search.find");
+        text(&mut app, "one two_3 four");
+        assert_eq!(app.search_panel.text(SearchField::Query), ("one two_3 four", 14));
+        ctrl(&mut app, "a");
+        assert!(app.search_panel.is_open(), "Ctrl+A must not close Find");
+        named(&mut app, NamedKey::End, false);
+        press(&mut app, Key::Named(NamedKey::ArrowLeft), None, ModifiersState::CONTROL);
+        assert_eq!(app.search_panel.text(SearchField::Query).1, 10);
+        press(&mut app, Key::Named(NamedKey::Backspace), None, ModifiersState::CONTROL);
+        assert_eq!(app.search_panel.text(SearchField::Query), ("one four", 4));
+        press(&mut app, Key::Named(NamedKey::Delete), None, ModifiersState::CONTROL);
+        assert_eq!(app.search_panel.text(SearchField::Query), ("one ", 4));
+        assert!(app.search_panel.is_open(), "word shortcuts stay inside Find");
+    }
+
+    #[test]
+    fn clicking_outside_find_keeps_it_open_and_unfocuses_it() {
+        let (mut app, _rx) = host("alpha beta");
+        app.dispatch_search("search.find");
+        let rect = host_area(&app.search_panel, app.size, &app.ui, app.body_area().y).unwrap();
+        app.search_area = Some(rect);
+        app.search_view.paint_test_rows(&app.search_panel, rect);
+        app.pointer = (10, app.body_area().y + 10);
+        assert!(!app.search_mouse(), "click outside Find falls through to editor");
+        assert!(app.search_panel.is_open(), "Find stays open when clicking editor");
+        app.search_unfocused = true;
+        assert!(!app.search_key(&HostKey { logical_key: Key::Character("z".into()), text: Some("z"), repeat: false }));
     }
 }
