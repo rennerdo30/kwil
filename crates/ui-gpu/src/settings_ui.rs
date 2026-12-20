@@ -636,10 +636,10 @@ fn key_route<'a>(
         Key::Named(NamedKey::Enter) => Some(SettingsInput::Accept),
         Key::Named(NamedKey::ArrowDown) if !mode.editing => Some(SettingsInput::Next),
         Key::Named(NamedKey::ArrowUp) if !mode.editing => Some(SettingsInput::Previous),
+        Key::Named(NamedKey::Backspace) if text_mode && command => Some(SettingsInput::Clear),
         Key::Named(NamedKey::Backspace) if text_mode => Some(SettingsInput::Backspace),
         Key::Named(NamedKey::Delete) if text_mode => Some(SettingsInput::Delete),
         Key::Named(NamedKey::Delete) if mods.shift_key() || command => Some(SettingsInput::Reset),
-        Key::Named(NamedKey::Backspace) if text_mode && command => Some(SettingsInput::Clear),
         Key::Named(NamedKey::ArrowLeft) if text_mode && command => Some(SettingsInput::Home),
         Key::Named(NamedKey::ArrowRight) if text_mode && command => Some(SettingsInput::End),
         Key::Named(NamedKey::ArrowLeft) if text_mode => Some(SettingsInput::Left),
@@ -3101,6 +3101,21 @@ mod tests {
             ),
             "Tab in search box moves into results"
         );
+        assert!(
+            matches!(
+                key_route(&Key::Named(NamedKey::Backspace), None, ModifiersState::CONTROL, false, searching),
+                KeyRoute::Settings(SettingsInput::Clear)
+            ),
+            "Ctrl+Backspace clears in text mode"
+        );
+        assert!(matches!(
+            key_route(&Key::Named(NamedKey::ArrowLeft), None, ModifiersState::CONTROL, false, searching),
+            KeyRoute::Settings(SettingsInput::Home)
+        ));
+        assert!(matches!(
+            key_route(&Key::Named(NamedKey::ArrowRight), None, ModifiersState::CONTROL, false, searching),
+            KeyRoute::Settings(SettingsInput::End)
+        ));
         assert!(matches!(
             key_route(&Key::Named(NamedKey::Tab), None, ModifiersState::SHIFT, false, searching),
             KeyRoute::Category(true)
