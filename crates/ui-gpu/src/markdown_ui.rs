@@ -176,6 +176,8 @@ pub(super) struct Host {
     error: Option<String>,
     admission_notice: Option<&'static str>,
     scroll: usize,
+    content_lines: usize,
+    visible_lines: usize,
     large: bool,
     heights: std::collections::HashMap<usize, usize>,
     block_scroll: Option<(usize, u64, u64)>,
@@ -449,6 +451,9 @@ impl Host {
             && self.current == self.desired
     }
 
+    fn max_scroll(&self) -> usize {
+        self.content_lines.saturating_sub(self.visible_lines.max(1))
+    }
     fn mode(&self, id: kwil_view_model::SessionDocumentId) -> Mode {
         self.modes.get(&id).copied().unwrap_or_default()
     }
@@ -789,7 +794,8 @@ impl App {
         if self.markdown.large {
             self.scroll_large_markdown(delta);
         } else {
-            self.markdown.scroll = self.markdown.scroll.saturating_add_signed(delta as isize).min(1_048_576);
+            let max = self.markdown.max_scroll();
+            self.markdown.scroll = self.markdown.scroll.saturating_add_signed(delta as isize).min(max);
         }
         self.apply(Damage { full: true, ..Default::default() });
     }
@@ -800,7 +806,8 @@ impl App {
         if self.markdown.large {
             self.scroll_large_markdown(delta);
         } else {
-            self.markdown.scroll = self.markdown.scroll.saturating_add_signed(delta as isize).min(1_048_576);
+            let max = self.markdown.max_scroll();
+            self.markdown.scroll = self.markdown.scroll.saturating_add_signed(delta as isize).min(max);
         }
         self.apply(Damage { full: true, ..Default::default() });
         true
@@ -871,6 +878,7 @@ struct Flow<'a> {
     quote: usize,
     quote_left: usize,
     unit: usize,
+    scale: f64,
     after_cr: bool,
 }
 impl Flow<'_> {
@@ -1075,20 +1083,30 @@ impl Flow<'_> {
             self.next();
         }
         let (iw, ih) = (image.width as usize, image.height as usize);
-        let width = iw.min(self.right.saturating_sub(self.left)).max(1);
-        let height = (ih * width / iw).max(1);
+        let scaled_w = ((iw as f64) * self.scale).round().max(1.0) as usize;
+        let width = scaled_w.min(self.right.saturating_sub(self.left)).max(1);
+        let height = ((ih as u128 * width as u128) / iw.max(1) as u128).max(1) as usize;
         let y = self.y();
         if self.paint {
             let from_y = (self.clip.y as i64 - y).max(0) as usize;
             let to_y = height.min(((self.clip.y + self.clip.h) as i64 - y).max(0) as usize);
+            let max_dx = (self.clip.x + self.clip.w).saturating_sub(self.left);
             for dy in from_y..to_y {
-                let sy = dy * ih / height;
-                for dx in 0..width.min(self.clip.x + self.clip.w - self.left) {
-                    let sx = dx * iw / width;
+                let py = y + dy as i64;
+                if py < 0 {
+                    continue;
+                }
+                let sy = (dy * ih / height).min(ih.saturating_sub(1));
+                for dx in 0..width.min(max_dx) {
+                    let px = self.left + dx;
+                    if px >= self.stride {
+                        break;
+                    }
+                    let sx = (dx * iw / width).min(iw.saturating_sub(1));
                     let from = (sy * iw + sx) * 4;
                     let rgba = &image.rgba[from..from + 4];
                     let color = (u32::from(rgba[0]) << 16) | (u32::from(rgba[1]) << 8) | u32::from(rgba[2]);
-                    let target = &mut self.pixels[(y + dy as i64) as usize * self.stride + self.left + dx];
+                    let target = &mut self.pixels[py as usize * self.stride + px];
                     *target = crate::canvas::blend(*target, color, rgba[3]);
                 }
             }
@@ -1165,6 +1183,7 @@ impl Flow<'_> {
             quote: 0,
             quote_left: left,
             unit: self.unit,
+            scale: self.scale,
             after_cr: false,
         };
         cell.spans(spans);
@@ -1297,6 +1316,7 @@ pub(super) fn draw(
         quote: 0,
         quote_left: pane.x + pad,
         unit: ui.dip(8.0).max(1),
+        scale: ui.scale,
         after_cr: false,
     };
     #[cfg(feature = "frame-harness")]
@@ -1317,7 +1337,11 @@ pub(super) fn draw(
                 continue;
             }
             if flow.done() {
-                break;
+                if !host.large {
+                    flow.paint = false;
+                } else {
+                    break;
+                }
             }
             #[cfg(feature = "frame-harness")]
             if host.probe_target.is_some_and(|target| block.source_lines.end as u64 > target) {
@@ -1475,7 +1499,36 @@ pub(super) fn draw(
                 }
             }
         }
-        if (!host.large || model.source_bytes.end as u64 == host.source_bytes) && !flow.done() {
+        if !host.large {
+            let visible = pane.h.saturating_sub(pad) / flow.height;
+            host.visible_lines = visible.max(1);
+            host.content_lines = flow.line;
+            let last = flow.line.saturating_sub(visible.saturating_sub(1));
+            if host.scroll > last {
+                host.scroll = last;
+                return draw(host, mode, eligible, top, pixels, size, area, font, ui, theme);
+            }
+            if host.content_lines > host.visible_lines {
+                let c = desktop::Colors::new(theme);
+                let s = desktop::Sizes::new(ui);
+                let track = Rect {
+                    x: pane.x + pane.w.saturating_sub(s.thumb + s.xs),
+                    y: pane.y + s.xs,
+                    w: s.thumb,
+                    h: pane.h.saturating_sub(2 * s.xs),
+                };
+                desktop::scroll_thumb(
+                    pixels,
+                    size.0,
+                    track,
+                    host.scroll,
+                    host.visible_lines,
+                    host.content_lines,
+                    &c,
+                    &s,
+                );
+            }
+        } else if model.source_bytes.end as u64 == host.source_bytes && !flow.done() {
             let visible = pane.h.saturating_sub(pad) / flow.height;
             let last = flow.line.saturating_sub(visible.saturating_sub(1));
             if host.scroll > last {
@@ -2112,9 +2165,20 @@ mod tests {
         let source = format!("# Heading\n\n{}", "A paragraph with **strong**, *emphasis* and `code`.\n\n".repeat(24));
         let full = render(&source, 2400, 0);
         let viewport = render(&source, 250, 4);
+        let s = desktop::Sizes::new(&chrome::Metrics::new(1.0));
+        let content_w = 540 - (s.thumb + s.xs);
         for y in 24..240 {
-            assert_eq!(&viewport[y * 540..(y + 1) * 540], &full[(y + 4 * 25) * 540..(y + 4 * 25 + 1) * 540], "row {y}");
+            assert_eq!(
+                &viewport[y * 540..y * 540 + content_w],
+                &full[(y + 4 * 25) * 540..(y + 4 * 25) * 540 + content_w],
+                "row {y}"
+            );
         }
+        // The short scrolled viewport draws a scrollbar thumb in the right gutter.
+        let gutter_differs = (24..240).any(|y| {
+            viewport[y * 540 + content_w..(y + 1) * 540] != full[(y + 4 * 25) * 540 + content_w..(y + 4 * 25 + 1) * 540]
+        });
+        assert!(gutter_differs, "scrollbar thumb renders on overflow");
     }
     #[test]
     fn table_paints_stable_cell_boundaries_instead_of_spaces() {

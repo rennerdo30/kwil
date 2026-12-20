@@ -287,6 +287,7 @@ pub(super) struct Host {
     pub body_top: usize,
     pub paint: Paint,
     pub body_paint: Paint,
+    wheel_accum: f64,
 }
 impl Default for Host {
     fn default() -> Self {
@@ -343,6 +344,7 @@ impl Default for Host {
             body_top: 0,
             paint: Paint::default(),
             body_paint: Paint::default(),
+            wheel_accum: 0.0,
         }
     }
 }
@@ -1495,6 +1497,11 @@ impl App {
         self.logs.owns_point(self.pointer)
     }
     pub(super) fn logs_wheel(&mut self, up: bool) -> bool {
+        let lines = if up { 1.0 } else { -1.0 };
+        self.logs_wheel_delta(MouseScrollDelta::LineDelta(0.0, lines))
+    }
+
+    pub(super) fn logs_wheel_delta(&mut self, delta: MouseScrollDelta) -> bool {
         if !self.logs.open || self.logs_blocked() {
             return false;
         }
@@ -1506,10 +1513,24 @@ impl App {
             return true;
         }
         if self.logs.body.contains(self.pointer) || self.logs.area.is_some_and(|r| r.contains(self.pointer)) {
-            if up {
+            let row_px = self.ch().max(1) as f64;
+            let step = match delta {
+                MouseScrollDelta::LineDelta(_, y) => f64::from(y) * 3.0,
+                MouseScrollDelta::PixelDelta(p) => {
+                    self.logs.wheel_accum += p.y / row_px;
+                    let whole = self.logs.wheel_accum.trunc();
+                    self.logs.wheel_accum -= whole;
+                    whole
+                }
+            };
+            let rows = step.round() as i64;
+            if rows == 0 {
+                return true;
+            }
+            if rows > 0 {
                 self.logs.following = false;
             }
-            let top = if up { self.logs.page_start.saturating_sub(3) } else { self.logs.page_start.saturating_add(3) };
+            let top = self.logs.page_start.saturating_add_signed(-rows);
             self.logs.move_viewport(top, self.logs.horizontal);
             self.sync_logs();
             self.logs_repaint();
@@ -1636,32 +1657,28 @@ pub(super) fn draw(
         );
         return Some(r);
     }
-    let chip_total = if rows == 1 {
-        m.dip(336.0)
-    } else if rows == 2 {
-        m.dip(392.0)
-    } else {
+    let level_labels = ["All", "Trace", "Debug", "Info", "Warn", "Error", "Fatal"];
+    let chip_widths: [usize; 7] = level_labels.map(|text| font.measure(text, 200) + 2 * s.inner);
+    let natural_total = chip_widths.iter().sum::<usize>() + 6 * s.gap;
+    let max_chips = if rows == 3 {
         inner.w.saturating_sub(s.control + s.gap)
+    } else if rows == 2 {
+        inner.w.saturating_sub(m.dip(260.0) + s.control + 2 * s.gap)
+    } else {
+        inner.w.saturating_sub(m.dip(420.0))
     };
-    let chip_w = chip_total.saturating_sub(6 * s.gap) / 7;
-    for index in 0..7 {
-        let rect = Rect { x: inner.x + index * (chip_w + s.gap), y: inner.y, w: chip_w, h: s.control };
+    let use_natural = natural_total <= max_chips;
+    let chip_cap = if use_natural { natural_total } else { max_chips };
+    let mut cx = inner.x;
+    for (index, &label) in level_labels.iter().enumerate() {
+        let chip_w = if use_natural { chip_widths[index] } else { (chip_cap.saturating_sub(6 * s.gap) / 7).max(1) };
+        let rect = Rect { x: cx, y: inner.y, w: chip_w, h: s.control };
         let chosen =
             if index == 0 { host.levels == all_levels() } else { host.levels & Level::ALL[index - 1].bit() != 0 };
-        draw_button(
-            host,
-            pixels,
-            size.0,
-            font,
-            rect,
-            ["All", "Trace", "Debug", "Info", "Warn", "Error", "Fatal"][index],
-            Target::Level(index),
-            chosen,
-            true,
-            &c,
-            &s,
-        );
+        draw_button(host, pixels, size.0, font, rect, label, Target::Level(index), chosen, true, &c, &s);
+        cx += chip_w + s.gap;
     }
+    let chip_total = cx.saturating_sub(inner.x + s.gap);
     let close = Rect { x: inner.x + inner.w - s.control, y: inner.y, w: s.control, h: s.control };
     desktop::icon_button(pixels, size.0, close, Icon::Close, host.hover == Some(Target::Close), true, &c, &s);
     host.geometry.push(close, Target::Close);

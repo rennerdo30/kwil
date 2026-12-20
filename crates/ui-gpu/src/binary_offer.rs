@@ -117,7 +117,12 @@ impl App {
         }
         let choice = match &ev.logical_key {
             Key::Named(NamedKey::Escape) => Some(Choice::Cancel),
-            Key::Named(NamedKey::Enter) => Some(CHOICES[prompt.selected]),
+            Key::Named(NamedKey::Enter | NamedKey::Space) => Some(CHOICES[prompt.selected]),
+            Key::Character(text)
+                if text == " " && !self.mods.control_key() && !self.mods.super_key() && !self.mods.alt_key() =>
+            {
+                Some(CHOICES[prompt.selected])
+            }
             Key::Named(NamedKey::Tab | NamedKey::ArrowRight | NamedKey::ArrowDown) => {
                 prompt.selected = (prompt.selected + if self.mods.shift_key() { 2 } else { 1 }) % 3;
                 None
@@ -241,9 +246,9 @@ pub(super) fn draw(
     desktop::label(
         pixels,
         size.0,
-        font,
+        font.small(),
         Rect { y: line.y, h: s.text, ..inner },
-        "Tab / arrows choose • Enter confirms",
+        "Tab / arrows choose · Enter / Space confirms",
         c.faint,
     );
     prompt.surface = Some((size.0, size.1, m.scale.to_bits()));

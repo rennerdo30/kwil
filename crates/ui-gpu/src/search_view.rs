@@ -41,6 +41,9 @@ pub(super) enum Click {
     Inside,
 }
 
+/// Folder result page size requested by `SearchPanel` (distinct from `PAGE_HITS`).
+const FILE_PAGE_LEN: u64 = 32;
+
 /// The panel's own inputs that empty the Find query (focus it, select all,
 /// delete). Nothing is accepted, replaced or closed.
 pub(super) const CLEAR_QUERY: [SearchInput<'static>; 3] =
@@ -99,6 +102,31 @@ impl View {
         if self.key != session.key() {
             self.capture_results(session, panel);
         }
+    }
+    pub(super) fn is_text_field(&self, pointer: (usize, usize)) -> bool {
+        self.area.is_some_and(|a| a.contains(pointer)) && matches!(self.hits.at(pointer), Some(Target::Field(_)))
+    }
+    pub(super) fn is_interactive(&self, pointer: (usize, usize)) -> bool {
+        self.area.is_some_and(|a| a.contains(pointer))
+            && matches!(
+                self.hits.at(pointer),
+                Some(
+                    Target::Clear
+                        | Target::Regex
+                        | Target::Case
+                        | Target::Word
+                        | Target::Selection
+                        | Target::Previous
+                        | Target::Next
+                        | Target::Close
+                        | Target::ReplaceNext
+                        | Target::ReplaceAll
+                        | Target::FolderDetails
+                        | Target::Row(_)
+                        | Target::PagePrevious
+                        | Target::PageNext
+                )
+            )
     }
     pub(super) fn can_page(&self, session: &kwil_view_model::search_session::SearchSession) -> bool {
         self.key == session.key() && !session.is_pending() && !self.rows.is_empty()
@@ -349,7 +377,8 @@ pub(super) fn draw(
         y += s.control + s.gap;
     }
     // Option toggles and the match count share the last line.
-    let line = Rect { x: inner.x, y, w: inner.w, h: s.text + s.gap / 2 };
+    let chip_h = chip_height(&s);
+    let line = Rect { x: inner.x, y, w: inner.w, h: chip_h };
     let mut x = line.x;
     for (index, (text, on, target)) in [
         ("Aa", options.case_sensitive, Target::Case),
@@ -364,8 +393,8 @@ pub(super) fn draw(
             x = line.x;
             y += line.h + s.gap / 2;
         }
-        let w = font.measure(text, 200) + s.inner * 2;
-        let chip = Rect { x, y, w: w.min((line.x + line.w).saturating_sub(x)), ..line };
+        let w = chip_width(font, text, &s);
+        let chip = Rect { x, y, w: w.min((line.x + line.w).saturating_sub(x)), h: chip_h };
         option_chip(pixels, stride, font, chip, text, on, view.hover == Some(target), &c, &s);
         view.hits.push(chip, target);
         x += w + s.gap / 2;
@@ -406,7 +435,7 @@ fn files_layout(panel: &SearchPanel, size: (usize, usize), m: &Metrics, body_top
         + s.control
         + s.gap
         + fields.len() * (s.control + s.gap)
-        + s.text
+        + chip_height(&s)
         + s.gap
         + s.text
         + s.gap
@@ -466,7 +495,7 @@ fn draw_files(
             label(field),
             Style::Secondary,
             view.hover == Some(target),
-            false,
+            panel.field() == field,
             &c,
             &s,
         );
@@ -537,34 +566,49 @@ fn draw_files(
         y += s.control + s.gap;
     }
     let options = panel.options();
+    let chip_h = chip_height(&s);
     x = inner.x;
     for (text, on, target) in [
         ("Aa", options.case_sensitive, Target::Case),
         ("Word", options.whole_word, Target::Word),
         (".*", options.regex, Target::Regex),
     ] {
-        let w = desktop::button_width(font, text, &s);
-        let rect = Rect { x, y, w, h: s.text };
+        let w = chip_width(font, text, &s);
+        let rect = Rect { x, y, w, h: chip_h };
         option_chip(pixels, stride, font, rect, text, on, view.hover == Some(target), &c, &s);
         view.hits.push(rect, target);
         x += w + s.gap / 2;
     }
     if panel.folder_preview() {
         let text = if panel.folder_match_preview() { "Files" } else { "Matches" };
-        let rect = Rect { x, y, w: desktop::button_width(font, text, &s), h: s.text };
-        option_chip(pixels, stride, font, rect, text, false, view.hover == Some(Target::FolderDetails), &c, &s);
+        let rect = Rect { x, y, w: chip_width(font, text, &s), h: chip_h };
+        option_chip(
+            pixels,
+            stride,
+            font,
+            rect,
+            text,
+            panel.folder_match_preview(),
+            view.hover == Some(Target::FolderDetails),
+            &c,
+            &s,
+        );
         if !panel.is_pending() {
             view.hits.push(rect, Target::FolderDetails);
         }
     }
-    y += s.text + s.gap;
+    y += chip_h + s.gap;
     let status = Rect { x: inner.x, y, w: inner.w, h: s.text };
     desktop::label_right(pixels, stride, font, status, panel.status(), c.muted);
     y += s.text + s.gap;
+    let results_top = y;
+    let row_h = 2 * s.text + s.gap / 2;
+    let has_scroll = view.rows.len() > layout.rows;
+    let row_w = if has_scroll { inner.w.saturating_sub(s.thumb + s.gap / 2) } else { inner.w };
     let first = panel.selected().saturating_sub(layout.rows.saturating_sub(1));
     for index in first..(first + layout.rows).min(view.rows.len()) {
         let row = &view.rows[index];
-        let rect = Rect { x: inner.x, y, w: inner.w, h: 2 * s.text + s.gap / 2 };
+        let rect = Rect { x: inner.x, y, w: row_w, h: row_h };
         let state = desktop::RowState::new(index == panel.selected(), view.hover == Some(Target::Row(index)));
         desktop::row(pixels, stride, rect, state, &c, &s);
         // Text starts past the accent indicator.
@@ -588,6 +632,10 @@ fn draw_files(
         }
         y += rect.h;
     }
+    if has_scroll {
+        let track = Rect { x: inner.x, y: results_top, w: inner.w, h: layout.rows * row_h };
+        desktop::scroll_thumb(pixels, stride, track, first, layout.rows, view.rows.len(), &c, &s);
+    }
     if view.rows.is_empty() {
         let rect = Rect { x: inner.x, y, w: inner.w, h: s.text };
         desktop::label_right(
@@ -602,6 +650,7 @@ fn draw_files(
     let y = r.y + r.h - s.gap - s.control;
     let previous = Rect { x: inner.x, y, w: s.control, h: s.control };
     let next = Rect { x: previous.x + previous.w + s.gap / 2, ..previous };
+    let page_hits = FILE_PAGE_LEN;
     let enabled = !view.pending && !panel.is_pending() && !view.rows.is_empty();
     desktop::icon_button(
         pixels,
@@ -619,14 +668,14 @@ fn draw_files(
         next,
         Icon::Down,
         view.hover == Some(Target::PageNext),
-        enabled && view.file_first.saturating_add(32) < view.files_seen,
+        enabled && view.file_first.saturating_add(page_hits) < view.files_seen,
         &c,
         &s,
     );
     if enabled && view.file_first != 0 {
         view.hits.push(previous, Target::PagePrevious);
     }
-    if enabled && view.file_first.saturating_add(32) < view.files_seen {
+    if enabled && view.file_first.saturating_add(page_hits) < view.files_seen {
         view.hits.push(next, Target::PageNext);
     }
     let help =
@@ -634,7 +683,7 @@ fn draw_files(
     desktop::label_right(
         pixels,
         stride,
-        font,
+        font.small(),
         help,
         if panel.folder_preview() {
             "Enter toggle · Alt+Enter matches/files · Apply · Esc"
@@ -644,6 +693,14 @@ fn draw_files(
         c.muted,
     );
     Some(r)
+}
+
+fn chip_height(s: &Sizes) -> usize {
+    s.text + s.gap / 2
+}
+
+fn chip_width(font: &mut font::UiFont, text: &str, s: &Sizes) -> usize {
+    font.measure(text, 200) + s.inner * 2
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -693,13 +750,14 @@ fn replacement_button(
     if enabled {
         desktop::button(pixels, stride, font, rect, text, Style::Secondary, hovered, false, colors, sizes);
     } else {
-        Canvas::new(pixels, stride).round_rect(rect, sizes.radius, colors.border);
-        Canvas::new(pixels, stride).round_rect(inset(rect, sizes.hairline), sizes.radius, colors.control);
+        let border = chrome::mix(colors.surface, colors.border, 0x80);
+        Canvas::new(pixels, stride).round_rect(rect, sizes.radius, border);
+        Canvas::new(pixels, stride).round_rect(inset(rect, sizes.hairline), sizes.radius, colors.surface);
         let clip = desktop::button_clip(rect, sizes.inner);
         let fitted = font.fit(text, clip.w);
         let width = font.measure(&fitted, clip.w);
         let baseline = font.baseline(rect.y, rect.h);
-        font.draw(pixels, stride, clip, clip.x + (clip.w - width) / 2, baseline, &fitted, colors.faint);
+        font.draw(pixels, stride, clip, clip.x + (clip.w - width) / 2, baseline, &fitted, colors.disabled);
     }
 }
 
@@ -766,7 +824,7 @@ mod replacement_dispatch_tests {
         let c = Colors::new(&theme_ui::chrome());
         let mut font = font::UiFont::load(m.text_px()).expect("Windows chrome face");
         for text in ["Aa", "Word", ".*"] {
-            let rect = Rect { x: 0, y: 0, w: desktop::button_width(&mut font, text, &s), h: s.text };
+            let rect = Rect { x: 0, y: 0, w: chip_width(&mut font, text, &s), h: chip_height(&s) };
             let mut labelled = vec![0; rect.w * rect.h];
             let mut empty = labelled.clone();
             option_chip(&mut labelled, rect.w, &mut font, rect, text, false, false, &c, &s);
