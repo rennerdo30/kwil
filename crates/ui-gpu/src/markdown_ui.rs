@@ -152,6 +152,10 @@ pub enum SettlementReason {
     WorkerPanicked,
     Native(NativeObservationError),
 }
+type ScaledImageCache = Vec<(String, usize, usize, u64, Vec<u8>)>;
+const MAX_SCALED_IMAGE_ENTRIES: usize = 32;
+const MAX_SCALED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Default)]
 pub(super) struct Host {
     modes: std::collections::HashMap<kwil_view_model::SessionDocumentId, Mode>,
@@ -170,6 +174,9 @@ pub(super) struct Host {
     path_generation: u64,
     model: Option<Model>,
     images: markdown_images::Images,
+    scaled_images: ScaledImageCache,
+    scaled_images_bytes: usize,
+    scaled_images_clock: u64,
     diagrams: Diagrams,
     layouts: DiagramLayouts,
     highlights: CodeHighlights,
@@ -177,6 +184,7 @@ pub(super) struct Host {
     admission_notice: Option<&'static str>,
     scroll: usize,
     content_lines: usize,
+    content_key: Option<(Option<Key>, usize, u64, u64, usize)>,
     visible_lines: usize,
     large: bool,
     heights: std::collections::HashMap<usize, usize>,
@@ -227,6 +235,7 @@ impl Host {
     fn capture_blocked(&self) -> bool {
         self.rejected.is_some() || self.deadline.is_some() || self.stop.load(Ordering::Acquire)
     }
+    #[cfg(test)]
     fn notice(&self) -> Option<&str> {
         self.rejected
             .as_ref()
@@ -296,6 +305,7 @@ impl Host {
             self.desired = Some(key);
             self.current = None;
             self.model = None;
+            self.content_key = None;
             self.error = None;
         }
         if !needs_work {
@@ -467,8 +477,11 @@ impl Host {
         }
         self.current = Some(completion.key);
         self.images = completion.images;
+        self.scaled_images.clear();
+        self.scaled_images_bytes = 0;
         self.diagrams = completion.diagrams;
         self.layouts.clear();
+        self.content_key = None;
         self.highlights = completion.highlights;
         match completion.result {
             Ok(model) => {
@@ -852,6 +865,66 @@ pub(super) fn preview_area(app: &App) -> Option<Rect> {
         }
     }
 }
+fn get_or_scale_image<'a>(
+    cache: &'a mut ScaledImageCache,
+    cache_bytes: &mut usize,
+    cache_clock: &mut u64,
+    url: &str,
+    image: &'a kwil_core_markdown::image_decode::Decoded,
+    width: usize,
+    height: usize,
+) -> std::borrow::Cow<'a, [u8]> {
+    let (iw, ih) = (image.width as usize, image.height as usize);
+    if width == iw && height == ih {
+        return std::borrow::Cow::Borrowed(&image.rgba);
+    }
+    if let Some(pos) = cache.iter().position(|(u, w, h, _, _)| u == url && *w == width && *h == height) {
+        *cache_clock = cache_clock.wrapping_add(1);
+        cache[pos].3 = *cache_clock;
+        return std::borrow::Cow::Borrowed(&cache[pos].4);
+    }
+    let byte_len = width.saturating_mul(height).saturating_mul(4);
+    let mut scaled = vec![0u8; byte_len];
+    for dy in 0..height {
+        let sy = (dy * ih / height).min(ih.saturating_sub(1));
+        for dx in 0..width {
+            let sx = (dx * iw / width).min(iw.saturating_sub(1));
+            let src = (sy * iw + sx) * 4;
+            let dst = (dy * width + dx) * 4;
+            scaled[dst..dst + 4].copy_from_slice(&image.rgba[src..src + 4]);
+        }
+    }
+    if byte_len > MAX_SCALED_IMAGE_BYTES {
+        return std::borrow::Cow::Owned(scaled);
+    }
+    while (cache.len() >= MAX_SCALED_IMAGE_ENTRIES || *cache_bytes + byte_len > MAX_SCALED_IMAGE_BYTES)
+        && !cache.is_empty()
+    {
+        let oldest = cache.iter().enumerate().min_by_key(|(_, entry)| entry.3).map(|(i, _)| i).unwrap();
+        let removed = cache.swap_remove(oldest);
+        *cache_bytes = cache_bytes.saturating_sub(removed.4.len());
+    }
+    *cache_clock = cache_clock.wrapping_add(1);
+    *cache_bytes += byte_len;
+    cache.push((url.to_owned(), width, height, *cache_clock, scaled));
+    std::borrow::Cow::Borrowed(&cache.last().unwrap().4)
+}
+
+fn evict_farthest_heights(heights: &mut std::collections::HashMap<usize, usize>, pivot: usize, remove_count: usize) {
+    if remove_count == 0 || heights.is_empty() {
+        return;
+    }
+    let count = remove_count.min(heights.len());
+    let mut order: Vec<(usize, usize)> = heights.keys().map(|&k| (k.abs_diff(pivot), k)).collect();
+    let start = order.len() - count;
+    if count < order.len() {
+        order.select_nth_unstable_by_key(start, |&(dist, _)| dist);
+    }
+    for (_, key) in order.into_iter().skip(start) {
+        heights.remove(&key);
+    }
+}
+
 /// Row coordinates are always body-line units, including headings and images.
 /// Signed placement clips partially scrolled blocks without changing their layout.
 struct Flow<'a> {
@@ -861,6 +934,9 @@ struct Flow<'a> {
     font: &'a mut font::UiFont,
     theme: &'a kwil_core_commands::theme::Theme,
     images: &'a markdown_images::Images,
+    scaled_images: &'a mut ScaledImageCache,
+    scaled_images_bytes: &'a mut usize,
+    scaled_images_clock: &'a mut u64,
     x: usize,
     left: usize,
     right: usize,
@@ -1088,26 +1164,39 @@ impl Flow<'_> {
         let height = ((ih as u128 * width as u128) / iw.max(1) as u128).max(1) as usize;
         let y = self.y();
         if self.paint {
+            let scaled = get_or_scale_image(
+                self.scaled_images,
+                self.scaled_images_bytes,
+                self.scaled_images_clock,
+                url,
+                image,
+                width,
+                height,
+            );
             let from_y = (self.clip.y as i64 - y).max(0) as usize;
             let to_y = height.min(((self.clip.y + self.clip.h) as i64 - y).max(0) as usize);
-            let max_dx = (self.clip.x + self.clip.w).saturating_sub(self.left);
+            let draw_w = (self.clip.x + self.clip.w).saturating_sub(self.left).min(width);
             for dy in from_y..to_y {
                 let py = y + dy as i64;
                 if py < 0 {
                     continue;
                 }
-                let sy = (dy * ih / height).min(ih.saturating_sub(1));
-                for dx in 0..width.min(max_dx) {
+                let src_row = &scaled[dy * width * 4..];
+                for dx in 0..draw_w {
                     let px = self.left + dx;
                     if px >= self.stride {
                         break;
                     }
-                    let sx = (dx * iw / width).min(iw.saturating_sub(1));
-                    let from = (sy * iw + sx) * 4;
-                    let rgba = &image.rgba[from..from + 4];
-                    let color = (u32::from(rgba[0]) << 16) | (u32::from(rgba[1]) << 8) | u32::from(rgba[2]);
+                    let from = dx * 4;
+                    let a = src_row[from + 3];
+                    if a == 0 {
+                        continue;
+                    }
+                    let color = (u32::from(src_row[from]) << 16)
+                        | (u32::from(src_row[from + 1]) << 8)
+                        | u32::from(src_row[from + 2]);
                     let target = &mut self.pixels[py as usize * self.stride + px];
-                    *target = crate::canvas::blend(*target, color, rgba[3]);
+                    *target = if a == 255 { color } else { crate::canvas::blend(*target, color, a) };
                 }
             }
         }
@@ -1166,6 +1255,9 @@ impl Flow<'_> {
             font: self.font,
             theme: self.theme,
             images: self.images,
+            scaled_images: self.scaled_images,
+            scaled_images_bytes: self.scaled_images_bytes,
+            scaled_images_clock: self.scaled_images_clock,
             x: left,
             left,
             right,
@@ -1226,40 +1318,44 @@ impl Flow<'_> {
                 metrics.push(measured);
             }
             let row_height = (row_lines + 1) * self.height;
-            let y = self.y();
-            self.fill(
-                left,
-                y,
-                available,
-                row_height,
-                self.role(if row_index % 2 == 0 {
-                    kwil_core_commands::theme::UiRole::TabBackground
-                } else {
-                    kwil_core_commands::theme::UiRole::PanelBackground
-                }),
-            );
-            for (index, cell) in row.iter().enumerate().take(columns) {
-                let a = left + index * available / columns + inset;
-                let b = left + (index + 1) * available / columns - inset;
-                // Use the exact run advances from layout, including rounding at
-                // style/word boundaries. Measuring a whole span differs by a
-                // pixel and can spuriously wrap a right-aligned cell.
-                let width = if metrics[index].0 == 1 { metrics[index].1.min(b - a) } else { b - a };
-                let offset = match alignments.get(index) {
-                    Some(Alignment::Center) => (b - a - width) / 2,
-                    Some(Alignment::Right) => b - a - width,
-                    _ => 0,
-                };
-                self.cell(cell, a + offset, b, self.paint, row_index == 0);
+            if self.paint {
+                let y = self.y();
+                self.fill(
+                    left,
+                    y,
+                    available,
+                    row_height,
+                    self.role(if row_index % 2 == 0 {
+                        kwil_core_commands::theme::UiRole::TabBackground
+                    } else {
+                        kwil_core_commands::theme::UiRole::PanelBackground
+                    }),
+                );
+                for (index, cell) in row.iter().enumerate().take(columns) {
+                    let a = left + index * available / columns + inset;
+                    let b = left + (index + 1) * available / columns - inset;
+                    // Use the exact run advances from layout, including rounding at
+                    // style/word boundaries. Measuring a whole span differs by a
+                    // pixel and can spuriously wrap a right-aligned cell.
+                    let width = if metrics[index].0 == 1 { metrics[index].1.min(b - a) } else { b - a };
+                    let offset = match alignments.get(index) {
+                        Some(Alignment::Center) => (b - a - width) / 2,
+                        Some(Alignment::Right) => b - a - width,
+                        _ => 0,
+                    };
+                    self.cell(cell, a + offset, b, true, row_index == 0);
+                }
+                // Text decorations and inline-code backgrounds stay inside the
+                // grid. Paint shared borders last so they cannot erase a rule.
+                self.fill(left, y, available, 1, border);
+                for index in 0..=columns {
+                    self.fill(left + index * available / columns, y, 1, row_height, border);
+                }
+                self.advance(row_lines + 1);
+                self.fill(left, self.y(), available, 1, border);
+            } else {
+                self.advance(row_lines + 1);
             }
-            // Text decorations and inline-code backgrounds stay inside the
-            // grid. Paint shared borders last so they cannot erase a rule.
-            self.fill(left, y, available, 1, border);
-            for index in 0..=columns {
-                self.fill(left + index * available / columns, y, 1, row_height, border);
-            }
-            self.advance(row_lines + 1);
-            self.fill(left, self.y(), available, 1, border);
         }
     }
 }
@@ -1290,254 +1386,295 @@ pub(super) fn draw(
     if pane.w == 0 || pane.h == 0 {
         return Some(area);
     }
-    Canvas::new(pixels, size.0).fill(pane, bg);
     let pad = ui.dip(24.0).min(pane.w / 8);
-    let mut flow = Flow {
-        pixels,
-        stride: size.0,
-        clip: pane,
-        font,
-        theme,
-        images: &host.images,
-        x: pane.x + pad,
-        left: pane.x + pad,
-        right: pane.x + pane.w.saturating_sub(pad),
-        origin: pane.y + pad,
-        line: 0,
-        skip: host.scroll,
-        height: ui.dip(25.0).max(1),
-        step: 1,
-        heading: false,
-        bold: false,
-        paint: true,
-        fence: false,
-        background_line: None,
-        foreground: None,
-        quote: 0,
-        quote_left: pane.x + pad,
-        unit: ui.dip(8.0).max(1),
-        scale: ui.scale,
-        after_cr: false,
-    };
+    let line_height = ui.dip(25.0).max(1);
+    let visible = pane.h.saturating_sub(pad) / line_height;
+    let anchor = if host.large || mode == Mode::Split { top as usize } else { 0 };
+    let content_key = (host.current, pane.w, ui.scale.to_bits(), font.id(), anchor);
     #[cfg(feature = "frame-harness")]
-    {
-        if host.probe_target.is_some() {
-            flow.paint = false;
+    let probing = host.probe_target.is_some();
+    #[cfg(not(feature = "frame-harness"))]
+    let probing = false;
+    // Clamp before drawing when total height is already known for this key.
+    if !host.large && !probing && host.content_key == Some(content_key) {
+        let last = host.content_lines.saturating_sub(visible.saturating_sub(1));
+        if host.scroll > last {
+            host.scroll = last;
         }
     }
-    if host.rejected.is_some() || host.admission_notice.is_some() {
-        // A latched notice belongs to the pane, independent of model scrolling.
-        flow.skip = 0;
-        flow.text(host.notice().unwrap(), &Default::default(), false);
-    } else if let Some(model) = &host.model {
-        host.block_scroll = None;
-        let anchor = if host.large || mode == Mode::Split { top as usize } else { 0 };
-        for (index, block) in model.blocks.iter().enumerate() {
-            if block.source_lines.end <= anchor {
-                continue;
+    for attempt in 0..2 {
+        let latched_notice = host
+            .rejected
+            .as_ref()
+            .map(|rejected| rejected.reason.notice())
+            .or(host.admission_notice)
+            .or(host.error.as_deref());
+        let has_latch = host.rejected.is_some() || host.admission_notice.is_some();
+        Canvas::new(pixels, size.0).fill(pane, bg);
+        let mut flow = Flow {
+            pixels,
+            stride: size.0,
+            clip: pane,
+            font,
+            theme,
+            images: &host.images,
+            scaled_images: &mut host.scaled_images,
+            scaled_images_bytes: &mut host.scaled_images_bytes,
+            scaled_images_clock: &mut host.scaled_images_clock,
+            x: pane.x + pad,
+            left: pane.x + pad,
+            right: pane.x + pane.w.saturating_sub(pad),
+            origin: pane.y + pad,
+            line: 0,
+            skip: host.scroll,
+            height: line_height,
+            step: 1,
+            heading: false,
+            bold: false,
+            paint: true,
+            fence: false,
+            background_line: None,
+            foreground: None,
+            quote: 0,
+            quote_left: pane.x + pad,
+            unit: ui.dip(8.0).max(1),
+            scale: ui.scale,
+            after_cr: false,
+        };
+        #[cfg(feature = "frame-harness")]
+        {
+            if host.probe_target.is_some() {
+                flow.paint = false;
             }
-            if flow.done() {
-                if !host.large {
+        }
+        if has_latch {
+            // A latched notice belongs to the pane, independent of model scrolling.
+            flow.skip = 0;
+            flow.text(latched_notice.unwrap(), &Default::default(), false);
+            break;
+        } else if let Some(model) = &host.model {
+            host.block_scroll = None;
+            let height_cached = !host.large && !probing && host.content_key == Some(content_key);
+            let mut broke_early = false;
+            let mut estimated_height = false;
+            for (index, block) in model.blocks.iter().enumerate() {
+                if block.source_lines.end <= anchor {
+                    continue;
+                }
+                if flow.done() {
+                    if host.large || height_cached {
+                        broke_early = true;
+                        break;
+                    }
                     flow.paint = false;
-                } else {
-                    break;
                 }
-            }
-            #[cfg(feature = "frame-harness")]
-            if host.probe_target.is_some_and(|target| block.source_lines.end as u64 > target) {
-                host.scroll = flow.line;
-                flow.skip = flow.line;
-                host.probe_target = None;
-                flow.paint = true;
-            }
-            let begin = flow.line;
-            if host.large && block.source_lines.contains(&anchor) {
-                let columns = (flow.right - flow.left) / flow.unit.max(1);
-                let estimate = host
-                    .heights
-                    .get(&block.source_bytes.start)
-                    .copied()
-                    .unwrap_or_else(|| kwil_core_markdown::paged::estimated_rows(block, columns));
-                let intra =
-                    estimate.saturating_mul(anchor - block.source_lines.start) / block.source_lines.len().max(1);
-                flow.skip = host.scroll.saturating_add(intra);
-                host.block_scroll = Some((
-                    estimate.saturating_sub(intra),
-                    block.source_lines.end as u64,
-                    block.source_bytes.end as u64,
-                ));
-            } else if host.large && host.block_scroll.is_none() {
-                let estimate = host.heights.get(&block.source_bytes.start).copied().unwrap_or_else(|| {
-                    kwil_core_markdown::paged::estimated_rows(block, (flow.right - flow.left) / flow.unit.max(1))
-                });
-                host.block_scroll = Some((estimate, block.source_lines.end as u64, block.source_bytes.end as u64));
-            }
-            flow.heading = matches!(block.kind, BlockKind::Heading(1 | 2));
-            flow.step = if flow.heading { 2 } else { 1 };
-            flow.bold = matches!(block.kind, BlockKind::Heading(1 | 3..=6));
-            flow.quote = block.quote_depth.min(8);
-            flow.left = pane.x + pad + (flow.quote + block.list_depth.saturating_sub(1)).min(12) * 2 * flow.unit;
-            flow.left = flow.left.min(flow.right.saturating_sub(flow.unit));
-            flow.x = flow.left;
-            flow.background_line = None;
-            match &block.kind {
-                BlockKind::Heading(_) | BlockKind::Paragraph => flow.spans(&block.spans),
-                BlockKind::ListItem { marker, task } => {
-                    if let Some(checked) = task {
-                        flow.task_marker(*checked);
-                    } else {
-                        let mark = match marker {
-                            ListMarker::Bullet(_) => "• ".into(),
-                            ListMarker::Ordered { number, .. } => format!("{number}. "),
-                        };
-                        flow.text(&mark, &Default::default(), false);
-                    }
-                    flow.left = flow.x; // hanging indent survives every wrapped line
-                    flow.spans(&block.spans);
+                #[cfg(feature = "frame-harness")]
+                if host.probe_target.is_some_and(|target| block.source_lines.end as u64 > target) {
+                    host.scroll = flow.line;
+                    flow.skip = flow.line;
+                    host.probe_target = None;
+                    flow.paint = true;
                 }
-                BlockKind::CodeBlock { language, raw } => {
-                    let mut drawn = false;
-                    if language.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("mermaid")) {
-                        let width = flow.right.saturating_sub(flow.left);
-                        let key = (width, flow.font.id(), ui.scale.to_bits());
-                        if host.layouts.get(&index).is_none_or(|(old, _)| *old != key) {
-                            let layout = match host.diagrams.get(&index) {
-                                Some(Ok(diagram)) => {
-                                    markdown_diagram::prepare(diagram, width, flow.font, ui).map_err(|e| e.to_string())
-                                }
-                                Some(Err(error)) => Err(error.clone()),
-                                None => Err("Diagram count exceeds the bounded preview limit".into()),
+                let begin = flow.line;
+                if host.large && block.source_lines.contains(&anchor) {
+                    let columns = (flow.right - flow.left) / flow.unit.max(1);
+                    let estimate = host
+                        .heights
+                        .get(&block.source_bytes.start)
+                        .copied()
+                        .unwrap_or_else(|| kwil_core_markdown::paged::estimated_rows(block, columns));
+                    let intra =
+                        estimate.saturating_mul(anchor - block.source_lines.start) / block.source_lines.len().max(1);
+                    flow.skip = host.scroll.saturating_add(intra);
+                    host.block_scroll = Some((
+                        estimate.saturating_sub(intra),
+                        block.source_lines.end as u64,
+                        block.source_bytes.end as u64,
+                    ));
+                } else if host.large && host.block_scroll.is_none() {
+                    let estimate = host.heights.get(&block.source_bytes.start).copied().unwrap_or_else(|| {
+                        kwil_core_markdown::paged::estimated_rows(block, (flow.right - flow.left) / flow.unit.max(1))
+                    });
+                    host.block_scroll = Some((estimate, block.source_lines.end as u64, block.source_bytes.end as u64));
+                }
+                flow.heading = matches!(block.kind, BlockKind::Heading(1 | 2));
+                flow.step = if flow.heading { 2 } else { 1 };
+                flow.bold = matches!(block.kind, BlockKind::Heading(1 | 3..=6));
+                flow.quote = block.quote_depth.min(8);
+                flow.left = pane.x + pad + (flow.quote + block.list_depth.saturating_sub(1)).min(12) * 2 * flow.unit;
+                flow.left = flow.left.min(flow.right.saturating_sub(flow.unit));
+                flow.x = flow.left;
+                flow.background_line = None;
+                match &block.kind {
+                    BlockKind::Heading(_) | BlockKind::Paragraph => flow.spans(&block.spans),
+                    BlockKind::ListItem { marker, task } => {
+                        if let Some(checked) = task {
+                            flow.task_marker(*checked);
+                        } else {
+                            let mark = match marker {
+                                ListMarker::Bullet(_) => "• ".into(),
+                                ListMarker::Ordered { number, .. } => format!("{number}. "),
                             };
-                            host.layouts.insert(index, (key, layout));
+                            flow.text(&mark, &Default::default(), false);
                         }
-                        match &host.layouts[&index].1 {
-                            Ok(layout) => {
-                                if flow.paint {
-                                    let y = flow.y();
-                                    let _ = markdown_diagram::draw(
-                                        layout,
-                                        flow.pixels,
-                                        flow.stride,
-                                        (flow.left as i64, y),
-                                        pane,
-                                        flow.font,
-                                        theme,
-                                    );
-                                }
-                                flow.advance(layout.height().div_ceil(flow.height));
-                                drawn = true;
-                            }
-                            Err(error) => {
-                                flow.text(&markdown_diagram::notice(error), &Default::default(), false);
-                                flow.next();
-                            }
-                        }
+                        flow.left = flow.x; // hanging indent survives every wrapped line
+                        flow.spans(&block.spans);
                     }
-                    if !drawn {
-                        flow.fence = true;
-                        flow.row();
-                        flow.text(language.as_deref().unwrap_or("code"), &Default::default(), false);
-                        flow.next();
-                        let mut at = 0;
-                        for span in host.highlights.get(&index).into_iter().flatten() {
-                            if span.range.start < at
-                                || span.range.end > raw.len()
-                                || !raw.is_char_boundary(span.range.start)
-                                || !raw.is_char_boundary(span.range.end)
-                            {
-                                continue;
+                    BlockKind::CodeBlock { language, raw } => {
+                        let mut drawn = false;
+                        if language.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("mermaid")) {
+                            let width = flow.right.saturating_sub(flow.left);
+                            let key = (width, flow.font.id(), ui.scale.to_bits());
+                            let cached_ok = host.layouts.get(&index).is_some_and(|(old, _)| *old == key);
+                            if !cached_ok && !flow.paint {
+                                // Skip expensive offscreen diagram preparation while measuring total height;
+                                // leave `content_key` unset so scrolling to the diagram updates `content_lines`.
+                                estimated_height = true;
+                                flow.advance(raw.lines().count().max(6));
+                                drawn = true;
+                            } else {
+                                if !cached_ok {
+                                    let layout = match host.diagrams.get(&index) {
+                                        Some(Ok(diagram)) => markdown_diagram::prepare(diagram, width, flow.font, ui)
+                                            .map_err(|e| e.to_string()),
+                                        Some(Err(error)) => Err(error.clone()),
+                                        None => Err("Diagram count exceeds the bounded preview limit".into()),
+                                    };
+                                    host.layouts.insert(index, (key, layout));
+                                }
+                                match &host.layouts[&index].1 {
+                                    Ok(layout) => {
+                                        if flow.paint {
+                                            let y = flow.y();
+                                            let _ = markdown_diagram::draw(
+                                                layout,
+                                                flow.pixels,
+                                                flow.stride,
+                                                (flow.left as i64, y),
+                                                pane,
+                                                flow.font,
+                                                theme,
+                                            );
+                                        }
+                                        flow.advance(layout.height().div_ceil(flow.height));
+                                        drawn = true;
+                                    }
+                                    Err(error) => {
+                                        flow.text(&markdown_diagram::notice(error), &Default::default(), false);
+                                        flow.next();
+                                    }
+                                }
+                            }
+                        }
+                        if !drawn {
+                            flow.fence = true;
+                            flow.row();
+                            flow.text(language.as_deref().unwrap_or("code"), &Default::default(), false);
+                            flow.next();
+                            let mut at = 0;
+                            for span in host.highlights.get(&index).into_iter().flatten() {
+                                if span.range.start < at
+                                    || span.range.end > raw.len()
+                                    || !raw.is_char_boundary(span.range.start)
+                                    || !raw.is_char_boundary(span.range.end)
+                                {
+                                    continue;
+                                }
+                                flow.foreground = None;
+                                flow.text(&raw[at..span.range.start], &Default::default(), true);
+                                flow.foreground = theme
+                                    .style(span.class.name())
+                                    .foreground
+                                    .map(|c| (u32::from(c.0) << 16) | (u32::from(c.1) << 8) | u32::from(c.2));
+                                flow.text(&raw[span.range.clone()], &Default::default(), true);
+                                at = span.range.end;
+                                if flow.done() {
+                                    break;
+                                }
                             }
                             flow.foreground = None;
-                            flow.text(&raw[at..span.range.start], &Default::default(), true);
-                            flow.foreground = theme
-                                .style(span.class.name())
-                                .foreground
-                                .map(|c| (u32::from(c.0) << 16) | (u32::from(c.1) << 8) | u32::from(c.2));
-                            flow.text(&raw[span.range.clone()], &Default::default(), true);
-                            at = span.range.end;
-                            if flow.done() {
-                                break;
-                            }
+                            flow.text(&raw[at..], &Default::default(), true);
+                            flow.row();
+                            flow.fence = false;
                         }
-                        flow.foreground = None;
-                        flow.text(&raw[at..], &Default::default(), true);
-                        flow.row();
-                        flow.fence = false;
+                    }
+                    BlockKind::Table { rows, alignments } => flow.table(alignments, rows),
+                    BlockKind::ThematicBreak => flow.fill(
+                        flow.left,
+                        flow.y() + (flow.height / 2) as i64,
+                        flow.right - flow.left,
+                        1,
+                        flow.role(kwil_core_commands::theme::UiRole::Border),
+                    ),
+                    BlockKind::Image { alt, url } => flow.image(alt, url),
+                    BlockKind::Html(raw) => {
+                        flow.text("HTML is displayed as inert source", &Default::default(), false);
+                        flow.next();
+                        flow.text(raw, &Default::default(), true);
                     }
                 }
-                BlockKind::Table { rows, alignments } => flow.table(alignments, rows),
-                BlockKind::ThematicBreak => flow.fill(
-                    flow.left,
-                    flow.y() + (flow.height / 2) as i64,
-                    flow.right - flow.left,
-                    1,
-                    flow.role(kwil_core_commands::theme::UiRole::Border),
-                ),
-                BlockKind::Image { alt, url } => flow.image(alt, url),
-                BlockKind::Html(raw) => {
-                    flow.text("HTML is displayed as inert source", &Default::default(), false);
-                    flow.next();
-                    flow.text(raw, &Default::default(), true);
-                }
-            }
-            // Lists use one row per item; paragraphs have one breathing row.
-            let compact = matches!(block.kind, BlockKind::ListItem { .. });
-            flow.next();
-            flow.step = 1;
-            if !compact {
+                // Lists use one row per item; paragraphs have one breathing row.
+                let compact = matches!(block.kind, BlockKind::ListItem { .. });
                 flow.next();
-            }
-            if host.large && !flow.done() {
-                if host.heights.len() >= 512 {
-                    host.heights.clear();
+                flow.step = 1;
+                if !compact {
+                    flow.next();
                 }
-                host.heights.insert(block.source_bytes.start, flow.line.saturating_sub(begin));
-                if begin == 0
-                    && let Some(first) = &mut host.block_scroll
-                {
-                    first.0 = flow.line;
+                if host.large && !flow.done() {
+                    if host.heights.len() >= 512 && !host.heights.contains_key(&block.source_bytes.start) {
+                        evict_farthest_heights(&mut host.heights, block.source_bytes.start, 128);
+                    }
+                    host.heights.insert(block.source_bytes.start, flow.line.saturating_sub(begin));
+                    if begin == 0
+                        && let Some(first) = &mut host.block_scroll
+                    {
+                        first.0 = flow.line;
+                    }
                 }
             }
+            if !host.large {
+                host.visible_lines = visible.max(1);
+                if !broke_early {
+                    host.content_lines = flow.line;
+                    host.content_key = (!estimated_height).then_some(content_key);
+                }
+                let last = host.content_lines.saturating_sub(visible.saturating_sub(1));
+                if host.scroll > last && attempt == 0 {
+                    host.scroll = last;
+                    continue;
+                }
+                if host.content_lines > host.visible_lines {
+                    let c = desktop::Colors::new(theme);
+                    let s = desktop::Sizes::new(ui);
+                    let track = Rect {
+                        x: pane.x + pane.w.saturating_sub(s.thumb + s.xs),
+                        y: pane.y + s.xs,
+                        w: s.thumb,
+                        h: pane.h.saturating_sub(2 * s.xs),
+                    };
+                    desktop::scroll_thumb(
+                        pixels,
+                        size.0,
+                        track,
+                        host.scroll,
+                        host.visible_lines,
+                        host.content_lines,
+                        &c,
+                        &s,
+                    );
+                }
+            } else if model.source_bytes.end as u64 == host.source_bytes && !flow.done() {
+                let last = flow.line.saturating_sub(visible.saturating_sub(1));
+                if host.scroll > last && attempt == 0 {
+                    host.scroll = last;
+                    continue;
+                }
+            }
+            break;
+        } else {
+            flow.text(latched_notice.unwrap_or("Preparing Markdown preview…"), &Default::default(), false);
+            break;
         }
-        if !host.large {
-            let visible = pane.h.saturating_sub(pad) / flow.height;
-            host.visible_lines = visible.max(1);
-            host.content_lines = flow.line;
-            let last = flow.line.saturating_sub(visible.saturating_sub(1));
-            if host.scroll > last {
-                host.scroll = last;
-                return draw(host, mode, eligible, top, pixels, size, area, font, ui, theme);
-            }
-            if host.content_lines > host.visible_lines {
-                let c = desktop::Colors::new(theme);
-                let s = desktop::Sizes::new(ui);
-                let track = Rect {
-                    x: pane.x + pane.w.saturating_sub(s.thumb + s.xs),
-                    y: pane.y + s.xs,
-                    w: s.thumb,
-                    h: pane.h.saturating_sub(2 * s.xs),
-                };
-                desktop::scroll_thumb(
-                    pixels,
-                    size.0,
-                    track,
-                    host.scroll,
-                    host.visible_lines,
-                    host.content_lines,
-                    &c,
-                    &s,
-                );
-            }
-        } else if model.source_bytes.end as u64 == host.source_bytes && !flow.done() {
-            let visible = pane.h.saturating_sub(pad) / flow.height;
-            let last = flow.line.saturating_sub(visible.saturating_sub(1));
-            if host.scroll > last {
-                host.scroll = last;
-                return draw(host, mode, eligible, top, pixels, size, area, font, ui, theme);
-            }
-        }
-    } else {
-        flow.text(host.notice().unwrap_or("Preparing Markdown preview…"), &Default::default(), false);
     }
     Some(area)
 }
@@ -2268,6 +2405,81 @@ mod tests {
         let mut buffer = kwil_core_text::Buffer::default();
         buffer.insert(0, b"\xff").unwrap();
         assert!(parse(&buffer.snapshot(), &stop).unwrap_err().contains("opaque"));
+    }
+    #[test]
+    fn offscreen_mermaid_does_not_pin_estimated_content_key() {
+        let mut source = "Paragraph line.\n\n".repeat(16);
+        source.push_str("```mermaid\ngraph TD\nA-->B\n```\n");
+        let model = kwil_core_markdown::parse(&source).unwrap();
+        let diagrams = diagrams(&model);
+        let mut host = Host { model: Some(model), diagrams, ..Default::default() };
+        let ui = chrome::Metrics::new(1.0);
+        let mut font = font::UiFont::load(ui.text_px()).expect("test needs the platform UI font");
+        let theme = kwil_core_commands::theme::Theme::builtin(kwil_core_commands::theme::Scheme::Dark);
+        let (width, height) = (540, 200);
+        let mut pixels = vec![0; width * height];
+        draw(
+            &mut host,
+            Mode::Preview,
+            true,
+            0,
+            &mut pixels,
+            (width, height),
+            Rect { x: 0, y: 0, w: width, h: height },
+            &mut font,
+            &ui,
+            &theme,
+        );
+        assert!(host.layouts.is_empty(), "offscreen mermaid must not be prepared during initial paint");
+        assert!(host.content_key.is_none(), "estimated height must not lock content_key");
+        host.scroll = 28;
+        draw(
+            &mut host,
+            Mode::Preview,
+            true,
+            0,
+            &mut pixels,
+            (width, height),
+            Rect { x: 0, y: 0, w: width, h: height },
+            &mut font,
+            &ui,
+            &theme,
+        );
+        assert!(!host.layouts.is_empty(), "scrolling to the mermaid diagram must prepare its layout");
+        assert!(host.content_key.is_some(), "measured total height caches content_key once diagram is laid out");
+    }
+    #[test]
+    fn heights_eviction_keeps_nearby_blocks_and_scaled_image_cache_reuses_entries() {
+        let mut heights = std::collections::HashMap::new();
+        for i in 0..512usize {
+            heights.insert(i * 100, i);
+        }
+        evict_farthest_heights(&mut heights, 25_000, 128);
+        assert_eq!(heights.len(), 384);
+        assert!(heights.contains_key(&25_000));
+        assert!(!heights.contains_key(&0));
+        assert!(!heights.contains_key(&51_100));
+
+        let image = kwil_core_markdown::image_decode::Decoded {
+            format: kwil_core_markdown::image_decode::Format::Png,
+            width: 2,
+            height: 2,
+            rgba: vec![
+                255, 0, 0, 255, 0, 255, 0, 255, //
+                0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        };
+        let mut cache = ScaledImageCache::new();
+        let mut bytes = 0;
+        let mut clock = 0;
+        let first = get_or_scale_image(&mut cache, &mut bytes, &mut clock, "a.png", &image, 4, 4).into_owned();
+        assert_eq!(first.len(), 4 * 4 * 4);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(bytes, 64);
+        let second = get_or_scale_image(&mut cache, &mut bytes, &mut clock, "a.png", &image, 4, 4);
+        assert!(matches!(second, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(second.as_ref(), first.as_slice());
+        assert_eq!(cache.len(), 1);
     }
     #[test]
     fn stale_completion_never_replaces_current_tab() {
