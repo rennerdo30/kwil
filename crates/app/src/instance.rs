@@ -33,17 +33,101 @@ pub fn endpoint() -> io::Result<InstanceEndpoint> {
     #[cfg(windows)]
     let runtime_directory = PathBuf::new(); // Named pipes use the current token SID.
     #[cfg(not(windows))]
-    let runtime_directory = runtime_root(
-        std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
-        std::env::var_os("HOME").map(PathBuf::from),
-    )?;
+    let runtime_directory = {
+        let root = runtime_root(
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            std::env::var_os("HOME").map(PathBuf::from),
+            std::env::var_os("TMPDIR").map(PathBuf::from),
+            current_euid(),
+            cfg!(target_os = "macos"),
+        )?;
+        if std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+            ensure_private_runtime_dir(&root, current_euid())?;
+        }
+        root
+    };
     Ok(InstanceEndpoint { runtime_directory, namespace })
 }
 
+#[cfg(not(windows))]
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    unsafe { geteuid() }
+}
+
+#[cfg(not(windows))]
+fn ensure_private_runtime_dir(path: &std::path::Path, euid: u32) -> io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent()
+                && !parent.exists()
+            {
+                std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+            }
+            match std::fs::DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Instance directory must be owned by the current user",
+        ));
+    }
+    if meta.mode() & 0o077 != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        let recheck = std::fs::symlink_metadata(path)?;
+        if recheck.file_type().is_symlink() || !recheck.is_dir() || recheck.uid() != euid || recheck.mode() & 0o077 != 0
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Instance directory must have private (0700) permissions",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(any(not(windows), test))]
-fn runtime_root(runtime: Option<PathBuf>, home: Option<PathBuf>) -> io::Result<PathBuf> {
+fn runtime_root(
+    runtime: Option<PathBuf>,
+    home: Option<PathBuf>,
+    tmpdir: Option<PathBuf>,
+    uid: u32,
+    is_macos: bool,
+) -> io::Result<PathBuf> {
     // A malformed explicit runtime path must not select another user's profile.
-    let root = runtime.or(home).ok_or_else(|| io::Error::other("No private instance directory available"))?;
+    if let Some(root) = runtime {
+        if !root.is_absolute() {
+            return Err(io::Error::other("Instance directory must be absolute"));
+        }
+        return Ok(root);
+    }
+    let root = if is_macos {
+        home.map(|h| h.join("Library").join("Application Support").join("kwil"))
+            .ok_or_else(|| io::Error::other("No private instance directory available"))?
+    } else {
+        let base = match tmpdir {
+            Some(dir) => {
+                if !dir.is_absolute() {
+                    return Err(io::Error::other("Instance temporary directory must be absolute"));
+                }
+                dir
+            }
+            None => PathBuf::from("/tmp"),
+        };
+        base.join(format!("kwil-{uid}"))
+    };
     if !root.is_absolute() {
         return Err(io::Error::other("Instance directory must be absolute"));
     }
@@ -447,10 +531,19 @@ mod tests {
     #[test]
     fn instance_runtime_override_does_not_fall_back_when_malformed() {
         let home = std::env::temp_dir();
-        assert!(runtime_root(Some("relative".into()), Some(home.clone())).is_err());
-        assert!(runtime_root(Some(PathBuf::new()), Some(home.clone())).is_err());
-        assert_eq!(runtime_root(None, Some(home.clone())).unwrap(), home);
-        assert!(runtime_root(None, None).is_err());
+        let tmp = std::env::temp_dir().join("kwil-tmp");
+        assert!(runtime_root(Some("relative".into()), Some(home.clone()), None, 1000, false).is_err());
+        assert!(runtime_root(Some(PathBuf::new()), Some(home.clone()), None, 1000, false).is_err());
+        assert_eq!(
+            runtime_root(None, Some(home.clone()), Some(tmp.clone()), 1000, true).unwrap(),
+            home.join("Library").join("Application Support").join("kwil")
+        );
+        assert_eq!(
+            runtime_root(None, Some(home.clone()), Some(tmp.clone()), 1000, false).unwrap(),
+            tmp.join("kwil-1000")
+        );
+        assert!(runtime_root(None, Some(home.clone()), Some("relative".into()), 1000, false).is_err());
+        assert!(runtime_root(None, None, None, 1000, true).is_err());
     }
 
     #[test]

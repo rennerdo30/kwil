@@ -55,9 +55,25 @@
 ; Preserve Kwil's existing file-type cleanup. The command can refuse the
 ; elevated hosted-runner profile; retain the existing log-and-continue policy.
 !macro RD_BEFORE_UNINSTALL
-  nsExec::ExecToLog /TIMEOUT=10000 '"$INSTDIR\kwil.com" --unregister-file-types'
+  nsExec::ExecToLog /TIMEOUT=60000 '"$INSTDIR\kwil.com" --unregister-file-types'
   Pop $0
   DetailPrint "kwil --unregister-file-types: $0"
   Delete "$INSTDIR\.kwil-update-journal"
   Delete "$INSTDIR\.kwil-update.lock"
+  FindFirst $1 $2 "$INSTDIR\.kwil-stage-*"
+  kwil_clean_stage_loop:
+    StrCmp $2 "" kwil_clean_stage_done
+    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR\$2")i.r3'
+    ${If} $3 != -1
+      IntOp $4 $3 & 0x400
+      IntOp $5 $3 & 0x10
+      ${If} $4 == 0
+      ${AndIf} $5 != 0
+        RMDir /r "$INSTDIR\$2"
+      ${EndIf}
+    ${EndIf}
+    FindNext $1 $2
+    Goto kwil_clean_stage_loop
+  kwil_clean_stage_done:
+  FindClose $1
 !macroend

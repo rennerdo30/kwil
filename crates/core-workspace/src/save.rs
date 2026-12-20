@@ -406,15 +406,71 @@ fn save_error(path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), SaveErrorContext { path: path.to_owned(), operation: None, cause: error })
 }
 
+#[cfg(any(unix, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct OwnerPreserved {
+    uid: bool,
+    gid: bool,
+}
+
+#[cfg(any(unix, test))]
+fn apply_unix_owner_transfer(
+    current: (u32, u32),
+    original: (u32, u32),
+    mut chown_fn: impl FnMut(Option<u32>, Option<u32>) -> io::Result<()>,
+) -> io::Result<OwnerPreserved> {
+    if current == original {
+        return Ok(OwnerPreserved { uid: true, gid: true });
+    }
+    match chown_fn(Some(original.0), Some(original.1)) {
+        Ok(()) => Ok(OwnerPreserved { uid: true, gid: true }),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            // Unprivileged saves cannot transfer uid to another user (EPERM);
+            // still try preserving gid if the user belongs to that group.
+            let uid = current.0 == original.0;
+            let gid = if current.1 == original.1 {
+                true
+            } else {
+                match chown_fn(None, Some(original.1)) {
+                    Ok(()) => true,
+                    Err(ge) if ge.kind() == io::ErrorKind::PermissionDenied => false,
+                    Err(ge) => return Err(ge),
+                }
+            };
+            Ok(OwnerPreserved { uid, gid })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(unix, test))]
+fn effective_unix_mode(original_mode: u32, preserved: OwnerPreserved) -> u32 {
+    let mut mode = original_mode;
+    if !preserved.uid {
+        mode &= !0o4000;
+    }
+    if !preserved.gid {
+        mode &= !0o2000;
+    }
+    mode
+}
+
 #[cfg(unix)]
 fn preserve_metadata(_: &Path, temp: &Path, original: &fs::Metadata, _: &mut Vec<String>) -> io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, chown};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
     let current = fs::metadata(temp)?;
-    if (current.uid(), current.gid()) != (original.uid(), original.gid()) {
-        chown(temp, Some(original.uid()), Some(original.gid()))?;
+    let preserved =
+        apply_unix_owner_transfer((current.uid(), current.gid()), (original.uid(), original.gid()), |uid, gid| {
+            chown(temp, uid, gid)
+        })?;
+    // chown may clear setuid/setgid; set permissions afterwards, clearing
+    // setuid/setgid bits if their corresponding owner/group was not preserved.
+    if preserved.uid && preserved.gid {
+        fs::set_permissions(temp, original.permissions())
+    } else {
+        let mode = effective_unix_mode(original.mode() & 0o7777, preserved);
+        fs::set_permissions(temp, fs::Permissions::from_mode(mode))
     }
-    // chown may clear setuid/setgid; set permissions afterwards.
-    fs::set_permissions(temp, original.permissions())
 }
 #[cfg(unix)]
 fn replace(temp: &Path, destination: &Path, _: Option<&Path>) -> io::Result<()> {
@@ -958,6 +1014,34 @@ mod tests {
         save_snapshot(f.request(original, &b)).unwrap();
         let after = fs::metadata(&path).unwrap();
         assert_eq!((after.mode() & 0o7777, after.uid(), after.gid()), (0o640, before.uid(), before.gid()));
+    }
+
+    #[test]
+    fn unix_chown_permission_denied_continues_and_strips_special_bits() {
+        let mut calls = Vec::new();
+        let preserved = apply_unix_owner_transfer((1000, 1000), (0, 1001), |uid, gid| {
+            calls.push((uid, gid));
+            match (uid, gid) {
+                (Some(0), Some(1001)) => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                (None, Some(1001)) => Ok(()),
+                other => panic!("unexpected chown call: {other:?}"),
+            }
+        })
+        .unwrap();
+        assert_eq!(preserved, OwnerPreserved { uid: false, gid: true });
+        assert_eq!(calls, vec![(Some(0), Some(1001)), (None, Some(1001))]);
+        assert_eq!(effective_unix_mode(0o6750, preserved), 0o2750);
+
+        let preserved = apply_unix_owner_transfer((1000, 1000), (0, 0), |_, _| {
+            Err(io::Error::from(io::ErrorKind::PermissionDenied))
+        })
+        .unwrap();
+        assert_eq!(preserved, OwnerPreserved { uid: false, gid: false });
+        assert_eq!(effective_unix_mode(0o6640, preserved), 0o0640);
+
+        let err = apply_unix_owner_transfer((1000, 1000), (0, 0), |_, _| Err(io::Error::from(io::ErrorKind::Other)))
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
     }
 
     #[test]

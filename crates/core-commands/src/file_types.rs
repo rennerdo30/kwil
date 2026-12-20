@@ -152,6 +152,39 @@ pub const UNSAFE_REGISTRATION_EXTENSIONS: &[&str] = &[
     "mp4",
     "wav",
     "avi",
+    "chm",
+    "ocx",
+    "drv",
+    "pyd",
+    "so",
+    "dylib",
+    "appimage",
+    "flatpakref",
+    "jnlp",
+    "pyz",
+    "pyzw",
+    "webloc",
+    "inetloc",
+    "website",
+    "mobileconfig",
+    "pfx",
+    "p12",
+    "cer",
+    "crt",
+    "iso",
+    "img",
+    "vhd",
+    "vhdx",
+    "vsix",
+    "crx",
+    "xpi",
+    "apk",
+    "ipa",
+    "docm",
+    "xlsm",
+    "pptm",
+    "xbap",
+    "gadget",
 ];
 
 pub fn registration_allowed(extension: &str) -> bool {
@@ -215,7 +248,7 @@ entries! {
     Web, true => ["html", "css", "ts"];
     Web, false => ["htm", "xhtml", "scss", "sass", "less", "tsx", "vue", "svelte", "astro", "ejs", "erb", "hbs", "handlebars", "mustache", "pug", "liquid", "jinja", "jinja2", "j2", "twig", "jsp", "aspx", "razor", "cshtml"];
     Build, false => ["mk", "mak", "cmake", "ninja", "gradle", "sbt", "bazel", "bzl", "gyp", "pro", "props", "targets", "csproj", "fsproj", "vbproj", "vcxproj", "sln", "slnx", "nuspec", "wxs", "wxi", "dockerfile", "just"];
-    Scientific, false => ["ipynb", "stan", "typ", "lean", "agda", "coq", "vhdl", "vhd", "sv", "svh", "glsl", "vert", "frag", "hlsl", "wgsl"];
+    Scientific, false => ["ipynb", "stan", "typ", "lean", "agda", "coq", "vhdl", "sv", "svh", "glsl", "vert", "frag", "hlsl", "wgsl"];
 }
 
 pub fn catalog() -> &'static [CatalogEntry] {

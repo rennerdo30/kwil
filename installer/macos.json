@@ -31,7 +31,10 @@
         "LSItemContentTypes": [
           "public.plain-text",
           "public.source-code",
-          "public.data"
+          "public.text",
+          "public.json",
+          "public.xml",
+          "public.yaml"
         ]
       }
     ]

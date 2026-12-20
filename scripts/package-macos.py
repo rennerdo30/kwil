@@ -32,7 +32,7 @@ from xml.sax.saxutils import escape as xml_escape
 
 LOG = logging.getLogger("package-macos")
 VALID_FORMATS = ("app", "zip", "dmg", "pkg")
-FORBIDDEN_DYLIB_PREFIXES = ("/opt/homebrew/", "/usr/local/")
+FORBIDDEN_DYLIB_PREFIXES = ("/opt/homebrew/", "/usr/local/", "/opt/local/", "/nix/")
 
 
 def configure_logging(verbose: bool) -> None:
@@ -151,11 +151,20 @@ def resolve_binary_and_version(
 
 def verify_no_non_system_dylibs(binary: pathlib.Path) -> None:
     linked = subprocess.check_output(["otool", "-L", str(binary)], text=True)
-    bad = [
-        line.strip()
-        for line in linked.splitlines()[1:]
-        if any(prefix in line for prefix in FORBIDDEN_DYLIB_PREFIXES)
-    ]
+    frameworks_dir = binary.parent.parent / "Frameworks"
+    bad: list[str] = []
+    for line in linked.splitlines()[1:]:
+        entry = line.strip()
+        if not entry:
+            continue
+        if any(prefix in entry for prefix in FORBIDDEN_DYLIB_PREFIXES):
+            bad.append(entry)
+            continue
+        dylib_path = entry.split(" (", 1)[0].strip()
+        if dylib_path.startswith("@rpath/"):
+            rel = dylib_path[len("@rpath/") :]
+            if not (frameworks_dir / rel).exists():
+                bad.append(entry)
     if bad:
         joined = "\n  ".join(bad)
         raise SystemExit(
@@ -250,11 +259,13 @@ def write_licenses_and_notices(
         combined_path.write_text(sep.join(parts) + "\n", encoding="utf-8")
 
     about_tpl = lic_cfg.get("about_template")
+    notices_path: pathlib.Path | None = None
     if notices_override is not None:
         src_notices = notices_override.resolve()
         if not src_notices.is_file():
             raise SystemExit(f"Prebuilt notices file not found: {src_notices}")
-        shutil.copy2(src_notices, resources_dir / "THIRD-PARTY-NOTICES.txt")
+        notices_path = resources_dir / "THIRD-PARTY-NOTICES.txt"
+        shutil.copy2(src_notices, notices_path)
     elif about_tpl:
         notices_path = resources_dir / "THIRD-PARTY-NOTICES.txt"
         tpl_path = (root / about_tpl).resolve()
@@ -273,15 +284,20 @@ def write_licenses_and_notices(
                 f"This is a local package of {manifest['app_name']} {version}.\n",
                 encoding="utf-8",
             )
-        extra_notices = lic_cfg.get("extra_notices", [])
-        if extra_notices:
-            with notices_path.open("a", encoding="utf-8") as out:
-                for rel in extra_notices:
-                    extra_src = (root / rel).resolve()
-                    if not extra_src.is_file():
-                        raise SystemExit(f"Extra notices file not found: {extra_src}")
+
+    extra_notices = lic_cfg.get("extra_notices", [])
+    if notices_path is not None and extra_notices:
+        existing_text = notices_path.read_text(encoding="utf-8")
+        with notices_path.open("a", encoding="utf-8") as out:
+            for rel in extra_notices:
+                extra_src = (root / rel).resolve()
+                if not extra_src.is_file():
+                    raise SystemExit(f"Extra notices file not found: {extra_src}")
+                extra_text = extra_src.read_text(encoding="utf-8")
+                if extra_text.strip() and extra_text.strip() not in existing_text:
                     out.write("\n\n")
-                    out.write(extra_src.read_text(encoding="utf-8"))
+                    out.write(extra_text)
+                    existing_text += "\n\n" + extra_text
 
     return combined_path
 
@@ -412,12 +428,23 @@ def create_dmg(
         codesign(dmg_path, sign_identity)
 
 
+def host_architectures_for(arch: str) -> str:
+    if arch == "arm64":
+        return "arm64"
+    if arch in ("x64", "x86_64"):
+        return "x86_64"
+    if arch == "universal":
+        return "arm64,x86_64"
+    raise SystemExit(f"Unsupported architecture '{arch}' for macOS .pkg.")
+
+
 def create_pkg(
     app_dir: pathlib.Path,
     pkg_path: pathlib.Path,
     *,
     manifest: dict[str, Any],
     version: str,
+    arch: str,
     license_file: pathlib.Path | None,
     installer_identity: str | None,
     work_dir: pathlib.Path,
@@ -477,6 +504,7 @@ def create_pkg(
         shutil.copy2(license_file, pkg_resources / "LICENSE.txt")
         license_tag = '    <license file="LICENSE.txt" mime-type="text/plain"/>\n'
 
+    host_archs = host_architectures_for(arch)
     display_name = xml_escape(manifest.get("display_name", manifest["app_name"]))
     dist_xml = work_dir / "distribution.xml"
     dist_xml.write_text(
@@ -484,7 +512,7 @@ def create_pkg(
         '<installer-gui-script minSpecVersion="2">\n'
         f"    <title>{display_name} {xml_escape(version)}</title>\n"
         f"{license_tag}"
-        '    <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>\n'
+        f'    <options customize="never" require-scripts="false" hostArchitectures="{host_archs}"/>\n'
         f'    <domains enable_anywhere="false" enable_currentUserHome="{str(allow_user).lower()}" '
         f'enable_localSystem="{str(allow_system).lower()}"/>\n'
         '    <choices-outline>\n'
@@ -742,6 +770,10 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.notarize and sign_identity == "-":
             raise SystemExit("--notarize requires a Developer ID signing identity, not ad-hoc '-'.")
+        if args.notarize and "pkg" in formats and not args.installer_sign_identity:
+            raise SystemExit(
+                "--notarize with 'pkg' format requires --installer-sign-identity (Developer ID Installer)."
+            )
 
         if args.notarize and "zip" not in formats:
             # Notarize the app via a temporary zip first so the stapled ticket
@@ -802,6 +834,7 @@ def main(argv: list[str] | None = None) -> int:
                 pkg_path,
                 manifest=manifest,
                 version=version,
+                arch=arch,
                 license_file=license_file,
                 installer_identity=args.installer_sign_identity,
                 work_dir=work_dir,
