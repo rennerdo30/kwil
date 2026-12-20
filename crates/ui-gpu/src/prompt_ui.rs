@@ -38,9 +38,34 @@ pub(super) struct View {
     shown: Option<(Option<usize>, usize)>,
     /// Card-only repaint (hover, wheel).
     pub paint: Paint,
+    /// Byte offset of the caret within the path input, clamped to char boundaries.
+    pub cursor: Option<usize>,
+    last_len: usize,
 }
 
 impl View {
+    /// Caret byte offset for `text`, following appended/trimmed edits when not explicitly moved.
+    fn cursor_for(&mut self, text: &str) -> usize {
+        let len = text.len();
+        let cursor = match self.cursor {
+            Some(pos) if self.last_len == len && pos <= len && text.is_char_boundary(pos) => pos,
+            Some(pos) if pos < self.last_len && pos <= len && text.is_char_boundary(pos) => pos,
+            _ => len,
+        };
+        self.cursor = Some(cursor);
+        self.last_len = len;
+        cursor
+    }
+
+    #[cfg(test)]
+    fn set_cursor(&mut self, text: &str, pos: usize) {
+        let mut clamped = pos.min(text.len());
+        while clamped > 0 && !text.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
+        self.cursor = Some(clamped);
+        self.last_len = text.len();
+    }
     /// Pointer motion; true when the hovered target changed.
     fn track(&mut self, pointer: (usize, usize)) -> bool {
         let hover = self.area.filter(|a| a.contains(pointer)).and_then(|_| self.hits.at(pointer));
@@ -161,7 +186,7 @@ fn draw_card(
     let (area, visible) = layout(size, m, &s, listing)?;
     if view.generation != generation {
         // A new prompt starts at the top of its list.
-        (view.first, view.shown, view.hover) = (0, None, None);
+        (view.first, view.shown, view.hover, view.cursor, view.last_len) = (0, None, None, None, 0);
     }
     view.area = Some(area);
     view.generation = generation;
@@ -181,9 +206,11 @@ fn draw_card(
         | FilePromptKind::LineEnding
         | FilePromptKind::Reload
         | FilePromptKind::SaveConflict => {
+            let is_recent = kind == FilePromptKind::Recent;
             // Keyboard route, stated on the card: the typed number is the row.
             let (hint, color) = if !text.trim().is_empty() && chosen.is_none() {
-                (format!("No recent file {}", desktop::visible(text.trim(), 16)), c.error)
+                let prefix = if is_recent { "No recent file" } else { "No option" };
+                (format!("{prefix} {}", desktop::visible(text.trim(), 16)), c.error)
             } else {
                 ("Type a number or use ↑ ↓, then Enter".to_owned(), c.faint)
             };
@@ -191,7 +218,8 @@ fn draw_card(
                 Rect { x: pen + s.gap, y: inner.y, w: (inner.x + inner.w).saturating_sub(pen + s.gap), h: s.text };
             desktop::label_right(pixels, stride, font, hint_rect, &hint, color);
             if recent.is_empty() {
-                desktop::label(pixels, stride, font, Rect { y, h: s.text, ..inner }, "No recent files yet.", c.muted);
+                let empty = if is_recent { "No recent files yet." } else { "No options available." };
+                desktop::label(pixels, stride, font, Rect { y, h: s.text, ..inner }, empty, c.muted);
             }
             if view.shown != Some((chosen, visible)) {
                 if let Some(index) = chosen {
@@ -218,13 +246,28 @@ fn draw_card(
                 );
                 let number = Rect { x: r.x + s.pad, w: number_w, ..r };
                 desktop::label(pixels, stride, font, number, &(index + 1).to_string(), c.muted);
-                let name =
-                    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-                let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
                 let left = number.x + number.w;
-                let line = Rect { x: left, y: r.y + s.gap / 2, w: (r.x + r.w).saturating_sub(left + s.pad), h: s.text };
-                desktop::label(pixels, stride, font, line, &name, c.fg);
-                desktop::label(pixels, stride, font, Rect { y: line.y + s.text - s.gap / 4, ..line }, &folder, c.faint);
+                let text_w = (r.x + r.w).saturating_sub(left + s.pad);
+                if is_recent {
+                    let name = path
+                        .file_name()
+                        .map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+                    let folder = path.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                    let line = Rect { x: left, y: r.y + s.gap / 2, w: text_w, h: s.text };
+                    desktop::label(pixels, stride, font, line, &name, c.fg);
+                    desktop::label(
+                        pixels,
+                        stride,
+                        font,
+                        Rect { y: line.y + s.text - s.gap / 4, ..line },
+                        &folder,
+                        c.faint,
+                    );
+                } else {
+                    let label = path.as_os_str().to_string_lossy();
+                    let line = Rect { x: left, y: r.y, w: text_w, h: r.h };
+                    desktop::label(pixels, stride, font, line, &label, c.fg);
+                }
                 view.hits.push(r, target);
                 y += row_h;
             }
@@ -242,6 +285,7 @@ fn draw_card(
         _ => {
             let browse_w = if native_dialog { desktop::button_width(font, "Browse…", &s) + s.gap } else { 0 };
             let field = Rect { x: inner.x, y, w: inner.w.saturating_sub(browse_w), h: s.control };
+            let cursor = view.cursor_for(text);
             desktop::text_field(
                 pixels,
                 stride,
@@ -249,7 +293,7 @@ fn draw_card(
                 field,
                 Field {
                     text,
-                    cursor: text.len(),
+                    cursor,
                     placeholder: "Full path",
                     focused: true,
                     hovered: false,
@@ -282,24 +326,23 @@ fn draw_card(
     }
     let buttons = Rect { y: (area.y + area.h).saturating_sub(s.pad + s.control), h: s.control, ..inner };
     let mut x = buttons.x + buttons.w;
-    let primary = match kind {
-        // Enter opens the typed row; the button says so once there is one.
-        FilePromptKind::Recent => chosen.map(|_| "Open"),
-        FilePromptKind::Open => Some("Open"),
-        FilePromptKind::SaveAs | FilePromptKind::SaveUncompressedAs => Some("Save"),
-        FilePromptKind::Folder => Some("Open Folder"),
-        _ => chosen.map(|_| "Apply"),
+    let (primary_label, primary_enabled) = match kind {
+        FilePromptKind::Recent => ("Open", chosen.is_some()),
+        FilePromptKind::Open => ("Open", !text.trim().is_empty()),
+        FilePromptKind::SaveAs | FilePromptKind::SaveUncompressedAs => ("Save", !text.trim().is_empty()),
+        FilePromptKind::Folder => ("Open Folder", !text.trim().is_empty()),
+        _ => ("Apply", chosen.is_some()),
     };
-    if let Some(text) = primary {
-        let bw = desktop::button_width(font, text, &s);
-        x = x.saturating_sub(bw);
-        let r = Rect { x, w: bw, ..buttons };
+    let bw = desktop::button_width(font, primary_label, &s);
+    x = x.saturating_sub(bw);
+    let r = Rect { x, w: bw, ..buttons };
+    if primary_enabled {
         desktop::button(
             pixels,
             stride,
             font,
             r,
-            text,
+            primary_label,
             Style::Primary,
             view.hover == Some(Target::Submit),
             false,
@@ -307,8 +350,16 @@ fn draw_card(
             &s,
         );
         view.hits.push(r, Target::Submit);
-        x = x.saturating_sub(s.gap);
+    } else {
+        crate::canvas::Canvas::new(pixels, stride).round_rect(r, s.radius, c.border);
+        crate::canvas::Canvas::new(pixels, stride).round_rect(inset(r, s.hairline), s.fill_radius(s.radius), c.control);
+        let clip = desktop::button_clip(r, s.inner);
+        let fitted = font.fit(primary_label, clip.w);
+        let width = font.measure(&fitted, clip.w);
+        let baseline = font.baseline(r.y, r.h);
+        font.draw(pixels, stride, clip, clip.x + (clip.w - width) / 2, baseline, &fitted, c.disabled);
     }
+    x = x.saturating_sub(s.gap);
     let bw = desktop::button_width(font, "Cancel", &s);
     let r = Rect { x: x.saturating_sub(bw), w: bw, ..buttons };
     desktop::button(
@@ -558,5 +609,35 @@ mod tests {
         while view.wheel(false) {}
         view.paint.take();
         assert!(!view.wheel(false) && !view.paint.pending(), "the end of the list asks for nothing");
+    }
+
+    #[test]
+    fn cursor_tracking_clamps_to_utf8_boundaries_and_non_path_prompts_omit_recent_wording() {
+        let mut view = View::default();
+        assert_eq!(view.cursor_for("hello"), 5);
+        view.set_cursor("héllo", 2);
+        assert_eq!(view.cursor_for("héllo"), 1, "clamps mid-codepoint back to char boundary");
+        view.set_cursor("abc", 10);
+        assert_eq!(view.cursor_for("abc"), 3);
+        let Some(mut font) = font::UiFont::load(15.0) else { return };
+        let m = Metrics::new(1.0);
+        let size = (800, 600);
+        let mut pixels = vec![0u32; size.0 * size.1];
+        let choices = [Path::new("UTF-8"), Path::new("UTF-16 LE")];
+        draw_card(
+            FilePromptKind::Encoding,
+            1,
+            &choices,
+            "",
+            &mut pixels,
+            size,
+            &mut font,
+            &theme_ui::chrome(),
+            &m,
+            false,
+            &mut view,
+        )
+        .expect("encoding card fits");
+        assert!(!view.hits.iter().any(|(_, t)| *t == Target::Submit), "disabled Apply is not clickable");
     }
 }
