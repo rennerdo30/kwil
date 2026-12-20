@@ -11,6 +11,7 @@ pub(super) fn chrome() -> Arc<Theme> {
 struct HoverState {
     row: Option<usize>,
     last_selected: Option<usize>,
+    last_query: String,
     last_pointer: Option<(usize, usize)>,
 }
 
@@ -38,6 +39,7 @@ impl App {
         if !self.themes.command(command, self.settings_panel.as_mut()) {
             return false;
         }
+        HOVER.with(|state| *state.borrow_mut() = HoverState::default());
         self.close_language();
         self.close_search();
         if let Some(palette) = &mut self.palette {
@@ -62,6 +64,10 @@ impl App {
         self.apply(Damage { status: true, ..Default::default() });
     }
     pub(super) fn theme_pointer(&mut self, accept: bool) {
+        if !self.themes.is_open() {
+            HOVER.with(|state| *state.borrow_mut() = HoverState::default());
+            return;
+        }
         let row = self.theme_hits.iter().find_map(|(area, row)| area.contains(self.pointer).then_some(*row));
         if let Some(row) = row {
             if accept {
@@ -116,6 +122,7 @@ pub(super) fn draw(
 ) -> Option<Rect> {
     hits.clear();
     if !host.is_open() {
+        HOVER.with(|state| *state.borrow_mut() = HoverState::default());
         return None;
     }
     let c = desktop::Colors::new(&chrome());
@@ -163,8 +170,12 @@ pub(super) fn draw(
     let first = host.selected().saturating_sub(visible.saturating_sub(1));
     let hovered_row = HOVER.with(|state| {
         let mut state = state.borrow_mut();
-        if state.last_selected.is_some_and(|prev| prev != host.selected()) {
+        if state.last_query != host.query() || state.last_selected.is_some_and(|prev| prev != host.selected()) {
             state.row = None;
+        }
+        if state.last_query != host.query() {
+            state.last_query.clear();
+            state.last_query.push_str(host.query());
         }
         state.last_selected = Some(host.selected());
         state.row
@@ -279,7 +290,22 @@ mod tests {
             let mut hits = Vec::new();
             draw(&app.themes, &mut hits, &mut pixels, (800, 600), &mut font, &chrome::Metrics::new(1.0), (20, 110));
             assert_eq!(HOVER.with(|s| s.borrow().row), None, "keyboard nav clears hover");
+            // Hover row 0, then type a filter query -> draw must clear hover.
+            app.pointer = (20, 110);
+            app.theme_hits = vec![(Rect { x: 10, y: 100, w: 200, h: 32 }, 0)];
+            app.theme_pointer(false);
+            assert_eq!(HOVER.with(|s| s.borrow().row), Some(0));
+            app.palette_input(PaletteInput::Text("li"));
+            draw(&app.themes, &mut hits, &mut pixels, (800, 600), &mut font, &chrome::Metrics::new(1.0), (20, 110));
+            assert_eq!(HOVER.with(|s| s.borrow().row), None, "filter change clears hover");
         }
         app.palette_input(PaletteInput::Cancel);
+        if let Some(mut font) = font::UiFont::load(15.0) {
+            let mut pixels = vec![0u32; 800 * 600];
+            let mut hits = Vec::new();
+            HOVER.with(|s| s.borrow_mut().row = Some(2));
+            draw(&app.themes, &mut hits, &mut pixels, (800, 600), &mut font, &chrome::Metrics::new(1.0), (20, 110));
+            assert_eq!(HOVER.with(|s| s.borrow().row), None, "closed picker clears hover");
+        }
     }
 }

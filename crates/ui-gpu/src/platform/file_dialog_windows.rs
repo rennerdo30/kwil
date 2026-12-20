@@ -397,7 +397,9 @@ fn choose_inner(request: &Request, pump: &Pump) -> Result<Outcome, String> {
     let item = ComPtr(item);
     check("SHCreateItemFromParsingName(save folder)", hr)?;
     check("IFileDialog::SetFolder", unsafe { (vtable.set_folder)(dialog.0, item.0) })?;
-    if let Some(name) = &request.suggested_name {
+    if request.ticket.kind() != FilePromptKind::Open
+        && let Some(name) = &request.suggested_name
+    {
         let mut wide: Vec<u16> = name.encode_wide().take(MAX_PATH_UNITS).collect();
         if wide.len() == MAX_PATH_UNITS || wide.contains(&0) {
             return Err("suggested file name is invalid or too long".into());

@@ -1321,7 +1321,7 @@ impl App {
 
     fn finish_startup(&mut self, el: &ActiveEventLoop) {
         self.resize_surface();
-        let rows = self.text_rows();
+        let rows = self.content_rows();
         let d = self.view.set_rows(rows);
         self.apply(d);
         if !self.render() && self.force_exit() {
@@ -1425,6 +1425,11 @@ impl App {
 
     fn text_rows(&self) -> usize {
         self.body_area().height.saturating_sub(self.ui.bar) / self.ch()
+    }
+
+    fn content_rows(&self) -> usize {
+        let rows = self.text_rows();
+        if self.view.hex_active() { rows.saturating_sub(1) } else { rows }
     }
 
     /// Chrome comes from DPI metrics; only the text grid uses the editor font.
@@ -1623,14 +1628,15 @@ impl App {
         }
     }
     fn update_pointer_cursor(&self) {
+        let Some(gfx) = &self.gfx else {
+            return;
+        };
         let icon = self.pointer_cursor();
         if self.last_cursor.get() == Some(icon) {
             return;
         }
         self.last_cursor.set(Some(icon));
-        if let Some(gfx) = &self.gfx {
-            gfx.window.set_cursor(icon);
-        }
+        gfx.window.set_cursor(icon);
     }
     fn pointer_cursor(&self) -> winit::window::CursorIcon {
         use winit::window::CursorIcon;
@@ -1692,7 +1698,7 @@ impl App {
         if self.save_path.is_some() {
             return if self.prompt_view.hover.is_some() {
                 CursorIcon::Pointer
-            } else if self.prompt_view.area.is_some_and(|a| a.contains(pointer)) {
+            } else if self.prompt_view.input_rect.is_some_and(|a| a.contains(pointer)) {
                 CursorIcon::Text
             } else {
                 CursorIcon::Default
@@ -1851,7 +1857,7 @@ impl App {
         self.ui = chrome::Metrics::new(scale_factor);
         self.reload_ui_font();
         self.chrome_dirty = true;
-        let rows = self.text_rows();
+        let rows = self.content_rows();
         let damage = self.view.set_rows(rows);
         self.apply(Damage { full: true, status: true, ..Default::default() });
         self.apply(damage);
@@ -2574,7 +2580,7 @@ impl App {
             self.accessibility_dirty = true;
             self.size = size;
             self.resize_surface();
-            let rows = self.text_rows();
+            let rows = self.content_rows();
             let damage = self.view.set_rows(rows);
             queue_damage(&mut self.pending, damage, rows, self.font.as_mut());
             self.pending.full = true;
@@ -2607,11 +2613,12 @@ impl App {
         let projection_body_dirty = self.logs.body_paint.pending();
         self.take_overlay_paint();
         let rows = self.text_rows();
-        if rows != self.view.rows() {
+        let view_rows = self.content_rows();
+        if view_rows != self.view.rows() {
             self.accessibility_dirty = true;
             self.drag = None;
             self.selecting = false;
-            let damage = self.view.set_rows(rows);
+            let damage = self.view.set_rows(view_rows);
             queue_damage(&mut self.pending, damage, rows, self.font.as_mut());
             self.pending.full = true;
         }
@@ -2808,10 +2815,10 @@ impl App {
             p.status = true;
             damage.push(Rect { x: 0, y: 0, w, h });
         } else {
-            if let Some((source, target)) = geometry.scroll_copy(p.scroll) {
-                let dy = p.scroll.unsigned_abs() as usize * ch;
-                let keep = source.height;
-                let (from, to) = if p.scroll > 0 { (dy, 0) } else { (0, dy) };
+            if let Some((source, target)) = geometry.scroll_copy(p.scroll)
+                && let Some((source, target, from, to, keep)) =
+                    adjust_scroll_copy_for_hex(source, target, p.scroll, ch, hex_active)
+            {
                 body_pixels.copy_within(from * bw..(from + keep) * bw, to * bw);
                 let moved = Rect { x: 0, y: to, w: bw, h: keep };
                 tabs::composite(body_pixels, bw, pixels, w, body, moved);
@@ -2878,8 +2885,10 @@ impl App {
             if p.full {
                 tabs::composite(body_pixels, bw, pixels, w, body, Rect { x: 0, y: 0, w: bw, h: bh });
             } else {
-                for row in p.rows.iter().copied().chain(document_rows()).filter(|&r| r < rows) {
-                    let area = Rect { x: 0, y: row * ch, w: bw, h: ch };
+                // Row 0 in body_pixels is the fixed hex header; data row r lives at (r + 1) * ch.
+                let hex_data_rows = rows.saturating_sub(1);
+                for row in p.rows.iter().copied().chain(document_rows()).filter(|&r| r < hex_data_rows) {
+                    let area = hex_data_row_rect(row, bw, ch);
                     tabs::composite(body_pixels, bw, pixels, w, body, area);
                     damage.push(tabs::translated(area, body));
                 }
@@ -3225,6 +3234,7 @@ impl App {
             && gpu_active
             && let Some(gpu) = &mut self.gpu
         {
+            let present_body = hex_scroll_body(tabs::rect(geometry.text), ch, hex_active);
             #[cfg(windows)]
             let presented = {
                 if gfx.gpu_canvas.is_none() {
@@ -3243,22 +3253,13 @@ impl App {
                             damage.clear();
                             damage.push(Rect { x: 0, y: 0, w, h });
                         }
-                        gpu.present(
-                            hwnd,
-                            pixels,
-                            (w, h),
-                            &damage,
-                            if reveal { 0 } else { p.scroll },
-                            ch,
-                            tabs::rect(geometry.text),
-                        )
+                        gpu.present(hwnd, pixels, (w, h), &damage, if reveal { 0 } else { p.scroll }, ch, present_body)
                     }
                     None => gpu::Presented::Failed("GPU child surface unavailable".into()),
                 }
             };
             #[cfg(not(windows))]
-            let presented =
-                gpu.present(gfx.window.clone(), pixels, (w, h), &damage, p.scroll, ch, tabs::rect(geometry.text));
+            let presented = gpu.present(gfx.window.clone(), pixels, (w, h), &damage, p.scroll, ch, present_body);
             match presented {
                 gpu::Presented::Yes => {
                     gfx.cpu_target_synced = false;
@@ -4453,7 +4454,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.drag = None;
                     self.selecting = false;
                     self.chrome_dirty = true;
-                    let rows = self.text_rows();
+                    let rows = self.content_rows();
                     let damage = self.view.set_rows(rows);
                     self.apply(damage);
                     self.keep_caret_visible();
@@ -4496,7 +4497,7 @@ impl ApplicationHandler<UserEvent> for App {
                 });
                 self.font = Some(*font);
                 self.chrome_dirty = true;
-                let rows = self.text_rows();
+                let rows = self.content_rows();
                 let damage = self.view.set_rows(rows);
                 self.keep_caret_visible();
                 damage
@@ -4827,19 +4828,29 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.drag.is_none() && !self.selecting && !self.settings_open() && !self.palette_open() {
                     self.update_hover();
                 }
-                let next_compare_hover = (self.view.compare.open
-                    && self.body_area().contains(self.pointer.0, self.pointer.1))
-                .then(|| self.pointer.1.saturating_sub(self.body_area().y) / self.ch().max(1));
-                if next_compare_hover != self.compare_hover_row {
-                    let mut rows = Vec::new();
-                    if let Some(old) = self.compare_hover_row {
-                        rows.push(old);
+                let compare_covered = self.context.is_open()
+                    || self.menu.state.is_open()
+                    || self.logs.is_open()
+                    || self.settings_open()
+                    || self.palette_open()
+                    || self.save_path.is_some()
+                    || self.language_owns_input()
+                    || (self.search_panel.is_open() && self.search_area.is_some_and(|a| a.contains(self.pointer)));
+                if !compare_covered {
+                    let next_compare_hover = (self.view.compare.open
+                        && self.body_area().contains(self.pointer.0, self.pointer.1))
+                    .then(|| self.pointer.1.saturating_sub(self.body_area().y) / self.ch().max(1));
+                    if next_compare_hover != self.compare_hover_row {
+                        let mut rows = Vec::new();
+                        if let Some(old) = self.compare_hover_row {
+                            rows.push(old);
+                        }
+                        if let Some(new) = next_compare_hover {
+                            rows.push(new);
+                        }
+                        self.compare_hover_row = next_compare_hover;
+                        self.apply(Damage { rows, ..Default::default() });
                     }
-                    if let Some(new) = next_compare_hover {
-                        rows.push(new);
-                    }
-                    self.compare_hover_row = next_compare_hover;
-                    self.apply(Damage { rows, ..Default::default() });
                 }
                 if let Some(drag) = self.drag {
                     let body = self.body_area();
@@ -5211,32 +5222,20 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::LineDelta(_, y) => (Some(f64::from(y)), None),
                     MouseScrollDelta::PixelDelta(point) => (None, Some(point.y)),
                 };
-                let overlay_active = self.save_path.is_some()
-                    || self.context.is_open()
-                    || self.menu.state.is_open()
-                    || self.logs.is_open()
-                    || self.settings_open()
-                    || (self.search_panel.is_open() && self.search_area.is_some_and(|a| a.contains(self.pointer)))
-                    || self.palette_open();
-                if overlay_active {
+                let search_hit =
+                    self.search_panel.is_open() && self.search_area.is_some_and(|a| a.contains(self.pointer));
+                let kind = overlay_wheel_kind(
+                    self.save_path.is_some(),
+                    self.context.is_open(),
+                    self.menu.state.is_open(),
+                    self.logs.is_open(),
+                    self.settings_open(),
+                    search_hit,
+                    self.palette_open(),
+                );
+                if let Some(kind) = kind {
                     self.wheel.clear();
                     self.menu.alt_tap = false;
-                    let kind = if self.context.is_open() {
-                        1
-                    } else if self.menu.state.is_open() {
-                        2
-                    } else if self.logs.is_open() {
-                        3
-                    } else if self.settings_open() {
-                        4
-                    } else if self.search_panel.is_open() && self.search_area.is_some_and(|a| a.contains(self.pointer))
-                    {
-                        5
-                    } else if self.palette_open() {
-                        6
-                    } else {
-                        7
-                    };
                     let steps = self.overlay_wheel.take_vertical(
                         [200, kind, self.ch() as u64, self.ui.row as u64, 0],
                         line_y,
@@ -5244,6 +5243,13 @@ impl ApplicationHandler<UserEvent> for App {
                         self.ui.row.max(1) as f64,
                         if kind == 6 { 1.0 } else { 3.0 },
                     );
+                    // A file prompt card is modal: handle it before any panel behind it.
+                    if self.save_path.is_some() {
+                        if steps != 0 {
+                            self.prompt_wheel(steps < 0);
+                        }
+                        return;
+                    }
                     if self.context.is_open() {
                         let _ = self.context_wheel(steps);
                         return;
@@ -5262,7 +5268,7 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         return;
                     }
-                    if self.search_panel.is_open() && self.search_area.is_some_and(|a| a.contains(self.pointer)) {
+                    if search_hit {
                         if self.search_panel.mode() == kwil_view_model::search_panel::SearchMode::Files && steps != 0 {
                             let input = if steps < 0 {
                                 kwil_view_model::search_panel::SearchInput::RowPrevious
@@ -5284,13 +5290,6 @@ impl ApplicationHandler<UserEvent> for App {
                                     kwil_view_model::palette_session::PaletteInput::Next
                                 });
                             }
-                        }
-                        return;
-                    }
-                    // A file prompt card is modal: the wheel scrolls its list, not the text.
-                    if self.save_path.is_some() {
-                        if steps != 0 {
-                            self.prompt_wheel(steps < 0);
                         }
                         return;
                     }
@@ -5525,7 +5524,7 @@ impl App {
     fn save_path_move_cursor(&mut self, key: &Key) {
         use unicode_segmentation::UnicodeSegmentation;
         let Some(text) = self.save_path.as_deref() else { return };
-        let cur = self.prompt_view.cursor.unwrap_or(text.len()).min(text.len());
+        let cur = clamp_char_boundary(text, self.prompt_view.cursor.unwrap_or(text.len()));
         let next = match key {
             Key::Named(NamedKey::Home) => 0,
             Key::Named(NamedKey::End) => text.len(),
@@ -5538,11 +5537,7 @@ impl App {
     fn save_path_delete(&mut self, forward: bool) {
         use unicode_segmentation::UnicodeSegmentation;
         let Some(text) = self.save_path.as_mut() else { return };
-        let cur = self.prompt_view.cursor.unwrap_or(text.len()).min(text.len());
-        let mut cur = cur;
-        while cur > 0 && !text.is_char_boundary(cur) {
-            cur -= 1;
-        }
+        let cur = clamp_char_boundary(text, self.prompt_view.cursor.unwrap_or(text.len()));
         if forward {
             if let Some(g) = text[cur..].graphemes(true).next() {
                 let end = cur + g.len();
@@ -5556,10 +5551,7 @@ impl App {
     }
     fn save_path_insert(&mut self, insert: &str) {
         let Some(text) = self.save_path.as_mut() else { return };
-        let mut cur = self.prompt_view.cursor.unwrap_or(text.len()).min(text.len());
-        while cur > 0 && !text.is_char_boundary(cur) {
-            cur -= 1;
-        }
+        let cur = clamp_char_boundary(text, self.prompt_view.cursor.unwrap_or(text.len()));
         text.insert_str(cur, insert);
         self.prompt_view.set_cursor(text, cur + insert.len());
     }
@@ -5651,5 +5643,131 @@ mod input_ux_tests {
         app.save_path_move_cursor(&Key::Named(NamedKey::End));
         app.save_path_delete(false);
         assert_eq!(app.save_path.as_deref(), Some("a_é.tx"));
+    }
+
+    #[test]
+    fn save_path_move_cursor_clamps_mid_codepoint_without_panicking() {
+        let (mut app, _rx) = search_ui::host_dispatch_tests::host("x");
+        app.save_path = Some("héllo".into());
+        app.prompt_view.cursor = Some(2); // inside 2-byte 'é' (bytes 1..3)
+        app.save_path_move_cursor(&Key::Named(NamedKey::ArrowRight));
+        assert_eq!(app.prompt_view.cursor, Some(3));
+        app.prompt_view.cursor = Some(2);
+        app.save_path_move_cursor(&Key::Named(NamedKey::ArrowLeft));
+        assert_eq!(app.prompt_view.cursor, Some(0));
+    }
+
+    #[test]
+    fn hex_scroll_copy_and_partial_composite_exclude_fixed_header() {
+        let source = kwil_view_model::TabArea { x: 0, y: 80, width: 400, height: 180 };
+        let target = kwil_view_model::TabArea { x: 0, y: 60, width: 400, height: 180 };
+        let (s, t, from, to, keep) = adjust_scroll_copy_for_hex(source, target, 1, 20, true).unwrap();
+        assert_eq!((s.y, t.y, s.height, t.height, from, to, keep), (100, 80, 160, 160, 40, 20, 160));
+        let source_up = kwil_view_model::TabArea { x: 0, y: 60, width: 400, height: 180 };
+        let target_up = kwil_view_model::TabArea { x: 0, y: 80, width: 400, height: 180 };
+        let (s, t, from, to, keep) = adjust_scroll_copy_for_hex(source_up, target_up, -1, 20, true).unwrap();
+        assert_eq!((s.y, t.y, s.height, t.height, from, to, keep), (80, 100, 160, 160, 20, 40, 160));
+        let single = kwil_view_model::TabArea { x: 0, y: 80, width: 400, height: 20 };
+        assert!(adjust_scroll_copy_for_hex(single, target, 9, 20, true).is_none());
+        assert_eq!(hex_data_row_rect(0, 400, 20), Rect { x: 0, y: 20, w: 400, h: 20 });
+        assert_eq!(
+            hex_scroll_body(Rect { x: 0, y: 60, w: 400, h: 200 }, 20, true),
+            Rect { x: 0, y: 80, w: 400, h: 180 }
+        );
+    }
+
+    #[test]
+    fn overlay_wheel_priority_prefers_modal_save_path_over_background_panels() {
+        assert_eq!(overlay_wheel_kind(true, true, true, true, true, true, true), Some(7));
+        assert_eq!(overlay_wheel_kind(false, false, false, true, false, false, true), Some(3));
+        assert_eq!(overlay_wheel_kind(false, false, false, false, false, false, false), None);
+    }
+
+    #[test]
+    fn pointer_cursor_uses_input_rect_for_prompt_and_skips_cache_without_gfx() {
+        use winit::window::CursorIcon;
+        let (mut app, _rx) = search_ui::host_dispatch_tests::host("x");
+        app.last_cursor.set(None);
+        app.update_pointer_cursor();
+        assert_eq!(app.last_cursor.get(), None, "must not cache cursor when gfx is absent");
+        app.save_path = Some("file.txt".into());
+        app.prompt_view.area = Some(Rect { x: 100, y: 100, w: 300, h: 200 });
+        app.prompt_view.input_rect = Some(Rect { x: 120, y: 140, w: 200, h: 30 });
+        app.pointer = (110, 110); // card padding, outside input rect
+        assert_eq!(app.pointer_cursor(), CursorIcon::Default);
+        app.pointer = (130, 150); // inside actual input rect
+        assert_eq!(app.pointer_cursor(), CursorIcon::Text);
+    }
+}
+
+fn clamp_char_boundary(text: &str, pos: usize) -> usize {
+    let mut cur = pos.min(text.len());
+    while cur > 0 && !text.is_char_boundary(cur) {
+        cur -= 1;
+    }
+    cur
+}
+
+fn hex_data_row_rect(row: usize, width: usize, ch: usize) -> Rect {
+    Rect { x: 0, y: (row + 1) * ch, w: width, h: ch }
+}
+
+fn hex_scroll_body(body: Rect, ch: usize, hex_active: bool) -> Rect {
+    if hex_active {
+        let header = ch.min(body.h);
+        Rect { y: body.y + header, h: body.h - header, ..body }
+    } else {
+        body
+    }
+}
+
+fn adjust_scroll_copy_for_hex(
+    mut source: kwil_view_model::TabArea,
+    mut target: kwil_view_model::TabArea,
+    scroll: i64,
+    ch: usize,
+    hex_active: bool,
+) -> Option<(kwil_view_model::TabArea, kwil_view_model::TabArea, usize, usize, usize)> {
+    let dy = scroll.unsigned_abs() as usize * ch;
+    let header = if hex_active { ch } else { 0 };
+    let keep = source.height.checked_sub(header)?;
+    if keep == 0 {
+        return None;
+    }
+    if hex_active {
+        source.y += header;
+        target.y += header;
+        source.height = keep;
+        target.height = keep;
+    }
+    let (from, to) = if scroll > 0 { (header + dy, header) } else { (header, header + dy) };
+    Some((source, target, from, to, keep))
+}
+
+fn overlay_wheel_kind(
+    save_path: bool,
+    context: bool,
+    menu: bool,
+    logs: bool,
+    settings: bool,
+    search_hit: bool,
+    palette: bool,
+) -> Option<u64> {
+    if save_path {
+        Some(7)
+    } else if context {
+        Some(1)
+    } else if menu {
+        Some(2)
+    } else if logs {
+        Some(3)
+    } else if settings {
+        Some(4)
+    } else if search_hit {
+        Some(5)
+    } else if palette {
+        Some(6)
+    } else {
+        None
     }
 }
