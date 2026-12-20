@@ -280,7 +280,7 @@ impl Default for SearchPanel {
             request_key: None,
             paint_key: None,
             paint_hits: Vec::new(),
-            paint_hits_order: Some(HitOrder::NonOverlapping),
+            paint_hits_order: None,
             result_rows: Vec::new(),
             file_first: 0,
             files_seen: 0,
@@ -1965,6 +1965,7 @@ mod tests {
             ],
             ..Default::default()
         };
+        assert_eq!(panel.paint_hits_order, None, "Default must not assume NonOverlapping");
         assert_eq!(panel.highlight_columns(&view, 0, 20), vec![0..4, 4..6, 7..8]);
         assert_eq!(panel.highlight_columns(&view, 1, 20), vec![0..1, 1..2]);
         // Overlapping sorted hits also work identically.

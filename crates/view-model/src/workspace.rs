@@ -1497,12 +1497,18 @@ impl Workspace {
         self.pump_pending_editor_jobs();
     }
 
+    fn has_unobserved_editor(&self) -> bool {
+        self.views.iter().any(|(id, v)| {
+            v.editor().is_some() && !self.hex.loans.contains_key(id) && !self.files.observed.contains_key(id)
+        })
+    }
+
     /// Cheap metadata snapshot. Coalesce writes while one worker write is active.
     pub fn checkpoint_session(&mut self) {
         if self.hex.disposing {
             return;
         }
-        if self.files.storage_ready && self.files.worker.is_some() && self.files.observed.len() < self.views.len() {
+        if self.files.storage_ready && self.files.worker.is_some() && self.has_unobserved_editor() {
             self.install_journal_observers();
         }
         let tabs_changed = self.sync_all_changed();
@@ -4957,6 +4963,16 @@ mod tests {
         assert!(workspace.files.persist_pending);
         assert!(workspace.files.persist_timer);
         assert_eq!(workspace.files.queue.len(), 1);
+
+        // Even if observed retains a closed tab so observed.len() >= views.len(),
+        // a newly opened unobserved tab must still trigger observer installation.
+        workspace.files.observed.clear();
+        workspace.files.observed.insert(DocumentId(u64::MAX - 1), (0, 1));
+        assert!(workspace.files.observed.len() >= workspace.views.len());
+        assert!(workspace.has_unobserved_editor());
+        let active = workspace.active_id();
+        workspace.files.observed.insert(active, (0, 2));
+        assert!(!workspace.has_unobserved_editor());
     }
 
     #[test]
