@@ -402,6 +402,7 @@ fn run_app(console_launcher: bool) -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        instance::allow_foreground(child.id());
         let result = instance::wait_on_started_primary(endpoint, &requests, || {
             child.try_wait().ok().flatten().map(|status| format!("Kwil exited with {status} before it started"))
         });
