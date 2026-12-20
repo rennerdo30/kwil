@@ -91,16 +91,40 @@ fn place_cursive(
     (glyphs, scale)
 }
 
+const FALLBACK_CACHE_LIMIT: usize = 4096;
+const FALLBACK_EVICT_BATCH: usize = FALLBACK_CACHE_LIMIT / 4;
+
 /// Includes negative results; a missing glyph must not rescan the font database
 /// on every repaint. Bounded independently of document length.
 #[derive(Default)]
-pub(crate) struct FallbackCache(HashMap<String, Option<fontdb::ID>>);
+pub(crate) struct FallbackCache {
+    entries: HashMap<String, (u64, Option<fontdb::ID>)>,
+    clock: u64,
+}
 impl FallbackCache {
     fn resolve(&mut self, cluster: &str, lookup: impl FnOnce() -> Option<fontdb::ID>) -> Option<fontdb::ID> {
-        if self.0.len() >= 4096 {
-            self.0.clear();
+        if let Some((stamp, id)) = self.entries.get_mut(cluster) {
+            self.clock = self.clock.wrapping_add(1);
+            *stamp = self.clock;
+            return *id;
         }
-        *self.0.entry(cluster.to_owned()).or_insert_with(lookup)
+        if self.entries.len() >= FALLBACK_CACHE_LIMIT {
+            let mut order: Vec<(u64, String)> =
+                self.entries.iter().map(|(k, (stamp, _))| (*stamp, k.clone())).collect();
+            let remove = FALLBACK_EVICT_BATCH.min(order.len());
+            if remove > 0 {
+                if remove < order.len() {
+                    order.select_nth_unstable_by_key(remove - 1, |&(stamp, _)| stamp);
+                }
+                for (_, key) in order.into_iter().take(remove) {
+                    self.entries.remove(&key);
+                }
+            }
+        }
+        let id = lookup();
+        self.clock = self.clock.wrapping_add(1);
+        self.entries.insert(cluster.to_owned(), (self.clock, id));
+        id
     }
 }
 
@@ -419,5 +443,22 @@ mod tests {
             );
         }
         assert_eq!(count.get(), 2);
+    }
+    #[test]
+    fn fallback_cache_evicts_lru_partially_instead_of_clearing() {
+        let mut cache = FallbackCache::default();
+        let id = fontdb::ID::dummy();
+        for i in 0..FALLBACK_CACHE_LIMIT {
+            let key = format!("g{i}");
+            assert_eq!(cache.resolve(&key, || Some(id)), Some(id));
+        }
+        // Touch g0 so it stays hotter than g1..
+        assert_eq!(cache.resolve("g0", || panic!("g0 must stay cached")), Some(id));
+        assert_eq!(cache.resolve("new", || Some(id)), Some(id));
+        assert!(cache.entries.len() <= FALLBACK_CACHE_LIMIT);
+        assert!(cache.entries.len() > FALLBACK_CACHE_LIMIT / 2, "must not clear entire cache");
+        assert!(cache.entries.contains_key("g0"), "hot entry survives LRU eviction");
+        assert!(!cache.entries.contains_key("g1"), "oldest entry is evicted");
+        assert!(cache.entries.contains_key("new"));
     }
 }

@@ -21,6 +21,39 @@ const CANDIDATES: &[(&str, u32, &str)] = &[
 
 const CODE_LIGATURES: [&[u8; 2]; 9] = [b"->", b"=>", b"==", b"!=", b"<=", b">=", b"::", b"&&", b"||"];
 
+const fn build_ligature_luts() -> ([u16; 256], [u16; 256]) {
+    let mut first = [0u16; 256];
+    let mut second = [0u16; 256];
+    let mut i = 0;
+    while i < CODE_LIGATURES.len() {
+        let bit = 1u16 << i;
+        first[CODE_LIGATURES[i][0] as usize] |= bit;
+        second[CODE_LIGATURES[i][1] as usize] |= bit;
+        i += 1;
+    }
+    (first, second)
+}
+
+const LIGATURE_FIRST_LUT: [u16; 256] = build_ligature_luts().0;
+const LIGATURE_SECOND_LUT: [u16; 256] = build_ligature_luts().1;
+
+const ASCII_TILE_LIMIT: usize = 4096;
+const UNICODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+fn evict_oldest_entries<K: Clone + Eq + std::hash::Hash, V>(map: &mut HashMap<K, (u64, V)>, remove_count: usize) {
+    if remove_count == 0 || map.is_empty() {
+        return;
+    }
+    let count = remove_count.min(map.len());
+    let mut order: Vec<(u64, K)> = map.iter().map(|(k, (stamp, _))| (*stamp, k.clone())).collect();
+    if count < order.len() {
+        order.select_nth_unstable_by_key(count - 1, |&(stamp, _)| stamp);
+    }
+    for (_, key) in order.into_iter().take(count) {
+        map.remove(&key);
+    }
+}
+
 fn shape_code_pair(
     context: &mut swash::shape::ShapeContext,
     font: swash::FontRef<'_>,
@@ -89,10 +122,12 @@ pub struct Font {
     family: String,
     glyphs: Vec<UiGlyph>,
     baseline: i32,
-    tiles: HashMap<(u8, u32, u32), Vec<u32>>,
+    tiles: HashMap<(u8, u32, u32), (u64, Vec<u32>)>,
+    tile_clock: u64,
     pub px: f32,
     pub generation: u64,
-    unicode: HashMap<TileKey, Vec<u32>>,
+    unicode: HashMap<TileKey, (u64, Vec<u32>)>,
+    unicode_clock: u64,
     waiting: HashMap<TileKey, Vec<usize>>,
     sender: Option<std::sync::mpsc::SyncSender<TileKey>>,
     unicode_bytes: usize,
@@ -165,9 +200,11 @@ impl Font {
             glyphs,
             baseline: lm.ascent.ceil() as i32 + 1,
             tiles: HashMap::new(),
+            tile_clock: 0,
             px,
             generation: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             unicode: HashMap::new(),
+            unicode_clock: 0,
             waiting: HashMap::new(),
             sender: None,
             unicode_bytes: 0,
@@ -186,15 +223,18 @@ impl Font {
     }
 
     pub fn shapes_ligatures(&self, text: &[u8]) -> bool {
-        if !self.ligatures || self.ligature_mask == 0 || text.len() < 2 {
+        let mask = self.ligature_mask;
+        if !self.ligatures || mask == 0 || text.len() < 2 {
             return false;
         }
-        text.windows(2).any(|pair| {
-            CODE_LIGATURES
-                .iter()
-                .enumerate()
-                .any(|(i, target)| (self.ligature_mask & 1u16.wrapping_shl(i as u32)) != 0 && pair == *target)
-        })
+        let mut prev = LIGATURE_FIRST_LUT[text[0] as usize] & mask;
+        for &byte in &text[1..] {
+            if prev != 0 && (prev & LIGATURE_SECOND_LUT[byte as usize]) != 0 {
+                return true;
+            }
+            prev = LIGATURE_FIRST_LUT[byte as usize] & mask;
+        }
+        false
     }
 
     pub fn enable_unicode(&mut self, _family: String, ready: impl Fn(Tile, u64) + Send + 'static) {
@@ -250,55 +290,91 @@ impl Font {
     pub fn unicode_enabled(&self) -> bool {
         self.sender.is_some()
     }
+    fn evict_unicode_to_bytes(&mut self, target_bytes: usize) {
+        if self.unicode_bytes <= target_bytes || self.unicode.is_empty() {
+            return;
+        }
+        let mut order: Vec<(u64, TileKey)> = self.unicode.iter().map(|(k, (stamp, _))| (*stamp, k.clone())).collect();
+        order.sort_unstable_by_key(|&(stamp, _)| stamp);
+        for (_, key) in order {
+            if self.unicode_bytes <= target_bytes {
+                break;
+            }
+            if let Some((_, pixels)) = self.unicode.remove(&key) {
+                self.unicode_bytes = self.unicode_bytes.saturating_sub(pixels.len() * 4);
+            }
+        }
+    }
+
     pub fn accept(&mut self, tile: Tile) -> Vec<usize> {
         let mut rows = self.waiting.remove(&tile.key).unwrap_or_default();
         rows.extend(self.retry_rows.drain());
         let bytes = tile.pixels.len() * 4;
-        if self.unicode_bytes + bytes > 8 * 1024 * 1024 {
-            self.unicode.clear();
-            self.unicode_bytes = 0;
+        if let Some((_, old)) = self.unicode.remove(&tile.key) {
+            self.unicode_bytes = self.unicode_bytes.saturating_sub(old.len() * 4);
         }
+        if bytes > UNICODE_CACHE_BYTES {
+            return rows;
+        }
+        if self.unicode_bytes + bytes > UNICODE_CACHE_BYTES {
+            let target = (UNICODE_CACHE_BYTES * 3 / 4).min(UNICODE_CACHE_BYTES - bytes);
+            self.evict_unicode_to_bytes(target);
+        }
+        self.unicode_clock = self.unicode_clock.wrapping_add(1);
         self.unicode_bytes += bytes;
-        self.unicode.insert(tile.key, tile.pixels);
+        self.unicode.insert(tile.key, (self.unicode_clock, tile.pixels));
         rows
     }
     pub fn unicode_tile(&mut self, key: TileKey, y: usize) -> Option<&[u32]> {
-        if !self.unicode.contains_key(&key) {
-            if let Some(rows) = self.waiting.get_mut(&key) {
-                if !rows.contains(&y) {
-                    rows.push(y);
-                }
-            } else if let Some(tx) = &self.sender {
-                if tx.try_send(key.clone()).is_ok() {
-                    self.waiting.insert(key.clone(), vec![y]);
-                } else {
-                    self.retry_rows.insert(y);
-                }
+        if self.unicode.contains_key(&key) {
+            self.unicode_clock = self.unicode_clock.wrapping_add(1);
+            let entry = self.unicode.get_mut(&key).unwrap();
+            entry.0 = self.unicode_clock;
+            return Some(entry.1.as_slice());
+        }
+        if let Some(rows) = self.waiting.get_mut(&key) {
+            if !rows.contains(&y) {
+                rows.push(y);
+            }
+        } else if let Some(tx) = &self.sender {
+            if tx.try_send(key.clone()).is_ok() {
+                self.waiting.insert(key, vec![y]);
+            } else {
+                self.retry_rows.insert(y);
             }
         }
-        self.unicode.get(&key).map(Vec::as_slice)
+        None
     }
 
     pub fn tile(&mut self, c: u8, fg: u32, bg: u32) -> &[u32] {
         let c = if (32..127).contains(&c) { c } else { b'?' };
+        let key = (c, fg, bg);
+        if self.tiles.contains_key(&key) {
+            self.tile_clock = self.tile_clock.wrapping_add(1);
+            let entry = self.tiles.get_mut(&key).unwrap();
+            entry.0 = self.tile_clock;
+            return &entry.1;
+        }
+        if self.tiles.len() >= ASCII_TILE_LIMIT {
+            evict_oldest_entries(&mut self.tiles, ASCII_TILE_LIMIT / 4);
+        }
         let (cw, ch, baseline) = (self.cw, self.ch, self.baseline);
-        let glyphs = &self.glyphs;
-        self.tiles.entry((c, fg, bg)).or_insert_with(|| {
-            let mut t = vec![bg; cw * ch];
-            let glyph = &glyphs[(c - 32) as usize];
-            let top = baseline - glyph.top;
-            for gy in 0..glyph.height {
-                for gx in 0..glyph.width {
-                    let (x, y) = (glyph.left + gx as i32, top + gy as i32);
-                    if x >= 0 && y >= 0 && (x as usize) < cw && (y as usize) < ch {
-                        let pixel = gy * glyph.width + gx;
-                        let alpha = glyph.alpha[if glyph.color { pixel * 4 + 3 } else { pixel }];
-                        t[y as usize * cw + x as usize] = blend(bg, fg, alpha);
-                    }
+        let glyph = &self.glyphs[(c - 32) as usize];
+        let mut t = vec![bg; cw * ch];
+        let top = baseline - glyph.top;
+        for gy in 0..glyph.height {
+            for gx in 0..glyph.width {
+                let (x, y) = (glyph.left + gx as i32, top + gy as i32);
+                if x >= 0 && y >= 0 && (x as usize) < cw && (y as usize) < ch {
+                    let pixel = gy * glyph.width + gx;
+                    let alpha = glyph.alpha[if glyph.color { pixel * 4 + 3 } else { pixel }];
+                    t[y as usize * cw + x as usize] = blend(bg, fg, alpha);
                 }
             }
-            t
-        })
+        }
+        self.tile_clock = self.tile_clock.wrapping_add(1);
+        let clock = self.tile_clock;
+        &self.tiles.entry(key).or_insert((clock, t)).1
     }
 }
 
@@ -440,6 +516,9 @@ pub struct UiFont {
     pub descent: usize,
     cap: f32,
     glyphs: HashMap<char, UiGlyph>,
+    glyph_lru: HashMap<char, u64>,
+    glyph_clock: u64,
+    scaler: swash::scale::ScaleContext,
     /// Coverage bytes retained by `glyphs`.
     bytes: usize,
     /// Type-scale faces (`tok::DISPLAY`, `TITLE`, `SMALL`) and the same-DPI
@@ -515,6 +594,9 @@ impl UiFont {
             descent: metrics.descent.abs().ceil() as usize,
             cap: if metrics.cap_height > 0.0 { metrics.cap_height } else { metrics.ascent * 0.7 },
             glyphs: HashMap::new(),
+            glyph_lru: HashMap::new(),
+            glyph_clock: 0,
+            scaler: swash::scale::ScaleContext::new(),
             bytes: 0,
             heading: None,
             title: None,
@@ -622,6 +704,7 @@ impl UiFont {
         // Glyphs drawn as missing boxes are rasterized again from the new face.
         let charmap = self.face.font().charmap();
         self.glyphs.retain(|c, _| c.is_ascii() || charmap.map(*c) != 0);
+        self.glyph_lru.retain(|c, _| self.glyphs.contains_key(c));
         self.bytes = self.glyphs.values().map(|g| g.alpha.len()).sum();
     }
     pub(super) fn copy_fallback_from(&mut self, other: &Self) {
@@ -636,7 +719,7 @@ impl UiFont {
 
     fn prepare(&mut self, chars: impl Iterator<Item = char>) {
         let resident = self.glyphs.len();
-        let missing = admit(&mut self.glyphs, chars, UI_GLYPH_LIMIT, pinned);
+        let missing = admit_lru(&mut self.glyphs, &mut self.glyph_lru, chars, UI_GLYPH_LIMIT, pinned);
         if self.glyphs.len() != resident {
             // Admission evicted entries; account their bytes once.
             self.bytes = self.glyphs.values().map(|g| g.alpha.len()).sum();
@@ -644,7 +727,6 @@ impl UiFont {
         if missing.is_empty() {
             return;
         }
-        let mut context = swash::scale::ScaleContext::new();
         let primary = self.face.font();
         for c in missing {
             let mut font = primary;
@@ -669,7 +751,7 @@ impl UiFont {
                 }
             }
             let advance = font.glyph_metrics(&[]).scale(self.px).advance_width(id);
-            let mut scaler = context.builder(font).size(self.px).hint(true).build();
+            let mut scaler = self.scaler.builder(font).size(self.px).hint(true).build();
             let image = swash::scale::Render::new(&[
                 swash::scale::Source::ColorOutline(0),
                 swash::scale::Source::ColorBitmap(swash::scale::StrikeWith::BestFit),
@@ -706,21 +788,32 @@ impl UiFont {
                 glyph = UiGlyph { advance, ..Default::default() };
             }
             if self.bytes + glyph.alpha.len() > UI_GLYPH_BYTES && !pinned(c) {
-                self.glyphs.retain(|c, _| pinned(*c));
-                self.bytes = self.glyphs.values().map(|g| g.alpha.len()).sum();
+                let target = (UI_GLYPH_BYTES * 3 / 4).min(UI_GLYPH_BYTES.saturating_sub(glyph.alpha.len()));
+                evict_ui_glyphs_to_bytes(&mut self.glyphs, &mut self.glyph_lru, &mut self.bytes, target);
                 if self.bytes + glyph.alpha.len() > UI_GLYPH_BYTES {
                     // Refused: keep the advance so layout stays stable, draw nothing.
                     glyph = UiGlyph { advance, ..Default::default() };
                 }
             }
-            self.bytes += glyph.alpha.len();
-            self.glyphs.insert(c, glyph);
+            if let Some(old) = self.glyphs.insert(c, glyph) {
+                self.bytes = self.bytes.saturating_sub(old.alpha.len());
+            }
+            self.bytes += self.glyphs[&c].alpha.len();
+            if !pinned(c) {
+                self.glyph_clock = self.glyph_clock.wrapping_add(1);
+                self.glyph_lru.insert(c, self.glyph_clock);
+            }
         }
     }
 
     fn advance(&mut self, c: char) -> f32 {
         if !self.glyphs.contains_key(&c) {
             self.prepare(std::iter::once(c));
+        } else if !pinned(c)
+            && let Some(stamp) = self.glyph_lru.get_mut(&c)
+        {
+            self.glyph_clock = self.glyph_clock.wrapping_add(1);
+            *stamp = self.glyph_clock;
         }
         self.glyphs.get(&c).map_or(0.0, |glyph| glyph.advance)
     }
@@ -907,11 +1000,12 @@ impl UiFont {
 }
 
 /// Characters `required` still needs rasterized, never more than the cache can
-/// hold. When admitting would overflow it, unpinned entries are evicted first
-/// and the needed set is recomputed, so a cached glyph of this very text is
-/// rebuilt; whatever still does not fit is refused, never over-admitted.
-fn admit<V>(
+/// hold. When admitting would overflow it, the least-recently-used unpinned
+/// entries are evicted first (preserving pinned and hot glyphs); whatever still
+/// does not fit is refused, never over-admitted.
+fn admit_lru<V>(
     cache: &mut HashMap<char, V>,
+    lru: &mut HashMap<char, u64>,
     required: impl Iterator<Item = char>,
     limit: usize,
     pinned: impl Fn(char) -> bool,
@@ -926,10 +1020,66 @@ fn admit<V>(
     if first.is_empty() || cache.len() + first.len() <= limit {
         return first;
     }
-    cache.retain(|c, _| pinned(*c));
+    let needed = (cache.len() + first.len()).saturating_sub(limit);
+    let target_evict = needed.max(limit / 4);
+    let mut order: Vec<(u64, char)> =
+        lru.iter().filter(|(c, _)| !pinned(**c) && cache.contains_key(c)).map(|(&c, &s)| (s, c)).collect();
+    let remove = target_evict.min(order.len());
+    if remove > 0 {
+        if remove < order.len() {
+            order.select_nth_unstable_by_key(remove - 1, |&(stamp, _)| stamp);
+        }
+        for (_, c) in order.into_iter().take(remove) {
+            cache.remove(&c);
+            lru.remove(&c);
+        }
+    }
+    if cache.len() + missing(cache).len() > limit {
+        let still_needed = (cache.len() + missing(cache).len()).saturating_sub(limit);
+        let fallback: Vec<char> = cache.keys().copied().filter(|c| !pinned(*c)).take(still_needed).collect();
+        for c in fallback {
+            cache.remove(&c);
+            lru.remove(&c);
+        }
+    }
     let mut missing = missing(cache);
     missing.truncate(limit.saturating_sub(cache.len()));
     missing
+}
+
+fn evict_ui_glyphs_to_bytes(
+    glyphs: &mut HashMap<char, UiGlyph>,
+    lru: &mut HashMap<char, u64>,
+    bytes: &mut usize,
+    target_bytes: usize,
+) {
+    if *bytes <= target_bytes {
+        return;
+    }
+    let mut order: Vec<(u64, char)> =
+        lru.iter().filter(|(c, _)| !pinned(**c) && glyphs.contains_key(c)).map(|(&c, &s)| (s, c)).collect();
+    order.sort_unstable_by_key(|&(stamp, _)| stamp);
+    for (_, c) in order {
+        if *bytes <= target_bytes {
+            break;
+        }
+        if let Some(removed) = glyphs.remove(&c) {
+            *bytes = bytes.saturating_sub(removed.alpha.len());
+        }
+        lru.remove(&c);
+    }
+    if *bytes > target_bytes {
+        let fallback: Vec<char> = glyphs.keys().copied().filter(|c| !pinned(*c)).collect();
+        for c in fallback {
+            if *bytes <= target_bytes {
+                break;
+            }
+            if let Some(removed) = glyphs.remove(&c) {
+                *bytes = bytes.saturating_sub(removed.alpha.len());
+            }
+            lru.remove(&c);
+        }
+    }
 }
 
 /// One worker job at a time, coalescing requests made meanwhile into a single
@@ -1092,22 +1242,27 @@ mod tests {
         }
     }
     #[test]
-    fn ui_glyph_eviction_rebuilds_cached_glyphs_of_the_current_text() {
-        // 'é' is cached; the new text needs it plus enough new glyphs to overflow.
+    fn ui_glyph_eviction_prefers_oldest_unpinned_and_keeps_hot_entries() {
         let mut cache: HashMap<char, ()> = HashMap::new();
+        let mut lru: HashMap<char, u64> = HashMap::new();
         cache.insert('a', ());
         cache.insert('é', ());
-        for c in (0x4e00u32..0x4e00 + 6).filter_map(char::from_u32) {
+        lru.insert('é', 100); // most recently used
+        for (i, c) in (0x4e00u32..0x4e00 + 6).filter_map(char::from_u32).enumerate() {
             cache.insert(c, ());
+            lru.insert(c, i as u64 + 1); // older entries
         }
         let text = "aé界\u{3042}\u{3044}";
-        let missing = admit(&mut cache, text.chars(), 10, |c: char| c.is_ascii());
-        assert!(missing.contains(&'é'), "a cached glyph of this text was evicted and must be rebuilt");
+        let missing = admit_lru(&mut cache, &mut lru, text.chars(), 10, |c: char| c.is_ascii());
+        assert!(cache.contains_key(&'é'), "recently-used unpinned glyph survives partial LRU eviction");
+        assert!(!cache.contains_key(&'\u{4e00}'), "oldest unpinned glyph is evicted first");
         assert!(missing.contains(&'界') && missing.contains(&'\u{3042}'));
         assert!(!missing.contains(&'a'), "ASCII survives eviction");
+        assert!(cache.len() + missing.len() <= 10);
         // Without overflow nothing is evicted and only new glyphs are missing.
         let mut cache: HashMap<char, ()> = [('a', ()), ('é', ())].into();
-        assert_eq!(admit(&mut cache, "aé界".chars(), 10, |c: char| c.is_ascii()), vec!['界']);
+        let mut lru: HashMap<char, u64> = [('é', 1)].into();
+        assert_eq!(admit_lru(&mut cache, &mut lru, "aé界".chars(), 10, |c: char| c.is_ascii()), vec!['界']);
         assert!(cache.contains_key(&'é'));
     }
 
@@ -1152,9 +1307,13 @@ mod tests {
     #[test]
     fn glyph_admission_never_exceeds_the_cache_bound() {
         let mut cache: HashMap<char, ()> = ('a'..='z').map(|c| (c, ())).collect();
-        cache.extend(('\u{4e00}'..'\u{4e40}').map(|c| (c, ())));
+        let mut lru: HashMap<char, u64> = HashMap::new();
+        for (i, c) in ('\u{4e00}'..'\u{4e40}').enumerate() {
+            cache.insert(c, ());
+            lru.insert(c, i as u64 + 1);
+        }
         let required = ('\u{5000}'..'\u{6000}').chain("abc".chars());
-        let missing = admit(&mut cache, required, 100, |c: char| c.is_ascii());
+        let missing = admit_lru(&mut cache, &mut lru, required, 100, |c: char| c.is_ascii());
         assert!(cache.len() + missing.len() <= 100, "{} + {}", cache.len(), missing.len());
         assert!(cache.contains_key(&'a'), "pinned glyphs stay resident");
     }
@@ -1233,9 +1392,11 @@ mod tests {
             glyphs: vec![],
             baseline: 8,
             tiles: HashMap::new(),
+            tile_clock: 0,
             px: 8.0,
             generation: 1,
             unicode: HashMap::new(),
+            unicode_clock: 0,
             waiting: HashMap::from([(key.clone(), ys)]),
             sender: None,
             unicode_bytes: 0,
@@ -1308,6 +1469,60 @@ mod tests {
         let arrived = crate::glyph_damage(&mut font, Tile { key, pixels: vec![0; 20] }, 10);
         assert!(arrived.status);
         assert!(arrived.rows.is_empty());
+    }
+
+    #[test]
+    fn ligature_byte_lut_matches_exact_pair_scan_for_all_byte_pairs() {
+        let (mut font, _) = waiting_font(vec![]);
+        for mask in [0u16, 1, 0b110, 0b101010101, (1u16 << CODE_LIGATURES.len()) - 1] {
+            font.ligature_mask = mask;
+            for a in 0u8..=255 {
+                for b in 0u8..=255 {
+                    let pair = [a, b];
+                    let expected = CODE_LIGATURES
+                        .iter()
+                        .enumerate()
+                        .any(|(i, target)| (mask & (1u16 << i)) != 0 && pair == **target);
+                    assert_eq!(font.shapes_ligatures(&pair), expected, "pair=({a},{b}) mask={mask:#x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_and_ascii_tile_caches_evict_lru_partially() {
+        let (mut font, _) = waiting_font(vec![]);
+        // Fill unicode cache past 8 MiB with 1 MiB tiles.
+        let one_mb_pixels = (1024 * 1024) / 4;
+        for i in 0..8usize {
+            let key = TileKey { text: format!("k{i}"), columns: 1, fg: 1, bg: 0 };
+            font.accept(Tile { key, pixels: vec![i as u32; one_mb_pixels] });
+        }
+        // Touch k0 so it becomes the most recently used.
+        let k0 = TileKey { text: "k0".into(), columns: 1, fg: 1, bg: 0 };
+        assert!(font.unicode_tile(k0.clone(), 0).is_some());
+        // Insert a 9th tile: evicts oldest entries (k1..), keeping k0 and k8.
+        let k8 = TileKey { text: "k8".into(), columns: 1, fg: 1, bg: 0 };
+        font.accept(Tile { key: k8.clone(), pixels: vec![8; one_mb_pixels] });
+        assert!(font.unicode_bytes <= UNICODE_CACHE_BYTES);
+        assert!(font.unicode.contains_key(&k0), "hot unicode tile survives partial LRU eviction");
+        assert!(font.unicode.contains_key(&k8));
+        assert!(!font.unicode.contains_key(&TileKey { text: "k1".into(), columns: 1, fg: 1, bg: 0 }));
+        assert!(font.unicode.len() >= 2, "must not wipe entire cache on overflow");
+
+        // ASCII tile cache caps at ASCII_TILE_LIMIT with partial LRU eviction.
+        for i in 0..ASCII_TILE_LIMIT {
+            font.tiles.insert((b'a', i as u32, 0), (i as u64 + 1, vec![0]));
+        }
+        font.tile_clock = ASCII_TILE_LIMIT as u64;
+        // Touch entry 0 so it becomes newest.
+        font.glyphs = vec![UiGlyph::default(); 95];
+        let _ = font.tile(b'a', 0, 0);
+        // Trigger insertion past cap.
+        let _ = font.tile(b'b', 999_999, 0);
+        assert!(font.tiles.len() <= ASCII_TILE_LIMIT);
+        assert!(font.tiles.contains_key(&(b'a', 0, 0)), "hot ASCII tile survives LRU eviction");
+        assert!(!font.tiles.contains_key(&(b'a', 1, 0)), "oldest ASCII tile is evicted");
     }
 }
 
