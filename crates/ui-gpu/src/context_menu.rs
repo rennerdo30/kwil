@@ -2,7 +2,7 @@
 //! source identity.
 use super::*;
 use kwil_core_syntax::logs::Level;
-use kwil_view_model::{SessionDocumentId, TabAction};
+use kwil_view_model::{SessionDocumentId, TabAction, TabArea};
 #[derive(Clone, Copy)]
 enum Action {
     Command(&'static str),
@@ -34,8 +34,13 @@ pub(super) struct Context {
     source: Option<(kwil_view_model::SessionDocumentId, u64, u64)>,
     anchor: (usize, usize),
     items: Vec<Item>,
-    rows: Vec<Rect>,
-    selected: usize,
+    rows: Vec<(usize, Rect)>,
+    selected: Option<usize>,
+    scroll: usize,
+    max_scroll: usize,
+    up: Option<TabArea>,
+    down: Option<TabArea>,
+    reveal: bool,
     surface: Option<(usize, usize, u64)>,
     /// Set for a tab's context menu: the tab it acts on.
     tab: Option<SessionDocumentId>,
@@ -48,6 +53,32 @@ impl Context {
     pub fn is_open(&self) -> bool {
         self.source.is_some()
     }
+    pub fn interactive_at(&self, pointer: (usize, usize)) -> bool {
+        self.up.is_some_and(|s| s.contains(pointer.0, pointer.1))
+            || self.down.is_some_and(|s| s.contains(pointer.0, pointer.1))
+            || self
+                .rows
+                .iter()
+                .find(|(_, r)| r.contains(pointer))
+                .and_then(|(index, _)| self.items.get(*index))
+                .is_some_and(|item| item.enabled)
+    }
+}
+
+fn step_enabled(items: &[Item], from: Option<usize>, forward: bool) -> Option<usize> {
+    let count = items.len();
+    if count == 0 {
+        return None;
+    }
+    let start = match (from, forward) {
+        (Some(i), true) => i + 1,
+        (Some(i), false) => i + count - 1,
+        (None, true) => 0,
+        (None, false) => count - 1,
+    };
+    (0..count)
+        .map(|k| if forward { (start + k) % count } else { (start + count - k) % count })
+        .find(|&i| items[i].enabled)
 }
 impl App {
     fn context_source(&self) -> Option<(kwil_view_model::SessionDocumentId, u64, u64)> {
@@ -148,10 +179,10 @@ impl App {
         let mut items = Vec::with_capacity(10);
         for (label, command, enabled, icon) in [
             ("Close", TabCommand::Close, true, icons::Icon::Close),
-            ("Close Others", TabCommand::CloseOthers, ids.len() > 1, icons::Icon::Close),
-            ("Close to the Right", TabCommand::CloseToRight, at + 1 < ids.len(), icons::Icon::Close),
-            ("Close Saved", TabCommand::CloseSaved, ids.iter().any(|id| !self.view.tab_dirty(*id)), icons::Icon::Close),
-            ("Close All", TabCommand::CloseAll, true, icons::Icon::Close),
+            ("Close Others", TabCommand::CloseOthers, ids.len() > 1, icons::Icon::Filter),
+            ("Close to the Right", TabCommand::CloseToRight, at + 1 < ids.len(), icons::Icon::Forward),
+            ("Close Saved", TabCommand::CloseSaved, ids.iter().any(|id| !self.view.tab_dirty(*id)), icons::Icon::Check),
+            ("Close All", TabCommand::CloseAll, true, icons::Icon::SelectAll),
             ("Save", TabCommand::Save, self.view.tab_dirty(document), icons::Icon::Save),
             ("Reload from Disk", TabCommand::Reload, file, icons::Icon::Undo),
             ("Compare with Saved", TabCommand::CompareSaved, file, icons::Icon::Split),
@@ -169,7 +200,9 @@ impl App {
         items: Vec<Item>,
     ) {
         self.menu_set(menu::State::Closed, false);
-        self.context = Context { source: Some(source), anchor: self.pointer, items, tab, ..Default::default() };
+        let selected = step_enabled(&items, None, true);
+        self.context =
+            Context { source: Some(source), anchor: self.pointer, items, selected, tab, ..Default::default() };
         self.drag = None;
         self.selecting = false;
         self.composing = false;
@@ -232,7 +265,7 @@ impl App {
                     "Clipboard is disabled in hidden tests".to_owned()
                 } else {
                     use kwil_view_model::Clipboard;
-                    let hwnd = self.desktop_window.as_ref().map_or(0, |d| d.gfx.hwnd);
+                    let hwnd = self.gfx.as_ref().map_or(0, |gfx| gfx.hwnd);
                     match kwil_view_model::ClipboardData::text(path.to_string_lossy().as_bytes())
                         .and_then(|data| clipboard::SystemClipboard(hwnd).set(data))
                     {
@@ -275,11 +308,23 @@ impl App {
             return false;
         }
         let surface = Some((self.size.0, self.size.1, self.ui.scale.to_bits()));
-        let hit = (self.context.surface == surface)
-            .then(|| self.context.rows.iter().position(|r| r.contains(self.pointer)))
-            .flatten();
+        if self.context.surface != surface {
+            self.close_context();
+            return true;
+        }
+        if self.context.up.is_some_and(|s| s.contains(self.pointer.0, self.pointer.1)) {
+            self.context_scroll_by(-3);
+            return true;
+        }
+        if self.context.down.is_some_and(|s| s.contains(self.pointer.0, self.pointer.1)) {
+            self.context_scroll_by(3);
+            return true;
+        }
+        let hit = self.context.rows.iter().find(|(_, r)| r.contains(self.pointer)).map(|(index, _)| *index);
         if let Some(index) = hit {
-            self.context_activate(index);
+            if self.context.items.get(index).is_some_and(|item| item.enabled) {
+                self.context_activate(index);
+            }
         } else {
             self.close_context();
         }
@@ -289,13 +334,44 @@ impl App {
         if !self.context.is_open() {
             return;
         }
-        if let Some(index) = self.context.rows.iter().position(|r| r.contains(self.pointer))
-            && index != self.context.selected
-        {
-            self.context.selected = index;
+        let surface = Some((self.size.0, self.size.1, self.ui.scale.to_bits()));
+        if self.context.surface != surface {
+            return;
+        }
+        let hover = self
+            .context
+            .rows
+            .iter()
+            .find(|(_, r)| r.contains(self.pointer))
+            .map(|(index, _)| *index)
+            .filter(|index| self.context.items.get(*index).is_some_and(|item| item.enabled));
+        if hover != self.context.selected {
+            self.context.selected = hover;
             self.menu_dirty = true;
             self.request_frame();
         }
+    }
+    fn context_scroll_by(&mut self, delta: i64) {
+        let next = if delta < 0 {
+            self.context.scroll.saturating_sub(delta.unsigned_abs() as usize)
+        } else {
+            self.context.scroll.saturating_add(delta as usize).min(self.context.max_scroll)
+        };
+        if next != self.context.scroll {
+            self.context.scroll = next;
+            self.context.reveal = false;
+            self.menu_dirty = true;
+            self.request_frame();
+        }
+    }
+    pub(super) fn context_wheel(&mut self, steps: i64) -> bool {
+        if !self.context.is_open() {
+            return false;
+        }
+        if steps != 0 {
+            self.context_scroll_by(steps);
+        }
+        true
     }
     pub(super) fn context_key(&mut self, event: &HostKey<'_>) -> bool {
         if !self.context.is_open() {
@@ -304,13 +380,26 @@ impl App {
         match event.logical_key {
             Key::Named(NamedKey::Escape) => self.close_context(),
             Key::Named(NamedKey::ArrowDown) => {
-                self.context.selected = (self.context.selected + 1) % self.context.items.len()
+                self.context.selected = step_enabled(&self.context.items, self.context.selected, true);
+                self.context.reveal = true;
             }
             Key::Named(NamedKey::ArrowUp) => {
-                self.context.selected =
-                    (self.context.selected + self.context.items.len() - 1) % self.context.items.len()
+                self.context.selected = step_enabled(&self.context.items, self.context.selected, false);
+                self.context.reveal = true;
             }
-            Key::Named(NamedKey::Enter | NamedKey::Space) => self.context_activate(self.context.selected),
+            Key::Named(NamedKey::Home) => {
+                self.context.selected = step_enabled(&self.context.items, None, true);
+                self.context.reveal = true;
+            }
+            Key::Named(NamedKey::End) => {
+                self.context.selected = step_enabled(&self.context.items, None, false);
+                self.context.reveal = true;
+            }
+            Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                if let Some(index) = self.context.selected {
+                    self.context_activate(index);
+                }
+            }
             _ => {}
         }
         self.menu_dirty = true;
@@ -375,7 +464,20 @@ pub(super) fn draw(
     // Rows sit `xs` inside the popup frame, like the menu bar's dropdown.
     let (row, frame, pad) = (sizes.menu_item, sizes.xs, sizes.sm);
     let width = ui.dip(WIDTH_DIP).min(size.0);
-    let height = (context.items.len() * row + 2 * frame).min(size.1);
+    let full = context.items.len() * row + 2 * frame;
+    let overflow = full > size.1;
+    let arrow = if overflow { ui.dip(chrome::tok::LG) } else { 0 };
+    let height = full.min(size.1);
+    let visible = height.saturating_sub(2 * frame + 2 * arrow).checked_div(row).unwrap_or(0);
+    let max_scroll = context.items.len().saturating_sub(visible);
+    if std::mem::take(&mut context.reveal)
+        && let Some(selected) = context.selected
+        && visible > 0
+    {
+        context.scroll = desktop::reveal(context.scroll, selected, visible, context.items.len());
+    }
+    context.scroll = context.scroll.min(max_scroll);
+    context.max_scroll = max_scroll;
     let area = Rect {
         x: context.anchor.0.min(size.0.saturating_sub(width)),
         y: context.anchor.1.min(size.1.saturating_sub(height)),
@@ -384,13 +486,16 @@ pub(super) fn draw(
     };
     desktop::popup(pixels, size.0, area, &colors, &sizes);
     context.rows.clear();
-    for (index, item) in context.items.iter().enumerate() {
-        let y = area.y + frame + index * row;
-        if y + row > area.y + area.h {
+    let inner_w = width.saturating_sub(2 * frame);
+    let bottom = area.y + area.h.saturating_sub(frame + arrow);
+    let mut y = area.y + frame + arrow;
+    let mut last = context.scroll;
+    for (index, item) in context.items.iter().enumerate().skip(context.scroll) {
+        if y + row > bottom {
             break;
         }
-        let rect = Rect { x: area.x + frame, y, w: width.saturating_sub(2 * frame), h: row };
-        let chosen = index == context.selected;
+        let rect = Rect { x: area.x + frame, y, w: inner_w, h: row };
+        let chosen = context.selected == Some(index) && item.enabled;
         desktop::row(pixels, size.0, rect, desktop::RowState::new(chosen, false), &colors, &sizes);
         let edge = sizes.check.min(rect.h);
         icons::draw(
@@ -410,7 +515,30 @@ pub(super) fn draw(
             &item.label,
             if item.enabled { colors.fg } else { colors.disabled },
         );
-        context.rows.push(rect);
+        context.rows.push((index, rect));
+        last = index;
+        y += row;
+    }
+    if arrow > 0 {
+        let strip = |sy| TabArea { x: area.x + frame, y: sy, width: inner_w, height: arrow };
+        context.up = (context.scroll > 0).then(|| strip(area.y + frame));
+        context.down = (last + 1 < context.items.len()).then(|| strip(bottom));
+        for (s, up) in [(context.up, true), (context.down, false)] {
+            if let Some(s) = s {
+                let (cx, cy) = (s.x as f32 + s.width as f32 / 2.0, s.y as f32 + s.height as f32 / 2.0);
+                icons::draw(
+                    pixels,
+                    size.0,
+                    if up { icons::Icon::Up } else { icons::Icon::Down },
+                    (cx, cy),
+                    ui.dip(chrome::tok::MD),
+                    colors.muted,
+                );
+            }
+        }
+    } else {
+        context.up = None;
+        context.down = None;
     }
     context.surface = Some((size.0, size.1, ui.scale.to_bits()));
     Some(area)
@@ -447,7 +575,7 @@ mod tests {
             let mut context = Context {
                 source: Some(source),
                 anchor: (m.dip(300.0), m.dip(100.0)),
-                selected: 1,
+                selected: Some(1),
                 items: (0..4)
                     .map(|i| Item {
                         label: format!("Item {i}"),
@@ -461,21 +589,21 @@ mod tests {
             let mut context_pixels = vec![c.backdrop; w * h];
             let area = draw(&mut context, &mut context_pixels, (w, h), &mut font, &m, &theme).unwrap();
             assert!(list.rows.len() > 2 && context.rows.len() == 4, "both menus laid out rows at {scale}");
-            for row in list.rows.iter().map(|(_, row)| row).chain(&context.rows) {
+            for row in list.rows.iter().map(|(_, row)| row).chain(context.rows.iter().map(|(_, row)| row)) {
                 assert_eq!(row.h, s.menu_item, "item height at {scale}");
             }
             // A pixel at the right end of a row, clear of text, keycaps and indicator.
             let sample = |pixels: &[u32], row: Rect| pixels[(row.y + row.h / 2) * w + row.x + row.w - 2];
             let row_of = |index: usize| list.rows.iter().find(|(i, _)| *i == index).unwrap().1;
             assert_eq!(sample(&dropdown_pixels, row_of(1)), c.selected, "dropdown selected row at {scale}");
-            assert_eq!(sample(&context_pixels, context.rows[1]), c.selected, "context selected row at {scale}");
+            assert_eq!(sample(&context_pixels, context.rows[1].1), c.selected, "context selected row at {scale}");
             assert_eq!(sample(&dropdown_pixels, row_of(0)), c.surface, "dropdown plain row at {scale}");
-            assert_eq!(sample(&context_pixels, context.rows[0]), c.surface, "context plain row at {scale}");
+            assert_eq!(sample(&context_pixels, context.rows[0].1), c.surface, "context plain row at {scale}");
             // One frame: a hairline border in the border role, rows inset by the same step.
             let top = |pixels: &[u32], area: Rect| pixels[area.y * w + area.x + area.w / 2];
             assert_eq!(top(&dropdown_pixels, list.area), c.border, "dropdown frame at {scale}");
             assert_eq!(top(&context_pixels, area), c.border, "context frame at {scale}");
-            assert_eq!(row_of(1).x - list.area.x, context.rows[1].x - area.x, "row inset at {scale}");
+            assert_eq!(row_of(1).x - list.area.x, context.rows[1].1.x - area.x, "row inset at {scale}");
             assert_eq!(row_of(1).x - list.area.x, s.xs, "the inset is the xs step at {scale}");
         }
     }
@@ -524,5 +652,32 @@ mod tests {
         app.context_activate(right);
         assert!(!tabs::ids(&app.view).contains(&third), "{:?}", tabs::ids(&app.view));
         assert!(tabs::ids(&app.view).contains(&second));
+    }
+
+    #[test]
+    fn tab_context_icons_are_distinct_and_keys_skip_disabled_with_home_end() {
+        let (mut app, _events) = crate::search_ui::host_dispatch_tests::host("first");
+        let first = app.view.active_id();
+        app.open_tab_context(first);
+        let close_icons: Vec<_> = app.context.items.iter().take(5).map(|item| item.icon).collect();
+        for (i, a) in close_icons.iter().enumerate() {
+            for b in &close_icons[i + 1..] {
+                assert_ne!(a, b, "tab close actions must have distinct icons");
+            }
+        }
+        // Only Close (0), Close All (4), and Save (5, dirty) are enabled on a single dirty untitled tab.
+        assert_eq!(app.context.selected, Some(0));
+        app.context_key(&HostKey { logical_key: Key::Named(NamedKey::ArrowDown), text: None, repeat: false });
+        assert_eq!(app.context.selected, Some(4), "ArrowDown skips disabled Close Others/Right/Saved");
+        app.context_key(&HostKey { logical_key: Key::Named(NamedKey::ArrowDown), text: None, repeat: false });
+        assert_eq!(app.context.selected, Some(5), "ArrowDown moves to enabled Save");
+        app.context_key(&HostKey { logical_key: Key::Named(NamedKey::ArrowDown), text: None, repeat: false });
+        assert_eq!(app.context.selected, Some(0), "ArrowDown wraps to first enabled");
+        app.context_key(&HostKey { logical_key: Key::Named(NamedKey::End), text: None, repeat: false });
+        assert_eq!(app.context.selected, Some(5), "End jumps to last enabled");
+        app.context_key(&HostKey { logical_key: Key::Named(NamedKey::Home), text: None, repeat: false });
+        assert_eq!(app.context.selected, Some(0), "Home jumps to first enabled");
+        app.context_key(&HostKey { logical_key: Key::Named(NamedKey::ArrowUp), text: None, repeat: false });
+        assert_eq!(app.context.selected, Some(5), "ArrowUp wraps to last enabled");
     }
 }

@@ -55,7 +55,10 @@ pub(super) fn draw(
     let hover = view.hover;
     let hot = |action: Action| hover == Some(action);
     Canvas::new(pixels, w).fill(area, c.surface);
-    let inner = desktop::inset(area, metrics.dip(32.0).min(width / 4));
+    let pad = metrics.dip(32.0).min(width / 4);
+    let outer = desktop::inset(area, pad);
+    let container_w = outer.w.min(metrics.dip(760.0));
+    let inner = Rect { x: outer.x + (outer.w - container_w) / 2, w: container_w, ..outer };
     let footer_h = s.control.min(inner.h);
     let footer = Rect { y: inner.y + inner.h - footer_h, h: footer_h, ..inner };
     let title = if model.stage() == welcome::Stage::About { "Welcome to Kwil" } else { "Make Kwil yours" };
@@ -72,9 +75,21 @@ pub(super) fn draw(
     let content_y = (inner.y + header).min(footer.y);
     let mut content = Rect { y: content_y, h: footer.y.saturating_sub(content_y + s.gap), ..inner };
     if model.stage() == welcome::Stage::About {
-        draw_about(pixels, w, font, content, &c, &s, metrics);
-        view.rows = (1, 1);
-        view.scroll = 0;
+        let (visible, total) = draw_about(pixels, w, font, content, view.scroll, &c, &s, metrics);
+        view.rows = (visible, total);
+        view.scroll = view.scroll.min(total.saturating_sub(visible));
+        if total > visible {
+            desktop::scroll_thumb(
+                pixels,
+                w,
+                Rect { x: content.x + content.w.saturating_sub(s.thumb), y: content.y, w: s.thumb, h: content.h },
+                view.scroll,
+                visible,
+                total,
+                &c,
+                &s,
+            );
+        }
         let button = Rect {
             x: footer.x + footer.w.saturating_sub(metrics.dip(180.0)),
             w: metrics.dip(180.0).min(footer.w),
@@ -174,54 +189,69 @@ fn draw_command_line_choice(
     desktop::label(pixels, stride, font, detail, &row.detail, if row.problem { c.error } else { c.muted });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_about(
     pixels: &mut [u32],
     stride: usize,
     font: &mut font::UiFont,
     area: Rect,
+    scroll: usize,
     c: &Colors,
     s: &Sizes,
     m: &chrome::Metrics,
-) {
+) -> (usize, usize) {
     let compact = area.h < m.dip(430.0);
-    let mut y = area.y;
+    let row_h = s.text.max(1);
+    let visible = (area.h / row_h).max(1);
+    let offset_y = scroll.saturating_mul(row_h);
+    let in_view = |top: usize, h: usize| -> Option<usize> {
+        let shifted = top.checked_sub(offset_y)?;
+        (shifted + h <= area.h).then_some(area.y + shifted)
+    };
+    let mut rel_y = 0usize;
     if !compact {
         let icon_size = m.dip(48.0);
-        let rgba = include_bytes!("icon.rgba");
-        for dy in 0..icon_size {
-            for dx in 0..icon_size {
-                let i = ((dy * 32 / icon_size) * 32 + dx * 32 / icon_size) * 4;
-                if let Some(pixel) = pixels.get_mut((y + dy) * stride + area.x + dx) {
-                    let color = (u32::from(rgba[i]) << 16) | (u32::from(rgba[i + 1]) << 8) | u32::from(rgba[i + 2]);
-                    *pixel = crate::canvas::blend(*pixel, color, rgba[i + 3]);
+        if let Some(y) = in_view(rel_y, icon_size) {
+            let rgba = include_bytes!("icon.rgba");
+            for dy in 0..icon_size {
+                for dx in 0..icon_size {
+                    let i = ((dy * 32 / icon_size) * 32 + dx * 32 / icon_size) * 4;
+                    if let Some(pixel) = pixels.get_mut((y + dy) * stride + area.x + dx) {
+                        let color = (u32::from(rgba[i]) << 16) | (u32::from(rgba[i + 1]) << 8) | u32::from(rgba[i + 2]);
+                        *pixel = crate::canvas::blend(*pixel, color, rgba[i + 3]);
+                    }
                 }
             }
+            desktop::label(
+                pixels,
+                stride,
+                font,
+                Rect { x: area.x + icon_size + s.pad, y, w: area.w.saturating_sub(icon_size + s.pad), h: icon_size },
+                "KWIL",
+                c.muted,
+            );
         }
+        rel_y += icon_size + m.dip(20.0);
+    }
+    if let Some(y) = in_view(rel_y, m.dip(46.0)) {
         desktop::label(
             pixels,
             stride,
-            font,
-            Rect { x: area.x + icon_size + s.pad, y, w: area.w.saturating_sub(icon_size + s.pad), h: icon_size },
-            "KWIL",
-            c.muted,
+            font.heading(),
+            Rect { y, h: m.dip(46.0), ..area },
+            "Make room for your text.",
+            c.fg,
         );
-        y += icon_size + m.dip(20.0);
     }
-    desktop::label(
-        pixels,
-        stride,
-        font.heading(),
-        Rect { y, h: m.dip(46.0), ..area },
-        "Make room for your text.",
-        c.fg,
-    );
-    y += m.dip(48.0);
+    rel_y += m.dip(48.0);
     let subtitle = "A fast, focused place for notes, code and big files. Open your work and get straight to it.";
     for line in desktop::wrap(font, subtitle, area.w, 2) {
-        desktop::label(pixels, stride, font, Rect { y, h: s.text, ..area }, &line, c.muted);
-        y += s.text;
+        if let Some(y) = in_view(rel_y, s.text) {
+            desktop::label(pixels, stride, font, Rect { y, h: s.text, ..area }, &line, c.muted);
+        }
+        rel_y += s.text;
     }
-    y += m.dip(if compact { 12.0 } else { 24.0 });
+    rel_y += m.dip(if compact { 12.0 } else { 24.0 });
     let features = [
         ("Big files. No heavy lifting.", welcome::BENEFITS[1]),
         ("A little more focus.", welcome::BENEFITS[2]),
@@ -229,45 +259,51 @@ fn draw_about(
     ];
     if compact {
         for (title, _) in features {
-            desktop::label(pixels, stride, font, Rect { y, h: s.text, ..area }, title, c.fg);
-            y += s.text + m.dip(5.0);
+            if let Some(y) = in_view(rel_y, s.text) {
+                desktop::label(pixels, stride, font, Rect { y, h: s.text, ..area }, title, c.fg);
+            }
+            rel_y += s.text + m.dip(5.0);
         }
     } else {
         let gap = m.dip(12.0);
         let width = area.w.saturating_sub(2 * gap) / 3;
         let height = m.dip(126.0);
-        for (i, (title, detail)) in features.iter().enumerate() {
-            let card = Rect { x: area.x + i * (width + gap), y, w: width, h: height };
-            desktop::row(pixels, stride, card, desktop::RowState::new(false, false), c, s);
-            let content = desktop::inset(card, m.dip(14.0));
-            Canvas::new(pixels, stride)
-                .fill(Rect { x: content.x, y: content.y, w: m.dip(22.0), h: m.dip(3.0) }, c.accent);
-            let mut line_y = content.y + m.dip(12.0);
-            for line in desktop::wrap(font, title, content.w, 2) {
-                desktop::label(pixels, stride, font, Rect { y: line_y, h: s.text, ..content }, &line, c.fg);
-                line_y += s.text;
-            }
-            line_y += m.dip(6.0);
-            for line in desktop::wrap(font, detail, content.w, 3) {
-                if line_y + s.text <= card.y + card.h {
-                    desktop::label(pixels, stride, font, Rect { y: line_y, h: s.text, ..content }, &line, c.muted);
+        if let Some(y) = in_view(rel_y, height) {
+            for (i, (title, detail)) in features.iter().enumerate() {
+                let card = Rect { x: area.x + i * (width + gap), y, w: width, h: height };
+                desktop::row(pixels, stride, card, desktop::RowState::new(false, false), c, s);
+                let content = desktop::inset(card, m.dip(14.0));
+                Canvas::new(pixels, stride)
+                    .fill(Rect { x: content.x, y: content.y, w: m.dip(22.0), h: m.dip(3.0) }, c.accent);
+                let mut line_y = content.y + m.dip(12.0);
+                for line in desktop::wrap(font, title, content.w, 2) {
+                    desktop::label(pixels, stride, font, Rect { y: line_y, h: s.text, ..content }, &line, c.fg);
                     line_y += s.text;
+                }
+                line_y += m.dip(6.0);
+                for line in desktop::wrap(font, detail, content.w, 3) {
+                    if line_y + s.text <= card.y + card.h {
+                        desktop::label(pixels, stride, font, Rect { y: line_y, h: s.text, ..content }, &line, c.muted);
+                        line_y += s.text;
+                    }
                 }
             }
         }
-        y += height;
+        rel_y += height;
     }
-    y += m.dip(if compact { 8.0 } else { 20.0 });
-    if y + s.text * 3 <= area.y + area.h {
+    rel_y += m.dip(if compact { 8.0 } else { 20.0 });
+    if let Some(y) = in_view(rel_y, s.text) {
         desktop::label(pixels, stride, font, Rect { y, h: s.text, ..area }, welcome::TECHNOLOGY[0], c.accent);
-        y += s.text + m.dip(4.0);
-        for line in desktop::wrap(font, welcome::TECHNOLOGY[1], area.w, 3) {
-            if y + s.text <= area.y + area.h {
-                desktop::label(pixels, stride, font, Rect { y, h: s.text, ..area }, &line, c.muted);
-                y += s.text;
-            }
-        }
     }
+    rel_y += s.text + m.dip(4.0);
+    for line in desktop::wrap(font, welcome::TECHNOLOGY[1], area.w, 3) {
+        if let Some(y) = in_view(rel_y, s.text) {
+            desktop::label(pixels, stride, font, Rect { y, h: s.text, ..area }, &line, c.muted);
+        }
+        rel_y += s.text;
+    }
+    let total = rel_y.div_ceil(row_h).max(1);
+    (visible, total)
 }
 
 struct RegistrationNotificationProducer {
@@ -489,17 +525,20 @@ impl App {
                 }
             }
             Key::Named(NamedKey::Escape) => {
-                if self.welcome.stage() == welcome::Stage::About {
-                    self.welcome_action(Action::Next);
-                } else if self.welcome.stage() == welcome::Stage::FileTypes {
+                if matches!(self.welcome.stage(), welcome::Stage::About | welcome::Stage::FileTypes) {
                     self.welcome_action(Action::Skip);
                 }
             }
             Key::Named(NamedKey::ArrowDown | NamedKey::PageDown) if self.welcome.stage() == welcome::Stage::About => {
-                self.welcome_view.scroll = self.welcome_view.scroll.saturating_add(2);
+                let (visible, total) = self.welcome_view.rows;
+                let step = if matches!(key, Key::Named(NamedKey::PageDown)) { visible.max(1) } else { 2 };
+                self.welcome_view.scroll =
+                    self.welcome_view.scroll.saturating_add(step).min(total.saturating_sub(visible));
             }
             Key::Named(NamedKey::ArrowUp | NamedKey::PageUp) if self.welcome.stage() == welcome::Stage::About => {
-                self.welcome_view.scroll = self.welcome_view.scroll.saturating_sub(2);
+                let (visible, _) = self.welcome_view.rows;
+                let step = if matches!(key, Key::Named(NamedKey::PageUp)) { visible.max(1) } else { 2 };
+                self.welcome_view.scroll = self.welcome_view.scroll.saturating_sub(step);
             }
             _ if self.welcome.stage() == welcome::Stage::FileTypes => {
                 if let Some(page) = &mut self.file_types {
@@ -542,7 +581,9 @@ impl App {
             self.welcome_view.problem = Some(error.to_string());
         }
         self.drag = None;
-        self.welcome_view.focus = 0;
+        if !matches!(action, Action::CommandLine) {
+            self.welcome_view.focus = 0;
+        }
         self.welcome_view.hits = Hits::default();
         if !self.welcome.visible() {
             let _ = self.proxy.send_event(UserEvent::OpenExternal);
@@ -627,5 +668,20 @@ mod tests {
             registration_progress(&mut model, &status);
             assert_eq!(model.stage(), welcome::Stage::Complete);
         }
+    }
+
+    #[test]
+    fn welcome_escape_skips_about_and_command_line_toggle_preserves_focus() {
+        let (mut app, _) = crate::search_ui::host_dispatch_tests::host("");
+        app.welcome.ready(true);
+        assert_eq!(app.welcome.stage(), welcome::Stage::About);
+        app.welcome_key(&Key::Named(NamedKey::Escape), None);
+        assert_eq!(app.welcome.stage(), welcome::Stage::Complete, "Escape on About skips/dismisses");
+        app.welcome = welcome::Model::default();
+        app.welcome.ready(true);
+        app.welcome.next();
+        app.welcome_view.focus = 3;
+        app.welcome_action(Action::CommandLine);
+        assert_eq!(app.welcome_view.focus, 3, "CommandLine toggle preserves focus");
     }
 }
