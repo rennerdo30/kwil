@@ -640,7 +640,7 @@ impl Painter<'_> {
             for (idx, ch) in line.char_indices() {
                 let end = idx + ch.len_utf8();
                 let w = font.width(&line[..end]);
-                if top.x + w as i64 > 0 {
+                if top.x + w as i64 > clip.x as i64 {
                     byte_start = idx;
                     break;
                 }
@@ -666,10 +666,10 @@ impl Painter<'_> {
                 let first_len = rest.chars().next().map_or(0, char::len_utf8);
                 let first = &rest[..first_len];
                 let after = &rest[first_len..];
-                let left_crop = (-shifted_x) as usize;
+                let left_crop = (clip.x as i64 - shifted_x) as usize;
                 let first_w = font.width(first);
                 let copy_w = clip.w.min(first_w.saturating_sub(left_crop));
-                if copy_w > 0 && clip.x < left_crop + copy_w {
+                if copy_w > 0 {
                     let scratch_w = left_crop + copy_w;
                     let scratch_h = clip.h;
                     let mut scratch = vec![0u32; scratch_w * scratch_h];
@@ -678,8 +678,7 @@ impl Painter<'_> {
                         let src_off = sy * scratch_w + left_crop;
                         scratch[src_off..src_off + copy_w].copy_from_slice(&self.pixels[dst_row..dst_row + copy_w]);
                     }
-                    let scratch_clip =
-                        Rect { x: left_crop + clip.x, y: 0, w: copy_w.saturating_sub(clip.x), h: scratch_h };
+                    let scratch_clip = Rect { x: left_crop, y: 0, w: copy_w, h: scratch_h };
                     let scratch_baseline = baseline.saturating_sub(clip.y as i64) as usize;
                     font.draw(&mut scratch, scratch_w, scratch_clip, 0, scratch_baseline, first, color);
                     for sy in 0..scratch_h {
@@ -966,5 +965,32 @@ mod tests {
         painter.text(&text, &mut font, fg, None);
         assert!(pixels.iter().any(|&p| p != bg), "left-shifted label must draw its visible right portion");
         assert!(pixels[..stride * 3].iter().all(|&p| p == bg), "pixels outside label y-range stay untouched");
+
+        // Also verify pixel-exact alignment when clip.x > 0 (e.g. padded markdown pane).
+        let pad = 6usize;
+        let small_shift = 2i64;
+        let mut expected = vec![bg; stride * height];
+        let full_clip = Rect { x: 0, y: 0, w: stride, h: height };
+        let baseline = 4 + font.baseline(0, 20);
+        // Reference: draw label starting at pad, then compare columns pad + small_shift..
+        font.draw(&mut expected, stride, full_clip, pad, baseline, "M", fg);
+        let mut actual = vec![bg; stride * height];
+        let padded_clip = Rect { x: pad, y: 0, w: stride - pad, h: height };
+        let padded_text = Text { rect: Rect { x: 0, y: 4, w: full_w, h: 20 }, lines: vec!["M".into()] };
+        let mut painter =
+            Painter { pixels: &mut actual, stride, clip: padded_clip, origin: Point { x: -small_shift, y: 0 } };
+        painter.text(&padded_text, &mut font, fg, None);
+        // Left of clip.x must be completely untouched.
+        for y in 0..height {
+            assert!(actual[y * stride..y * stride + pad].iter().all(|&p| p == bg));
+            // Drawn glyph columns at screen `pad..` match glyph columns `pad + small_shift..` of reference.
+            for dx in 0..font.width("M").saturating_sub(pad + small_shift as usize) {
+                assert_eq!(
+                    actual[y * stride + pad + dx],
+                    expected[y * stride + pad + (pad + small_shift as usize) + dx],
+                    "mismatch at y={y}, dx={dx}"
+                );
+            }
+        }
     }
 }
