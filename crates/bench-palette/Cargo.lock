@@ -193,9 +193,9 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "flate2"
-version = "1.1.10"
+version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e634e2e0ebac1ee034020da1ca582e17ffe4e0f5e985823721e168928136dcb"
+checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
  "miniz_oxide",
@@ -297,9 +297,9 @@ dependencies = [
 
 [[package]]
 name = "ignore"
-version = "0.4.33"
+version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00b69833ed729dc5aa7d19541d96d6cf8e9137194207a04916d658e43168402f"
+checksum = "484be5657551d7868d67587df967fb4fcbe9d266a761cc855aaa148fda0b3cc7"
 dependencies = [
  "crossbeam-deque",
  "globset",
@@ -388,7 +388,7 @@ dependencies = [
 
 [[package]]
 name = "kwil-core-commands"
-version = "0.1.0-beta.10"
+version = "0.1.0-beta.11"
 dependencies = [
  "fuzzy-matcher",
  "kwil-core-search",
@@ -405,7 +405,7 @@ dependencies = [
 
 [[package]]
 name = "kwil-core-runtime"
-version = "0.1.0-beta.10"
+version = "0.1.0-beta.11"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -413,7 +413,7 @@ dependencies = [
 
 [[package]]
 name = "kwil-core-search"
-version = "0.1.0-beta.10"
+version = "0.1.0-beta.11"
 dependencies = [
  "globset",
  "grep-matcher",
@@ -431,7 +431,7 @@ dependencies = [
 
 [[package]]
 name = "kwil-core-text"
-version = "0.1.0-beta.10"
+version = "0.1.0-beta.11"
 dependencies = [
  "chardetng",
  "encoding_rs",
@@ -443,7 +443,7 @@ dependencies = [
 
 [[package]]
 name = "kwil-core-workspace"
-version = "0.1.0-beta.10"
+version = "0.1.0-beta.11"
 dependencies = [
  "bzip2",
  "flate2",
@@ -569,9 +569,9 @@ dependencies = [
 
 [[package]]
 name = "quick-xml"
-version = "0.41.0"
+version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
+checksum = "41b1177fdf999d2321d3fb46ff47159d9c1fb9ad66a4879f8c50a0b504615e9b"
 dependencies = [
  "memchr",
 ]

@@ -1,7 +1,7 @@
-# Kwil 0.1.0-beta.10
+# Kwil 0.1.0-beta.11
 
 An early beta for evaluation and feedback. This is not an RC or a claim that the
-full [v1 specification](https://github.com/rennerdo30/kwil/blob/v0.1.0-beta.10/docs/SPEC.md)
+full [v1 specification](https://github.com/rennerdo30/kwil/blob/v0.1.0-beta.11/docs/SPEC.md)
 is complete. Test with copies of important files.
 
 ## Downloads and installation
@@ -28,7 +28,47 @@ without independent signature verification. beta.2 copies update to
 this release by themselves; frozen beta.1 copies must be replaced manually. Stable download installers do not
 select betas.
 
-## Changes since beta.9
+## Changes since beta.10
+
+- **Single-instance foreground activation:** double-clicking a file or running a
+  second `kwil <file>` now restores the running window if minimized, targets the
+  active popup/dialog on Windows, grants foreground permission via
+  `AllowSetForegroundWindow`, activates the app on macOS, and falls back to
+  taskbar attention when focus is denied. Hidden test windows never pop up.
+- **Crisp icons, square logo and HiDPI polish:** regenerated `kwil.ico` with
+  `16..256` PNG frames; replaced nearest-neighbor 32 px logo upscaling on About
+  and Welcome with a smooth 128 px area-averaged raster; upgraded UI icons to
+  analytic SDF anti-aliasing with a crisp small-stroke floor; redrew a symmetric
+  8-tooth gear (`settings.svg`), normalized icon fill/centers, made logo SVGs
+  strictly square/unclipped, and fixed the oversized `1.5×` search icon offset.
+- **Core UX, selection, cursors and menus:** fixed mouse wheel scrolling in File
+  Prompt and Find/Replace, Go to Line click-inside submitting, tab Copy Path
+  `hwnd`, clickable menu overflow chevrons, and middle-click tab close while
+  Find is open. Added double-click word / triple-click line selection, cached
+  `Text`/`Pointer` mouse cursors across inputs and controls, word-editing chords
+  in Palette and Find, pixel-delta wheel accumulation, non-closing click-outside
+  Find, and menu/context-menu/Find/chrome polish.
+- **Dialogs, pickers, Compare, Markdown and Settings:** centered scrollable
+  Welcome with `Escape` dismissing; compact 600×480 About with cached wrap,
+  keyboard nav and hover-diff redraws; fixed File Prompt wording and disabled
+  buttons; stopped Theme picker hover-flashing; added Language filter box and
+  scrollbar; added Compare header buttons and focused band expand; clamped
+  Markdown preview scroll with scrollbar and DPI-scaled images; fixed Settings
+  dropdown margin, bottom flip, guarded `Delete` reset, `Tab` search→results,
+  clickable Command-line row, `Ctrl+Backspace`, and keyboard-only focus rings;
+  widened Log filter chips; added Hex `00..0F` header, separators and paired
+  highlight; wired grapheme-aware `save_path` cursor keys.
+- **Performance:** horizontal scrolling updates body damage without reloading;
+  DX12 handles transient `DXGI_ERROR_WAS_STILL_DRAWING` without permanent CPU
+  fallback; `gpu.rs` coalesces damage rects and reuses its swizzle buffer;
+  `UiFont` reuses `ScaleContext`; glyph/shaping caches use LRU eviction instead
+  of full clears; `shapes_ligatures` uses a byte LUT; `checkpoint_session()`
+  short-circuits when unchanged; overlay restores deduplicate chrome drawing;
+  `accessibility_dirty` skips unchanged pointer-move events.
+- **macOS packaging and updates:** added `.app`, `.dmg`, and `.pkg` packaging
+  and bundle self-update support.
+
+## Changes in beta.10
 
 - **Copy, cut and paste in every one-line field.** Ctrl+C copies and Ctrl+X
   cuts the text of the command palette, Go to Line, theme picker, Find and
