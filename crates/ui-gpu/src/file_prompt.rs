@@ -142,20 +142,21 @@ impl App {
                 #[allow(deprecated)]
                 app.activateIgnoringOtherApps(true);
             }
-            if gfx.window.is_minimized() == Some(true) {
-                gfx.window.set_minimized(false);
+            let target = self.desktop_window.as_ref().map_or(&gfx.window, |dialog| &dialog.gfx.window);
+            if target.is_minimized() == Some(true) {
+                target.set_minimized(false);
             }
-            gfx.window.focus_window();
+            target.focus_window();
         }
         #[cfg(all(not(windows), not(target_os = "macos")))]
         {
-            if gfx.window.is_minimized() == Some(true) {
-                gfx.window.set_minimized(false);
+            let target = self.desktop_window.as_ref().map_or(&gfx.window, |dialog| &dialog.gfx.window);
+            if target.is_minimized() == Some(true) {
+                target.set_minimized(false);
             }
-            gfx.window.focus_window();
-            if !gfx.window.has_focus() {
-                gfx.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
-            }
+            // X11/Wayland focus requests are asynchronous, so calling
+            // has_focus() immediately here would spuriously trigger attention.
+            target.focus_window();
         }
         true
     }
@@ -306,7 +307,7 @@ impl App {
             &mut self.drag,
             self.keys.as_mut(),
         );
-        let rows = self.text_rows();
+        let rows = self.content_rows();
         if self.view.rows() != rows {
             self.view.set_rows(rows);
         }

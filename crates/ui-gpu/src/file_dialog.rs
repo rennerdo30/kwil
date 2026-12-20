@@ -80,12 +80,16 @@ impl Gate {
                 return;
             }
         };
-        let suggested_name = workspace
-            .view(ticket.document())
-            .and_then(|view| view.editor())
-            .and_then(|editor| editor.document().path())
-            .and_then(|path| path.file_name())
-            .map(std::ffi::OsStr::to_os_string);
+        let suggested_name = (ticket.kind() != kwil_view_model::FilePromptKind::Open)
+            .then(|| {
+                workspace
+                    .view(ticket.document())
+                    .and_then(|view| view.editor())
+                    .and_then(|editor| editor.document().path())
+                    .and_then(|path| path.file_name())
+                    .map(std::ffi::OsStr::to_os_string)
+            })
+            .flatten();
         let request = Request {
             ticket: Box::new(ticket.clone()),
             #[cfg(windows)]
@@ -257,7 +261,8 @@ impl Dialogs {
     }
     pub fn event(&mut self, workspace: &mut Workspace, event: Event) {
         if let Event::Stopped(result) = &event {
-            self.failure = Some(result.as_ref().err().cloned().unwrap_or_else(|| "STA worker stopped".into()));
+            let default_msg = if cfg!(windows) { "STA worker stopped" } else { "file dialog worker stopped" };
+            self.failure = Some(result.as_ref().err().cloned().unwrap_or_else(|| default_msg.into()));
         }
         self.gate.event(workspace, event);
     }
@@ -637,5 +642,31 @@ mod tests {
         assert!(workspace.editor().unwrap().document().is_dirty());
         assert!(workspace.file_prompt().is_none());
         settle_and_remove(workspace, rx, root);
+    }
+
+    #[test]
+    fn open_prompt_omits_suggested_name_while_save_as_preserves_it() {
+        let root = crate::test_support::directory("kwil-suggested-name").unwrap();
+        let path = root.join("notes.txt");
+        std::fs::write(&path, b"hello").unwrap();
+        let file = kwil_core_workspace::open_for_editing(&path).unwrap();
+        file.build_index(1).unwrap();
+        let mut workspace = Workspace::new(View::new(Some((path, file)))).unwrap();
+        let mut gate = Gate::default();
+        let mut fake = Fake::default();
+        gate.event(&mut workspace, Event::Ready);
+
+        workspace.file_command("file.open").unwrap();
+        gate.sync(&mut workspace, 1, &mut fake);
+        let open_req = fake.request.take().unwrap();
+        assert_eq!(open_req.suggested_name, None);
+        gate.event(&mut workspace, Event::Completed { ticket: *open_req.ticket, outcome: Outcome::Cancelled });
+
+        workspace.file_command("file.saveAs").unwrap();
+        gate.sync(&mut workspace, 1, &mut fake);
+        let save_req = fake.request.take().unwrap();
+        assert_eq!(save_req.suggested_name.as_deref(), Some(std::ffi::OsStr::new("notes.txt")));
+        gate.event(&mut workspace, Event::Completed { ticket: *save_req.ticket, outcome: Outcome::Cancelled });
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

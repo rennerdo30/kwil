@@ -330,6 +330,27 @@ impl Gpu {
                 .name("kwil-dx12-readiness".into())
                 .spawn(move || {
                     let mut failure: Option<String> = None;
+                    let handle_retire = |mut retirement: Retirement, failure: Option<String>| -> Result<(), String> {
+                        let backend = retirement.0.as_ref().unwrap();
+                        let retired =
+                            !backend.unsignalled && completed_value(&waiter).is_ok_and(|done| done >= backend.serial);
+                        let result = if retired {
+                            Ok(())
+                        } else if let Some(error) = &failure {
+                            Err(error.clone())
+                        } else if backend.unsignalled {
+                            Err("DX12 accepted work has no retirement fence".into())
+                        } else {
+                            wait_fence(&waiter, backend.serial)
+                        };
+                        if let Err(error) = result {
+                            eprintln!("{error}; DX12 retirement failed; no retry");
+                            return Err(error);
+                        }
+                        // Only this confirmed path disarms quarantine.
+                        drop(retirement.0.take());
+                        failure.map_or(Ok(()), Err)
+                    };
                     while let Ok(message) = rx.recv() {
                         match message {
                             Wait::Ready { value, latency, delay_ms, _swap } => {
@@ -337,7 +358,25 @@ impl Gpu {
                                     Err(error.clone())
                                 } else {
                                     if delay_ms > 0 {
-                                        thread::sleep(std::time::Duration::from_millis(delay_ms));
+                                        let deadline =
+                                            std::time::Instant::now() + std::time::Duration::from_millis(delay_ms);
+                                        while let Some(remaining) =
+                                            deadline.checked_duration_since(std::time::Instant::now())
+                                        {
+                                            if remaining.is_zero() {
+                                                break;
+                                            }
+                                            match rx.recv_timeout(remaining) {
+                                                Ok(Wait::Retire(retirement)) => {
+                                                    return handle_retire(retirement, failure);
+                                                }
+                                                Ok(Wait::Ready { .. }) => {}
+                                                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                                                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                                    return failure.map_or(Ok(()), Err);
+                                                }
+                                            }
+                                        }
                                     }
                                     wait_fence(&waiter, value).and_then(|()| wait_event(&latency, "frame-latency wait"))
                                 };
@@ -351,26 +390,8 @@ impl Gpu {
                                     wake(result);
                                 }
                             }
-                            Wait::Retire(mut retirement) => {
-                                let backend = retirement.0.as_ref().unwrap();
-                                let retired = !backend.unsignalled
-                                    && completed_value(&waiter).is_ok_and(|done| done >= backend.serial);
-                                let result = if retired {
-                                    Ok(())
-                                } else if let Some(error) = &failure {
-                                    Err(error.clone())
-                                } else if backend.unsignalled {
-                                    Err("DX12 accepted work has no retirement fence".into())
-                                } else {
-                                    wait_fence(&waiter, backend.serial)
-                                };
-                                if let Err(error) = result {
-                                    eprintln!("{error}; DX12 retirement failed; no retry");
-                                    return Err(error);
-                                }
-                                // Only this confirmed path disarms quarantine.
-                                drop(retirement.0.take());
-                                return failure.map_or(Ok(()), Err);
+                            Wait::Retire(retirement) => {
+                                return handle_retire(retirement, failure);
                             }
                         }
                     }

@@ -2536,7 +2536,24 @@ impl App {
         if !self.settings_open() {
             return false;
         }
-        if event.state == ElementState::Pressed {
+        if event.state == ElementState::Pressed
+            && !matches!(
+                event.logical_key,
+                Key::Named(
+                    NamedKey::Shift
+                        | NamedKey::Control
+                        | NamedKey::Alt
+                        | NamedKey::AltGraph
+                        | NamedKey::Super
+                        | NamedKey::Meta
+                        | NamedKey::CapsLock
+                        | NamedKey::NumLock
+                        | NamedKey::ScrollLock
+                        | NamedKey::Fn
+                        | NamedKey::FnLock
+                )
+            )
+        {
             self.settings_view.keyboard_focus = true;
         }
         if let Some(mut combo) = self.settings_view.combo.take() {

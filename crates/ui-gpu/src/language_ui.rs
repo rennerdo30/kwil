@@ -133,6 +133,18 @@ impl LanguagePickerUi {
         true
     }
 
+    fn scroll_rows(&mut self, delta: isize) -> bool {
+        let max = self.rows.len().saturating_sub(self.visible.max(1));
+        let next = self.first.saturating_add_signed(delta).min(max);
+        if next == self.first {
+            return false;
+        }
+        self.first = next;
+        self.hover = None;
+        self.changed();
+        true
+    }
+
     fn close(&mut self) {
         self.ticket = None;
         self.query.clear();
@@ -538,24 +550,25 @@ impl App {
     }
 
     pub(super) fn language_wheel(&mut self, delta: MouseScrollDelta) {
-        let up = match delta {
+        let changed = match delta {
             MouseScrollDelta::LineDelta(_, y) => {
                 if y == 0.0 {
                     return;
                 }
-                y > 0.0
+                self.language_picker.scroll(y > 0.0)
             }
             MouseScrollDelta::PixelDelta(point) => {
+                let threshold = desktop::Sizes::new(&self.ui).list_row.max(1) as f64;
                 self.language_picker.wheel_accum += point.y;
-                if self.language_picker.wheel_accum.abs() < 32.0 {
+                let steps = (self.language_picker.wheel_accum / threshold).trunc() as isize;
+                if steps == 0 {
                     return;
                 }
-                let up = self.language_picker.wheel_accum > 0.0;
-                self.language_picker.wheel_accum %= 32.0;
-                up
+                self.language_picker.wheel_accum -= steps as f64 * threshold;
+                self.language_picker.scroll_rows(-steps.clamp(-8, 8))
             }
         };
-        if self.language_picker.scroll(up) {
+        if changed {
             self.request_frame();
         }
     }
@@ -817,6 +830,22 @@ mod tests {
         assert!(picker.rows.len() < total && !picker.rows.is_empty());
         assert!(picker.backspace());
         assert_eq!(picker.query, "rus");
+        shutdown_highlights(host);
+    }
+
+    #[test]
+    fn language_wheel_pixel_delta_scales_by_row_height_and_emits_multiple_rows() {
+        let (mut app, _) = crate::search_ui::host_dispatch_tests::host("fn main() {}");
+        let host = HighlightSession::new(|| {}).unwrap();
+        app.ui = chrome::Metrics::new(1.5);
+        app.language_picker.open(host.language_picker(&app.view));
+        app.language_picker.visible = 5;
+        app.language_picker.first = 0;
+        let row_h = desktop::Sizes::new(&app.ui).list_row.max(1) as f64;
+        // Swipe down by 3.5 row heights -> scrolls 3 rows, retains 0.5 row remainder.
+        app.language_wheel(MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(0.0, -3.5 * row_h)));
+        assert_eq!(app.language_picker.first, 3);
+        assert!((app.language_picker.wheel_accum + 0.5 * row_h).abs() < 1e-6);
         shutdown_highlights(host);
     }
 }

@@ -38,11 +38,18 @@ struct ConfirmationNotificationProducer {
     reply_ticket: Ticket,
     proxy: HostProxy,
     endpoint: notification::ControlEndpoint,
+    #[cfg(windows)]
     owner: isize,
+    #[cfg(windows)]
     label: String,
 }
 impl ConfirmationNotificationProducer {
-    fn admit(reply_ticket: Ticket, proxy: HostProxy, owner: isize, label: String) -> Result<Self, String> {
+    fn admit(
+        reply_ticket: Ticket,
+        proxy: HostProxy,
+        #[cfg_attr(not(windows), allow(unused_variables))] owner: isize,
+        #[cfg_attr(not(windows), allow(unused_variables))] label: String,
+    ) -> Result<Self, String> {
         let endpoint = proxy
             .control_endpoint(
                 notification::SlotKind::Confirmation,
@@ -52,11 +59,19 @@ impl ConfirmationNotificationProducer {
                 proxy.fail(reason);
                 format!("Confirmation notification admission: {reason:?}")
             })?;
-        Ok(Self { reply_ticket, proxy, endpoint, owner, label })
+        Ok(Self {
+            reply_ticket,
+            proxy,
+            endpoint,
+            #[cfg(windows)]
+            owner,
+            #[cfg(windows)]
+            label,
+        })
     }
-    fn run(self) {
+    fn run(self, work: impl FnOnce() -> Result<Choice, String>) {
         self.endpoint.start();
-        let outcome = show(self.owner, &self.label, &self.reply_ticket);
+        let outcome = run_guarded(work);
         let _ = self.publish(outcome);
     }
     fn publish(self, outcome: Result<Choice, String>) -> Result<(), notification::SendRefusal> {
@@ -175,6 +190,9 @@ impl App {
         if cfg!(windows) && owner == 0 {
             return;
         }
+        if cfg!(not(windows)) && self.gfx.is_none() {
+            return;
+        }
         let label = self
             .view
             .editor()
@@ -185,11 +203,60 @@ impl App {
         self.launch_confirmation(ticket, owner, label);
     }
     fn launch_confirmation(&mut self, ticket: Ticket, owner: isize, label: String) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let parent = self.gfx.as_ref().map(|gfx| gfx.window.clone());
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if parent.is_none() {
+            self.view.cancel_close_intent();
+            self.view.set_notice("Cannot open confirmation: window unavailable".into());
+            return;
+        }
         self.submit_confirmation(ticket, move |reply_ticket, proxy| {
-            let capture = ConfirmationNotificationProducer::admit(reply_ticket, proxy, owner, label)?;
+            let capture = ConfirmationNotificationProducer::admit(reply_ticket, proxy, owner, label.clone())?;
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let dialog_future = if matches!(capture.reply_ticket, Ticket::Binary(_)) {
+                None
+            } else {
+                // Construct and attach the sheet on the GUI main thread only
+                // after admission checks pass (AppKit requires NSAlert on the
+                // main thread).
+                let dialog = rfd::AsyncMessageDialog::new()
+                    .set_title("Kwil")
+                    .set_description(format!(
+                        "Save changes to {label}?\nYour changes will be lost if you don't save them."
+                    ))
+                    .set_buttons(rfd::MessageButtons::YesNoCancelCustom(
+                        "Save".into(),
+                        "Don't Save".into(),
+                        "Cancel".into(),
+                    ))
+                    .set_parent(parent.as_deref().unwrap());
+                let future: std::pin::Pin<Box<dyn std::future::Future<Output = rfd::MessageDialogResult> + Send>> =
+                    Box::pin(dialog.show());
+                Some(future)
+            };
             std::thread::Builder::new()
                 .name("kwil-close-confirmation".into())
-                .spawn(move || capture.run())
+                .spawn(move || {
+                    #[cfg(windows)]
+                    {
+                        let owner = capture.owner;
+                        let label = capture.label.clone();
+                        let purpose = capture.reply_ticket.clone();
+                        capture.run(move || show(owner, &label, &purpose));
+                    }
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
+                    {
+                        capture.run(move || match dialog_future {
+                            Some(future) => Ok(choice_from_rfd(pollster::block_on(future))),
+                            None => Err("use the owned binary prompt".into()),
+                        });
+                    }
+                    #[cfg(all(not(windows), not(any(target_os = "macos", target_os = "linux"))))]
+                    {
+                        capture.run(|| Err("native close confirmation is unavailable on this platform".into()));
+                    }
+                })
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         });
@@ -338,22 +405,20 @@ fn show(owner: isize, label: &str, purpose: &Ticket) -> Result<Choice, String> {
         Choice::from_button(button)
     })
 }
-#[cfg(not(windows))]
-fn show(_: isize, label: &str, purpose: &Ticket) -> Result<Choice, String> {
-    if matches!(purpose, Ticket::Binary(_)) {
-        return Err("use the owned binary prompt".into());
-    }
-    let result = rfd::MessageDialog::new()
-        .set_title("Kwil")
-        .set_description(format!("Save changes to {label}?\nYour changes will be lost if you don't save them."))
-        .set_buttons(rfd::MessageButtons::YesNoCancelCustom("Save".into(), "Don't Save".into(), "Cancel".into()))
-        .show();
-    Ok(match result {
+fn run_guarded(work: impl FnOnce() -> Result<Choice, String>) -> Result<Choice, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err("Close confirmation dialog panicked".into()))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn choice_from_rfd(result: rfd::MessageDialogResult) -> Choice {
+    match result {
         rfd::MessageDialogResult::Custom(label) if label == "Save" => Choice::Save,
         rfd::MessageDialogResult::Custom(label) if label == "Don't Save" => Choice::Discard,
         _ => Choice::Cancel,
-    })
+    }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,5 +433,12 @@ mod tests {
         assert!(!ticket.matches(&view));
         view.cancel_close_intent();
         assert!(Ticket::capture(&view).is_none());
+    }
+
+    #[test]
+    fn guarded_confirmation_converts_panic_into_error_outcome() {
+        let result = run_guarded(|| panic!("simulated dialog panic"));
+        assert!(result.is_err());
+        assert!(matches!(run_guarded(|| Ok(Choice::Discard)), Ok(Choice::Discard)));
     }
 }
