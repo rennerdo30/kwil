@@ -753,6 +753,7 @@ struct App {
     search_dirty: bool,
     search_unfocused: bool,
     search_area: Option<Rect>,
+    compare_hover_row: Option<usize>,
     search_view: search_view::View,
     goto: Option<palette_ui::GoToPrompt>,
     goto_epoch: u64,
@@ -970,6 +971,7 @@ pub fn run_workspace_with_external_open(
                 search_dirty: false,
                 search_unfocused: false,
                 search_area: None,
+                compare_hover_row: None,
                 search_view: Default::default(),
                 goto: None,
                 goto_epoch: 0,
@@ -2016,12 +2018,18 @@ impl App {
                     self.apply(damage);
                     return;
                 }
+                Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::Home | NamedKey::End) => {
+                    self.save_path_move_cursor(&ev.logical_key);
+                }
                 Key::Named(NamedKey::Backspace) => {
-                    self.save_path.as_mut().unwrap().pop();
+                    self.save_path_delete(false);
+                }
+                Key::Named(NamedKey::Delete) => {
+                    self.save_path_delete(true);
                 }
                 _ => {
                     if let Some(text) = ev.text.filter(|text| !text.chars().any(char::is_control)) {
-                        self.save_path.as_mut().unwrap().push_str(text);
+                        self.save_path_insert(text);
                     }
                 }
             }
@@ -2883,9 +2891,16 @@ impl App {
             damage.push(tabs::rect(body));
         }
         if self.view.compare.open && body_changed {
-            compare_ui::draw(&self.view.compare, body_pixels, bw, font, self.ui_font.as_mut(), |row| {
-                p.full || p.rows.contains(&row) || document_rows().any(|dirty| dirty == row)
-            });
+            let hover_row = self.compare_hover_row;
+            compare_ui::draw_with_hover(
+                &self.view.compare,
+                body_pixels,
+                bw,
+                font,
+                self.ui_font.as_mut(),
+                hover_row,
+                |row| p.full || p.rows.contains(&row) || document_rows().any(|dirty| dirty == row),
+            );
             for row in
                 (0..rows).filter(|row| p.full || p.rows.contains(row) || document_rows().any(|dirty| dirty == *row))
             {
@@ -2915,11 +2930,13 @@ impl App {
         ] {
             if dirty && let Some(area) = area.take() {
                 content_restored = true;
-                tabs::composite(body_pixels, bw, pixels, w, body, Rect { x: 0, y: 0, w: bw, h: bh });
-                draw_chrome(chrome_frame, &self.menu, pixels, w, self.ui_font.as_mut(), theme, &self.ui, hover);
-                p.status = true;
                 damage.push(area);
             }
+        }
+        if content_restored {
+            tabs::composite(body_pixels, bw, pixels, w, body, Rect { x: 0, y: 0, w: bw, h: bh });
+            draw_chrome(chrome_frame, &self.menu, pixels, w, self.ui_font.as_mut(), theme, &self.ui, hover);
+            p.status = true;
         }
         if p.status {
             self.status_hits = chrome::draw_status(
@@ -3296,6 +3313,9 @@ impl App {
                     }
                 }
                 gpu::Presented::Failed(error) => {
+                    // Transient stalls return Presented::Deferred instead; only
+                    // unrecoverable failures drop the GPU presenter (never
+                    // spin-loop re-init because gpu_started stays true).
                     eprintln!("kwil GPU presentation failed; using CPU: {error}");
                     self.gpu = None;
                     self.presenter_gpu = false;
@@ -4089,7 +4109,6 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
-        self.accessibility_dirty = true;
         self.compare_ready();
         let d = match ev {
             UserEvent::Accessibility(event) => {
@@ -4601,7 +4620,17 @@ impl ApplicationHandler<UserEvent> for App {
                 host.process(&gfx.window, &ev);
             }
         }
-        if !matches!(ev, WindowEvent::RedrawRequested | WindowEvent::CursorMoved { .. }) {
+        if matches!(
+            ev,
+            WindowEvent::KeyboardInput { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::Ime(_)
+                | WindowEvent::Focused(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::ThemeChanged(_)
+                | WindowEvent::DroppedFile(_)
+        ) {
             self.accessibility_dirty = true;
         }
         if !self.startup_fonts.finished {
@@ -4792,6 +4821,20 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if self.drag.is_none() && !self.selecting && !self.settings_open() && !self.palette_open() {
                     self.update_hover();
+                }
+                let next_compare_hover = (self.view.compare.open
+                    && self.body_area().contains(self.pointer.0, self.pointer.1))
+                .then(|| self.pointer.1.saturating_sub(self.body_area().y) / self.ch().max(1));
+                if next_compare_hover != self.compare_hover_row {
+                    let mut rows = Vec::new();
+                    if let Some(old) = self.compare_hover_row {
+                        rows.push(old);
+                    }
+                    if let Some(new) = next_compare_hover {
+                        rows.push(new);
+                    }
+                    self.compare_hover_row = next_compare_hover;
+                    self.apply(Damage { rows, ..Default::default() });
                 }
                 if let Some(drag) = self.drag {
                     let body = self.body_area();
@@ -5143,10 +5186,14 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::CursorLeft { .. } => {
-                if self.hover != chrome::Hover::None {
+                if self.hover != chrome::Hover::None || self.compare_hover_row.is_some() {
+                    let mut rows = Vec::new();
+                    if let Some(old) = self.compare_hover_row.take() {
+                        rows.push(old);
+                    }
                     self.hover = chrome::Hover::None;
                     self.chrome_dirty = true;
-                    self.apply(Damage { status: true, ..Default::default() });
+                    self.apply(Damage { rows, status: true, ..Default::default() });
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -5200,9 +5247,7 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                     if self.logs.is_open() {
-                        if steps != 0 {
-                            self.logs_wheel(steps < 0);
-                        }
+                        let _ = self.logs_wheel_delta(delta);
                         return;
                     }
                     if self.settings_open() {
@@ -5472,6 +5517,47 @@ impl App {
             native.theme(dark, self.policy.remote() || !self.settings_loaded);
         }
     }
+    fn save_path_move_cursor(&mut self, key: &Key) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let Some(text) = self.save_path.as_deref() else { return };
+        let cur = self.prompt_view.cursor.unwrap_or(text.len()).min(text.len());
+        let next = match key {
+            Key::Named(NamedKey::Home) => 0,
+            Key::Named(NamedKey::End) => text.len(),
+            Key::Named(NamedKey::ArrowLeft) => text[..cur].grapheme_indices(true).next_back().map_or(0, |(idx, _)| idx),
+            Key::Named(NamedKey::ArrowRight) => cur + text[cur..].graphemes(true).next().map_or(0, str::len),
+            _ => return,
+        };
+        self.prompt_view.set_cursor(text, next);
+    }
+    fn save_path_delete(&mut self, forward: bool) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let Some(text) = self.save_path.as_mut() else { return };
+        let cur = self.prompt_view.cursor.unwrap_or(text.len()).min(text.len());
+        let mut cur = cur;
+        while cur > 0 && !text.is_char_boundary(cur) {
+            cur -= 1;
+        }
+        if forward {
+            if let Some(g) = text[cur..].graphemes(true).next() {
+                let end = cur + g.len();
+                text.replace_range(cur..end, "");
+            }
+            self.prompt_view.set_cursor(text, cur);
+        } else if let Some((start, _)) = text[..cur].grapheme_indices(true).next_back() {
+            text.replace_range(start..cur, "");
+            self.prompt_view.set_cursor(text, start);
+        }
+    }
+    fn save_path_insert(&mut self, insert: &str) {
+        let Some(text) = self.save_path.as_mut() else { return };
+        let mut cur = self.prompt_view.cursor.unwrap_or(text.len()).min(text.len());
+        while cur > 0 && !text.is_char_boundary(cur) {
+            cur -= 1;
+        }
+        text.insert_str(cur, insert);
+        self.prompt_view.set_cursor(text, cur + insert.len());
+    }
     fn start_gpu(&mut self) {
         #[cfg(feature = "gpu")]
         if self.settings_loaded
@@ -5542,5 +5628,23 @@ mod input_ux_tests {
         let text = app.chrome_frame.as_ref().unwrap().geometry.text;
         app.pointer = (text.x + 10, text.y + 10);
         assert_eq!(app.pointer_cursor(), CursorIcon::Text);
+    }
+
+    #[test]
+    fn save_path_cursor_keys_edit_and_delete_in_place() {
+        let (mut app, _rx) = search_ui::host_dispatch_tests::host("x");
+        app.save_path = Some("abé.txt".into());
+        app.prompt_view.set_cursor("abé.txt", "abé.txt".len());
+        app.save_path_move_cursor(&Key::Named(NamedKey::Home));
+        assert_eq!(app.prompt_view.cursor, Some(0));
+        app.save_path_move_cursor(&Key::Named(NamedKey::ArrowRight));
+        app.save_path_insert("_");
+        assert_eq!(app.save_path.as_deref(), Some("a_bé.txt"));
+        assert_eq!(app.prompt_view.cursor, Some(2));
+        app.save_path_delete(true);
+        assert_eq!(app.save_path.as_deref(), Some("a_é.txt"));
+        app.save_path_move_cursor(&Key::Named(NamedKey::End));
+        app.save_path_delete(false);
+        assert_eq!(app.save_path.as_deref(), Some("a_é.tx"));
     }
 }

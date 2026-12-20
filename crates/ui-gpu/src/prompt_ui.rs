@@ -57,8 +57,7 @@ impl View {
         cursor
     }
 
-    #[cfg(test)]
-    fn set_cursor(&mut self, text: &str, pos: usize) {
+    pub(super) fn set_cursor(&mut self, text: &str, pos: usize) {
         let mut clamped = pos.min(text.len());
         while clamped > 0 && !text.is_char_boundary(clamped) {
             clamped -= 1;
