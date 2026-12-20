@@ -70,6 +70,7 @@ impl LogAppearance {
         }
     }
     fn apply(&self, page: &mut ViewportPage) {
+        let cancel = (!self.rules.is_empty()).then(|| Arc::new(AtomicBool::new(false)));
         for row in &mut page.rows {
             if !self.detect_levels {
                 // The log lexer identifies the severity token in its bounded prefix.
@@ -79,22 +80,23 @@ impl LogAppearance {
                     row.bytes.get(start..end).is_none_or(|bytes| Level::parse(bytes).is_none())
                 });
             }
-            for (pattern, color) in &self.rules {
-                let cancel = Arc::new(AtomicBool::new(false));
-                if kwil_core_search::search(
-                    row.bytes.as_slice(),
-                    pattern,
-                    0..row.bytes.len() as u64,
-                    kwil_core_search::SearchMode::Count,
-                    &cancel,
-                    |_| {},
-                    |_| {},
-                )
-                .is_ok_and(|result| result.count > 0)
-                {
-                    row.color = Some(*color);
-                    row.spans.clear();
-                    break;
+            if let Some(cancel) = &cancel {
+                for (pattern, color) in &self.rules {
+                    if kwil_core_search::search(
+                        row.bytes.as_slice(),
+                        pattern,
+                        0..row.bytes.len() as u64,
+                        kwil_core_search::SearchMode::Count,
+                        cancel,
+                        |_| {},
+                        |_| {},
+                    )
+                    .is_ok_and(|result| result.count > 0)
+                    {
+                        row.color = Some(*color);
+                        row.spans.clear();
+                        break;
+                    }
                 }
             }
         }
