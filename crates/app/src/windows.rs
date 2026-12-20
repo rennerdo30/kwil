@@ -1,6 +1,10 @@
 //! Windows console attachment and the console-to-GUI startup handshake.
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::process::{Command, ExitCode, Stdio};
+
+/// Exit code returned by `kwil.exe` when launched by `kwil.com` to signal a
+/// recoverable GUI initialization failure so the console launcher falls back to TUI.
+pub const GUI_STARTUP_FAILED_EXIT: u8 = 75;
 
 pub fn attach_parent_console() {
     use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
@@ -27,7 +31,7 @@ pub fn first_frame() {
         } == 0
         {
             report_gui_failure(&std::io::Error::last_os_error());
-            std::process::exit(75);
+            std::process::exit(i32::from(GUI_STARTUP_FAILED_EXIT));
         }
         Some(std::fs::File::from(unsafe { OwnedHandle::from_raw_handle(handle.cast()) }))
     } else {
@@ -40,26 +44,35 @@ pub fn first_frame() {
         } else {
             eprintln!("kwil: cannot detach GUI console: {error}");
         }
-        std::process::exit(75);
+        std::process::exit(i32::from(GUI_STARTUP_FAILED_EXIT));
     }
-    release_standard_handles();
+    // Preserve redirected stderr on direct `kwil.exe 2>err.log` invocations so
+    // errors emitted after the first frame are not lost. Console-launched GUI
+    // children still close all three handles so `kwil.com`'s pipes reach EOF.
+    let keep_stderr = ipc.is_none() && !std::io::stderr().is_terminal();
+    release_standard_handles(keep_stderr);
     if let Some(out) = ipc.as_mut() {
         let _ = writeln!(out, "kwil: GUI ready");
         let _ = out.flush();
     }
 }
 
-fn release_standard_handles() {
+fn release_standard_handles(keep_stderr: bool) {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Console::{
         GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
     };
     let kinds = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE];
     let handles = kinds.map(|kind| unsafe { GetStdHandle(kind) });
+    let preserved = if keep_stderr { handles[2] } else { std::ptr::null_mut() };
     for (i, kind) in kinds.into_iter().enumerate() {
+        if keep_stderr && kind == STD_ERROR_HANDLE {
+            continue;
+        }
         unsafe { SetStdHandle(kind, std::ptr::null_mut()) };
         let handle = handles[i];
-        if !handle.is_null() && handle != INVALID_HANDLE_VALUE && !handles[..i].contains(&handle) {
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE && handle != preserved && !handles[..i].contains(&handle)
+        {
             unsafe { CloseHandle(handle) };
         }
     }
@@ -128,13 +141,20 @@ pub fn launch_gui() -> Result<ExitCode, String> {
                 return Err(format!("GUI startup failed (PID {pid})"));
             }
             let status = child.wait().map_err(|e| e.to_string())?;
-            if status.code() == Some(75) {
-                Err(result
+            if status.code() == Some(i32::from(GUI_STARTUP_FAILED_EXIT)) {
+                let message = result
                     .ok()
+                    .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "GUI initialization failed".into())
-                    .trim()
-                    .to_owned())
+                    .or_else(|| {
+                        errors
+                            .recv_timeout(std::time::Duration::from_secs(1))
+                            .ok()
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| "GUI initialization failed".into());
+                Err(message)
             } else {
                 if let Ok(text) = errors.recv_timeout(std::time::Duration::from_secs(1))
                     && !text.trim().is_empty()

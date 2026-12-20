@@ -58,10 +58,10 @@ struct Args {
 
 fn join_primary_instance(
     hidden: bool,
-    new_window: bool,
+    independent_window: bool,
     namespace: Option<&std::ffi::OsStr>,
 ) -> Result<bool, &'static str> {
-    if new_window {
+    if independent_window {
         return Ok(false);
     }
     if !hidden {
@@ -72,6 +72,15 @@ fn join_primary_instance(
         Some(namespace) if namespace.to_str().is_some_and(|value| value.starts_with("kwil-test-")) => Ok(true),
         Some(_) => Err("hidden IPC requires a kwil-test- namespace"),
     }
+}
+
+fn recoverable_gui_start_failure(reason: &kwil_ui_gpu::GuiStartReason) -> bool {
+    matches!(
+        reason,
+        kwil_ui_gpu::GuiStartReason::Admission(_)
+            | kwil_ui_gpu::GuiStartReason::Markdown(_)
+            | kwil_ui_gpu::GuiStartReason::EventLoop(_)
+    )
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -232,6 +241,10 @@ fn run_app(console_launcher: bool) -> ExitCode {
                     println!("Updated to {v}; restart Kwil to use it");
                     ExitCode::SUCCESS
                 }
+                Ok(kwil_update::Outcome::Staged(v)) => {
+                    println!("Update {v} staged; it will finish installing after Kwil exits");
+                    ExitCode::SUCCESS
+                }
                 Err(e) => {
                     eprintln!("kwil: update failed: {e}");
                     ExitCode::FAILURE
@@ -319,10 +332,11 @@ fn run_app(console_launcher: bool) -> ExitCode {
         })
     };
     // Hidden IPC checks require an explicit test namespace; default hidden runs
-    // never join or claim the owner's live instance.
+    // never join or claim the owner's live instance. Explicit --tui or
+    // --renderer requests must not be swallowed by forwarding to a running GUI.
     let join_primary = match join_primary_instance(
         args.hidden,
-        args.new_window || args.restore_window.is_some(),
+        args.new_window || args.restore_window.is_some() || args.tui || args.renderer.is_some(),
         std::env::var_os("KWIL_INSTANCE_NAMESPACE").as_deref(),
     ) {
         Ok(join) => join,
@@ -501,17 +515,24 @@ fn run_app(console_launcher: bool) -> ExitCode {
             external_ready(),
         ) {
             ControlFlow::Continue(Ok(())) => return ExitCode::SUCCESS,
-            ControlFlow::Break(refusal)
-                if after_gui_failure(in_terminal) == Frontend::Tui
-                    && matches!(
-                        &refusal.reason,
-                        kwil_ui_gpu::GuiStartReason::Admission(_)
-                            | kwil_ui_gpu::GuiStartReason::Markdown(_)
-                            | kwil_ui_gpu::GuiStartReason::EventLoop(_)
-                    ) =>
-            {
-                eprintln!("kwil: {:?}; using the terminal UI", refusal.reason);
-                (refusal.workspace, refusal.budget)
+            ControlFlow::Break(refusal) if recoverable_gui_start_failure(&refusal.reason) => {
+                #[cfg(windows)]
+                if windows::gui_child() {
+                    windows::report_gui_failure(&format!("{:?}", refusal.reason));
+                    return ExitCode::from(windows::GUI_STARTUP_FAILED_EXIT);
+                }
+                if after_gui_failure(in_terminal) == Frontend::Tui {
+                    eprintln!("kwil: {:?}; using the terminal UI", refusal.reason);
+                    (refusal.workspace, refusal.budget)
+                } else {
+                    let retained = std::mem::ManuallyDrop::new(refusal);
+                    presentation.report(
+                        &format!("kwil: GUI startup retained: {:?}", retained.reason),
+                        |message| eprintln!("{message}"),
+                        dialog,
+                    );
+                    return ExitCode::FAILURE;
+                }
             }
             ControlFlow::Break(refusal) => {
                 let retained = std::mem::ManuallyDrop::new(refusal);
@@ -523,6 +544,26 @@ fn run_app(console_launcher: bool) -> ExitCode {
                 return ExitCode::FAILURE;
             }
             ControlFlow::Continue(Err(kwil_ui_gpu::GuiError::Shutdown(failure))) => {
+                #[cfg(windows)]
+                if windows::gui_child() {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    match failure.recover_unstarted(deadline) {
+                        ControlFlow::Continue(original) => {
+                            drop(original);
+                            windows::report_gui_failure(&"GUI failed to start; falling back to terminal UI");
+                            return ExitCode::from(windows::GUI_STARTUP_FAILED_EXIT);
+                        }
+                        ControlFlow::Break(failure) => {
+                            let retained = std::mem::ManuallyDrop::new(failure);
+                            presentation.report(
+                                &format!("kwil: {}", **retained),
+                                |message| eprintln!("{message}"),
+                                dialog,
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
                 if after_gui_failure(in_terminal) == Frontend::Tui {
                     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                     match failure.recover_unstarted(deadline) {
@@ -702,6 +743,23 @@ mod isolation_tests {
         assert!(join_primary_instance(true, false, Some(std::ffi::OsStr::new("kwil-test-123"))).unwrap());
         assert!(!join_primary_instance(true, true, Some(std::ffi::OsStr::new("kwil-test-123"))).unwrap());
         assert!(join_primary_instance(false, false, None).unwrap());
+    }
+
+    #[test]
+    fn tui_and_renderer_flags_bypass_primary_forwarding() {
+        for args in
+            [vec!["--tui", "note.txt"], vec!["--renderer", "cpu", "note.txt"], vec!["--renderer=gpu", "note.txt"]]
+        {
+            let parsed = parse_args_values(args.into_iter().map(Into::into)).unwrap();
+            let independent =
+                parsed.new_window || parsed.restore_window.is_some() || parsed.tui || parsed.renderer.is_some();
+            assert!(independent);
+            assert!(!join_primary_instance(false, independent, None).unwrap());
+        }
+        assert!(recoverable_gui_start_failure(&kwil_ui_gpu::GuiStartReason::Admission(
+            kwil_view_model::visual_rows::WrapError::Admission("test")
+        )));
+        assert!(!recoverable_gui_start_failure(&kwil_ui_gpu::GuiStartReason::UnstartedRequired));
     }
 
     #[test]

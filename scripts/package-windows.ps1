@@ -32,13 +32,30 @@ Copy-Item $Notices (Join-Path $stage 'THIRD-PARTY-NOTICES.txt')
 
 Compress-Archive -Path $stage -DestinationPath (Join-Path $OutDir "$name.zip")
 
-$makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
-if (!$makensis) { $makensis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe' }
-if (!(Test-Path $makensis) -and $InstallNsis) {
+function Resolve-MakeNsis {
+    $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source -and (Test-Path $cmd.Source)) { return $cmd.Source }
+    foreach ($base in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        if ($base) {
+            $candidate = Join-Path $base 'NSIS\makensis.exe'
+            if (Test-Path $candidate) { return $candidate }
+        }
+    }
+    return $null
+}
+
+$makensis = Resolve-MakeNsis
+if (!$makensis -and $InstallNsis) {
     choco install nsis -y --no-progress
     if ($LASTEXITCODE) { throw "choco install nsis failed ($LASTEXITCODE)" }
+    $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if ($machinePath -or $userPath) {
+        $env:Path = (@($machinePath, $userPath, $env:Path) | Where-Object { $_ }) -join ';'
+    }
+    $makensis = Resolve-MakeNsis
 }
-if (!(Test-Path $makensis)) { throw 'makensis.exe (NSIS 3) not found' }
+if (!$makensis) { throw 'makensis.exe (NSIS 3) not found' }
 $setup = Join-Path $OutDir "$name-setup.exe"
 & $makensis -V3 -INPUTCHARSET UTF8 "-DVERSION=$Version" "-DVI_VERSION=$numeric" "-DARCH=$arch" "-DSRC=$stage" "-DOUTFILE=$setup" (Join-Path $root 'installer\kwil.nsi')
 if ($LASTEXITCODE) { throw "makensis failed ($LASTEXITCODE)" }
