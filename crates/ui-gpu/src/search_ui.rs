@@ -1057,6 +1057,7 @@ pub(crate) mod host_dispatch_tests {
                 search_dirty: false,
                 search_unfocused: false,
                 search_area: None,
+                compare_hover_row: None,
                 search_view: Default::default(),
                 goto: None,
                 goto_epoch: 0,
