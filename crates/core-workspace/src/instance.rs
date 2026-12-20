@@ -294,9 +294,22 @@ impl Drop for InstanceServer {
 /// consume `requests`, wake its event loop and open files. Timeout is not permission to
 /// delete an endpoint/start a conflicting instance. Bind uses OS ownership separately.
 pub fn send_files(endpoint: &InstanceEndpoint, request: &OpenFiles, timeout: Duration) -> io::Result<()> {
+    send_files_with_pid(endpoint, request, timeout, |_| {}).map(drop)
+}
+
+/// Worker-only. Like [`send_files`], invoking `on_peer` with the OS-authenticated
+/// primary server PID before sending the request frame (so Windows launchers can
+/// call `AllowSetForegroundWindow` before the primary handles the request), and
+/// returning that PID when the platform exposes it.
+pub fn send_files_with_pid(
+    endpoint: &InstanceEndpoint,
+    request: &OpenFiles,
+    timeout: Duration,
+    on_peer: impl FnOnce(u32),
+) -> io::Result<Option<u32>> {
     endpoint.validate()?;
     let b = request.encode()?;
-    platform::send(endpoint, &b, timeout).map(drop)
+    platform::send(endpoint, &b, timeout, on_peer).map(|connection| connection.peer_pid())
 }
 
 /// Why [`send_files_and_wait`] returned without an outcome.
@@ -315,12 +328,24 @@ pub fn send_files_and_wait(
     request: &OpenFiles,
     timeout: Duration,
 ) -> Result<WaitOutcome, WaitError> {
+    send_files_and_wait_with_peer(endpoint, request, timeout, |_| {})
+}
+
+/// Worker-only. Like [`send_files_and_wait`], invoking `on_peer` with the
+/// OS-authenticated primary server PID before sending the request frame (and
+/// therefore before blocking for the wait outcome).
+pub fn send_files_and_wait_with_peer(
+    endpoint: &InstanceEndpoint,
+    request: &OpenFiles,
+    timeout: Duration,
+    on_peer: impl FnOnce(u32),
+) -> Result<WaitOutcome, WaitError> {
     if request.wait.is_none() {
         return Err(WaitError::NotDelivered(invalid("IPC wait token")));
     }
     endpoint.validate().map_err(WaitError::NotDelivered)?;
     let b = request.encode().map_err(WaitError::NotDelivered)?;
-    let connection = platform::send(endpoint, &b, timeout).map_err(WaitError::NotDelivered)?;
+    let connection = platform::send(endpoint, &b, timeout, on_peer).map_err(WaitError::NotDelivered)?;
     connection.outcome().map_err(WaitError::Lost)
 }
 
@@ -335,11 +360,33 @@ mod tests {
             InstanceEndpoint { runtime_directory: root.clone(), namespace: format!("wire-{}", std::process::id()) };
         let server = InstanceServer::spawn(endpoint.clone()).unwrap();
         server.ready.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-        assert!(platform::send(&endpoint, b"not-a-valid-message", Duration::from_secs(2)).is_err());
-        assert!(platform::send(&endpoint, &vec![0; MAX_IPC_BYTES + 1], Duration::from_secs(2)).is_err());
+        assert!(platform::send(&endpoint, b"not-a-valid-message", Duration::from_secs(2), |_| {}).is_err());
+        assert!(platform::send(&endpoint, &vec![0; MAX_IPC_BYTES + 1], Duration::from_secs(2), |_| {}).is_err());
         let valid = OpenFiles::default();
         send_files(&endpoint, &valid, Duration::from_secs(2)).unwrap();
         assert_eq!(server.requests.recv_timeout(Duration::from_secs(2)).unwrap(), valid);
+        server.shutdown();
+        server.finished.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn send_files_with_pid_reports_authenticated_server_pid() {
+        let root = std::env::temp_dir().join(format!("kwil-pid-wire-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let endpoint =
+            InstanceEndpoint { runtime_directory: root.clone(), namespace: format!("pid-{}", std::process::id()) };
+        let server = InstanceServer::spawn(endpoint.clone()).unwrap();
+        server.ready.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        let mut callback_pid = None;
+        let returned_pid = send_files_with_pid(&endpoint, &OpenFiles::default(), Duration::from_secs(2), |pid| {
+            callback_pid = Some(pid);
+        })
+        .unwrap();
+        assert_eq!(returned_pid, Some(std::process::id()));
+        assert_eq!(callback_pid, Some(std::process::id()));
+        let _ = server.requests.recv_timeout(Duration::from_secs(2)).unwrap();
         server.shutdown();
         server.finished.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
         std::fs::remove_dir_all(root).unwrap();
@@ -476,7 +523,7 @@ mod platform {
     fn name(e: &InstanceEndpoint, user: &User) -> io::Result<Vec<u16>> {
         Ok(wide(&format!("\\\\.\\pipe\\kwil-{}-{}", e.namespace, user.text()?)))
     }
-    fn authenticate(pipe: HANDLE, server: bool, user: &User) -> io::Result<()> {
+    fn authenticate(pipe: HANDLE, server: bool, user: &User) -> io::Result<u32> {
         let mut pid = 0;
         let ok = unsafe {
             if server {
@@ -493,7 +540,7 @@ mod platform {
         if unsafe { EqualSid(user.sid(), peer.sid()) } == 0 {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "foreign IPC peer"));
         }
-        Ok(())
+        Ok(pid)
     }
     // The OVERLAPPED and transfer buffers live until completion, even on cancellation.
     // No cancellation returns before GetOverlappedResult has reaped that operation.
@@ -704,18 +751,29 @@ mod platform {
         }
     }
     /// The launcher's end after admission: it keeps the pipe only to learn the outcome.
-    pub struct Connection(Handle);
+    pub struct Connection {
+        pipe: Handle,
+        peer_pid: Option<u32>,
+    }
     impl Connection {
+        pub fn peer_pid(&self) -> Option<u32> {
+            self.peer_pid
+        }
         pub fn outcome(self) -> io::Result<WaitOutcome> {
             let deadline = Instant::now().checked_add(WAIT_LIMIT).ok_or_else(|| invalid("IPC timeout"))?;
             let mut byte = [0];
-            read(self.0.0, null_mut(), &mut byte, deadline)?;
+            read(self.pipe.0, null_mut(), &mut byte, deadline)?;
             let outcome = WaitOutcome::from_byte(byte[0])?;
-            let _ = write(self.0.0, null_mut(), &[1], deadline);
+            let _ = write(self.pipe.0, null_mut(), &[1], deadline);
             Ok(outcome)
         }
     }
-    pub fn send(e: &InstanceEndpoint, b: &[u8], timeout: Duration) -> io::Result<Connection> {
+    pub fn send(
+        e: &InstanceEndpoint,
+        b: &[u8],
+        timeout: Duration,
+        on_peer: impl FnOnce(u32),
+    ) -> io::Result<Connection> {
         let user = User::current()?;
         let name = name(e, &user)?;
         let deadline = Instant::now().checked_add(timeout).ok_or_else(|| invalid("IPC timeout"))?;
@@ -743,7 +801,11 @@ mod platform {
                 return Err(io::Error::last_os_error());
             }
         };
-        authenticate(pipe.0, true, &user)?;
+        let pid = authenticate(pipe.0, true, &user)?;
+        let peer_pid = (pid != 0).then_some(pid);
+        if let Some(pid) = peer_pid {
+            on_peer(pid);
+        }
         write(pipe.0, null_mut(), &(b.len() as u32).to_le_bytes(), deadline)?;
         write(pipe.0, null_mut(), b, deadline)?;
         let mut ack = [0];
@@ -752,7 +814,7 @@ mod platform {
         if ack != [1] {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "instance inbox full"));
         }
-        Ok(Connection(pipe))
+        Ok(Connection { pipe, peer_pid })
     }
 }
 
@@ -946,17 +1008,23 @@ mod platform {
         }
     }
     /// The launcher's end after admission: it keeps the socket only to learn the outcome.
-    pub struct Connection(UnixStream);
+    pub struct Connection {
+        stream: UnixStream,
+        peer_pid: Option<u32>,
+    }
     impl Connection {
+        pub fn peer_pid(&self) -> Option<u32> {
+            self.peer_pid
+        }
         pub fn outcome(mut self) -> io::Result<WaitOutcome> {
             let deadline = Instant::now().checked_add(WAIT_LIMIT).ok_or_else(|| invalid("IPC timeout"))?;
             let mut byte = [0];
-            read_deadline(&mut self.0, &mut byte, deadline)?;
+            read_deadline(&mut self.stream, &mut byte, deadline)?;
             WaitOutcome::from_byte(byte[0])
         }
     }
     #[cfg(target_os = "linux")]
-    fn authenticate(fd: RawFd) -> io::Result<()> {
+    fn authenticate(fd: RawFd) -> io::Result<Option<u32>> {
         #[repr(C)]
         struct Cred {
             pid: i32,
@@ -974,10 +1042,10 @@ mod platform {
         if len as usize != std::mem::size_of::<Cred>() || cred.uid != uid() {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "foreign IPC peer"));
         }
-        Ok(())
+        Ok(u32::try_from(cred.pid).ok().filter(|&pid| pid != 0))
     }
     #[cfg(not(target_os = "linux"))]
-    fn authenticate(fd: RawFd) -> io::Result<()> {
+    fn authenticate(fd: RawFd) -> io::Result<Option<u32>> {
         unsafe extern "C" {
             fn getpeereid(fd: i32, uid: *mut u32, gid: *mut u32) -> i32;
         }
@@ -989,9 +1057,14 @@ mod platform {
         if peer != uid() {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "foreign IPC peer"));
         }
-        Ok(())
+        Ok(None)
     }
-    pub fn send(e: &InstanceEndpoint, b: &[u8], timeout: Duration) -> io::Result<Connection> {
+    pub fn send(
+        e: &InstanceEndpoint,
+        b: &[u8],
+        timeout: Duration,
+        on_peer: impl FnOnce(u32),
+    ) -> io::Result<Connection> {
         if timeout.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "IPC timeout"));
         }
@@ -1002,7 +1075,10 @@ mod platform {
             return Err(invalid("unsafe IPC directory"));
         }
         let mut s = stage("connect", connect(&directory.join("open.sock"), deadline))?;
-        stage("authenticate", authenticate(s.as_raw_fd()))?;
+        let peer_pid = stage("authenticate", authenticate(s.as_raw_fd()))?;
+        if let Some(pid) = peer_pid {
+            on_peer(pid);
+        }
         stage("write length", write_deadline(&mut s, &(b.len() as u32).to_le_bytes(), deadline))?;
         stage("write payload", write_deadline(&mut s, b, deadline))?;
         let mut ack = [0];
@@ -1010,7 +1086,7 @@ mod platform {
         if ack != [1] {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "instance inbox full"));
         }
-        Ok(Connection(s))
+        Ok(Connection { stream: s, peer_pid })
     }
     // Preserve the original error and its OS code. Development builds identify
     // which platform operation failed; release builds retain no diagnostic I/O.

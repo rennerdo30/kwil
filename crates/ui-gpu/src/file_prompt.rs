@@ -118,12 +118,60 @@ impl App {
             || self.welcome.visible()
             || self.about.open
     }
+    /// Restores (when minimized) and focuses the primary window or its active
+    /// modal popup. Never runs for hidden probe windows.
+    pub(super) fn activate_window(&self) -> bool {
+        if self.opts.hidden {
+            return false;
+        }
+        #[cfg(test)]
+        self.external_activate_calls.set(self.external_activate_calls.get() + 1);
+        let Some(gfx) = &self.gfx else {
+            return false;
+        };
+        #[cfg(windows)]
+        {
+            if !platform::activate_window(gfx.hwnd) {
+                gfx.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+                let app = objc2_app_kit::NSApplication::sharedApplication(mtm);
+                #[allow(deprecated)]
+                app.activateIgnoringOtherApps(true);
+            }
+            if gfx.window.is_minimized() == Some(true) {
+                gfx.window.set_minimized(false);
+            }
+            gfx.window.focus_window();
+        }
+        #[cfg(all(not(windows), not(target_os = "macos")))]
+        {
+            if gfx.window.is_minimized() == Some(true) {
+                gfx.window.set_minimized(false);
+            }
+            gfx.window.focus_window();
+            if !gfx.window.has_focus() {
+                gfx.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+            }
+        }
+        true
+    }
     /// Keep accepted IPC requests in their original fixed 16-slot inbox while
     /// a modal owns a captured document/prompt ticket. No secondary queue.
     pub(super) fn external_open_event(&mut self) -> Damage {
         if self.file_dialogs.exiting() || self.view.wants_exit() {
             self.external_inbox.close();
             return Damage::default();
+        }
+        // Consume the fresh-arrival flag before `external_modal()` returns
+        // early, so an incoming IPC launch brings a modal-blocked window (or
+        // its active popup) forward once without re-activating on deferred
+        // `resume_external_open()` retries.
+        if self.external_activate.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            self.activate_window();
         }
         if self.external_modal() {
             return Damage::default();
@@ -134,10 +182,20 @@ impl App {
         }
         #[cfg(feature = "frame-harness")]
         trace::mark("IPC UI received");
+        let mut opened_any = false;
         for request in requests {
+            let has_files = !request.files.is_empty();
+            if !has_files && request.wait.is_none() {
+                continue;
+            }
+            opened_any |= has_files;
             if let Err(error) = self.view.open_files(request) {
                 self.view.set_notice(format!("Open failed: {error}"));
+                opened_any = true;
             }
+        }
+        if !opened_any {
+            return Damage::default();
         }
         self.sync_file_ui();
         Damage { full: true, status: true, ..Default::default() }
@@ -438,6 +496,64 @@ mod tests {
         assert!(
             matches!(keys.feed_with_selection("ctrl+s".parse().unwrap()), VimResult::Command(call) if call.id == "file.save")
         );
+    }
+
+    #[test]
+    fn empty_external_request_activates_once_and_returns_no_damage() {
+        let (mut app, _rx) = search_ui::host_dispatch_tests::host("existing");
+        let activate = app.external_activate.clone();
+        let (open_external, inbox) = kwil_view_model::document_worker::external_open_channel(move || {
+            activate.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        });
+        app.external_inbox = inbox;
+        open_external(kwil_core_workspace::instance::OpenFiles::default()).unwrap();
+        assert!(app.external_activate.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(app.external_open_event(), Damage::default());
+        assert!(!app.external_activate.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(app.external_activate_calls.get(), 1);
+        assert!(!app.external_inbox.has_pending());
+    }
+
+    #[test]
+    fn fresh_external_open_activates_before_modal_but_deferred_retry_does_not() {
+        let (mut app, rx) = search_ui::host_dispatch_tests::host("existing");
+        let activate = app.external_activate.clone();
+        let wake_seq = app.external_wake_seq.clone();
+        let (open_external, inbox) = kwil_view_model::document_worker::external_open_channel(move || {
+            activate.store(true, std::sync::atomic::Ordering::Release);
+            wake_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
+            Ok(())
+        });
+        app.external_inbox = inbox;
+        app.about.open = true;
+        open_external(kwil_core_workspace::instance::OpenFiles::default()).unwrap();
+        assert_eq!(app.external_open_event(), Damage::default());
+        assert_eq!(app.external_activate_calls.get(), 1, "fresh arrival activates even behind a modal");
+        assert!(!app.external_activate.load(std::sync::atomic::Ordering::Acquire));
+        assert!(app.external_inbox.has_pending(), "request remains deferred behind modal");
+
+        app.about.open = false;
+        app.resume_external_open();
+        assert!(matches!(rx.try_recv(), Ok(UserEvent::OpenExternal)));
+        assert!(
+            !app.external_activate.load(std::sync::atomic::Ordering::Acquire),
+            "deferred retry must not re-arm window activation"
+        );
+        assert_eq!(app.external_open_event(), Damage::default());
+        assert_eq!(app.external_activate_calls.get(), 1, "deferred retry must not re-activate");
+        assert!(!app.external_inbox.has_pending());
+    }
+
+    #[test]
+    fn hidden_window_never_activates_on_external_open() {
+        let (mut app, _rx) = search_ui::host_dispatch_tests::host("existing");
+        app.opts.hidden = true;
+        assert!(!app.activate_window());
+        app.external_activate.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(app.external_open_event(), Damage::default());
+        assert!(!app.external_activate.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(app.external_activate_calls.get(), 0);
     }
 }
 
