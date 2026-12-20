@@ -54,6 +54,8 @@ pub(super) struct View {
     pub area: Option<Rect>,
     hits: Hits<Target>,
     pub hover: Option<Target>,
+    /// True when the user clicked outside the Find card so it shows unfocused styling.
+    pub unfocused: bool,
     /// Panel epoch the geometry was painted for.
     epoch: u64,
     rows_revision: u64,
@@ -317,7 +319,7 @@ pub(super) fn draw(
         let (text, cursor) = panel.text(field);
         let field_w = x.saturating_sub(row.x + s.gap / 2);
         let field_rect = Rect { w: field_w, ..row };
-        let focused = panel.field() == field;
+        let focused = !view.unfocused && panel.field() == field;
         // Only the Find query offers a clear button, and only with text.
         let clear = field == SearchField::Query && !text.is_empty();
         desktop::text_field_with_clear_hover(
@@ -552,7 +554,7 @@ fn draw_files(
                 text,
                 cursor,
                 placeholder: label(field),
-                focused: panel.field() == field,
+                focused: !view.unfocused && panel.field() == field,
                 hovered: view.hover == Some(Target::Field(field)),
                 search: field == SearchField::Query,
                 clear,
