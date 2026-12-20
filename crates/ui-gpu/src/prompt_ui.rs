@@ -26,6 +26,8 @@ pub(super) enum Target {
 #[derive(Default)]
 pub(super) struct View {
     pub area: Option<Rect>,
+    /// Actual path text input rectangle (excludes card padding and buttons).
+    pub input_rect: Option<Rect>,
     hits: Hits<Target>,
     pub hover: Option<Target>,
     /// Prompt generation the geometry belongs to.
@@ -151,6 +153,7 @@ pub(super) fn draw(
 ) -> Option<Rect> {
     view.hits = Hits::default();
     view.area = None;
+    view.input_rect = None;
     let prompt = view_model.file_prompt()?;
     let recent: Vec<&Path> = if prompt.kind.choices().is_empty() {
         view_model.session().recent().iter().take(RECENT_ROWS).map(PathBuf::as_path).collect()
@@ -178,6 +181,7 @@ fn draw_card(
 ) -> Option<Rect> {
     view.hits = Hits::default();
     view.area = None;
+    view.input_rect = None;
     let c = Colors::new(theme);
     let s = Sizes::new(m);
     let row_h = s.list_row_tall;
@@ -284,6 +288,7 @@ fn draw_card(
         _ => {
             let browse_w = if native_dialog { desktop::button_width(font, "Browse…", &s) + s.gap } else { 0 };
             let field = Rect { x: inner.x, y, w: inner.w.saturating_sub(browse_w), h: s.control };
+            view.input_rect = Some(field);
             let cursor = view.cursor_for(text);
             desktop::text_field(
                 pixels,

@@ -123,7 +123,7 @@ impl Native {
 /// `request_user_attention`.
 pub(crate) fn activate_window(owner_hwnd: isize) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GetLastActivePopup, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        GetLastActivePopup, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
     };
     let owner = owner_hwnd as HWND;
     if owner.is_null() {
@@ -134,7 +134,7 @@ pub(crate) fn activate_window(owner_hwnd: isize) -> bool {
             ShowWindow(owner, SW_RESTORE);
         }
         let popup = GetLastActivePopup(owner);
-        let target = if popup.is_null() { owner } else { popup };
+        let target = if popup.is_null() || IsWindowVisible(popup) == 0 { owner } else { popup };
         SetForegroundWindow(target) != 0
     }
 }

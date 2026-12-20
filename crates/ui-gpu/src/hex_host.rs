@@ -644,7 +644,8 @@ impl App {
             }
         }
         if active {
-            let rows = self.text_rows();
+            // Reserve row 0 for the fixed 00..0F hex header.
+            let rows = self.text_rows().saturating_sub(1);
             if self.view.hex_session().is_some_and(|s| s.view().rows() != rows.min(kwil_view_model::hex::MAX_ROWS)) {
                 self.view.set_hex_rows(rows);
                 return kwil_view_model::hex_session::body_damage();
@@ -899,7 +900,7 @@ impl App {
         let body = self.body_area();
         let height = body.height.saturating_sub(self.ui.bar);
         let width = body.width.saturating_sub(self.ui.bar);
-        let visible = (height / self.ch().max(1)).min(kwil_view_model::hex::MAX_ROWS) as u64;
+        let visible = (height / self.ch().max(1)).saturating_sub(1).min(kwil_view_model::hex::MAX_ROWS) as u64;
         let (top, total) = self.view.hex_session().map_or((0, 1), |s| {
             (s.view().top(), s.source().map_or(1, |source| kwil_view_model::hex::HexView::row_count(source.len)))
         });

@@ -247,7 +247,9 @@ impl App {
                         }
                     }
                     WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
-                        self.about.focus = None;
+                        if self.about.focus.take().is_some() {
+                            redraw = true;
+                        }
                         if let Some(action) = self.desktop_window.as_ref().and_then(|d| self.about.hit(d.pointer)) {
                             self.about_action(action);
                             redraw = true;

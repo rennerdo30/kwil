@@ -36,17 +36,26 @@ impl Worker {
         let cancel = cancelled.clone();
         let occupied = busy.clone();
         thread::Builder::new().name("kwil-file-dialog".into()).spawn(move || {
-            complete(Event::Ready);
-            while let Ok((request, reply)) = receiver.recv() {
-                let path = pollster::block_on(reply).map(|file| file.path().to_path_buf());
-                let outcome = match path {
-                    Some(path) if !cancel.load(Ordering::Acquire) => Outcome::Accepted(path),
-                    _ => Outcome::Cancelled,
-                };
-                occupied.store(false, Ordering::Release);
-                complete(Event::Completed { ticket: *request.ticket, outcome });
-            }
-            complete(Event::Stopped(Ok(())));
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                complete(Event::Ready);
+                while let Ok((request, reply)) = receiver.recv() {
+                    // Note: rfd 0.18 returns only Option<FileHandle> from
+                    // AsyncFileDialog::{pick_file, save_file}, so portal or
+                    // backend errors cannot be distinguished from user cancel.
+                    let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        pollster::block_on(reply).map(|file| file.path().to_path_buf())
+                    })) {
+                        Ok(Some(path)) if !cancel.load(Ordering::Acquire) => Outcome::Accepted(path),
+                        Ok(_) => Outcome::Cancelled,
+                        Err(_) => Outcome::Failed("file dialog worker panicked".into()),
+                    };
+                    occupied.store(false, Ordering::Release);
+                    complete(Event::Completed { ticket: *request.ticket, outcome });
+                }
+            }))
+            .map_err(|_| "file dialog worker panicked".to_string());
+            occupied.store(false, Ordering::Release);
+            complete(Event::Stopped(result));
         })?;
         Ok(Self { dialog: rfd::AsyncFileDialog::new(), sender: Some(sender), cancelled, busy })
     }
@@ -60,8 +69,13 @@ impl Port for Worker {
         }
         self.cancelled.store(false, Ordering::Release);
         let mut dialog = self.dialog.clone().set_directory(&request.directory);
-        if let Some(name) = &request.suggested_name {
-            dialog = dialog.set_file_name(name.to_string_lossy());
+        // Never prefill a suggested name on Open prompts, and skip non-UTF-8
+        // names because rfd::AsyncFileDialog::set_file_name accepts only String
+        // (lossy replacement would corrupt the suggested filename).
+        if request.ticket.kind() != FilePromptKind::Open
+            && let Some(name) = request.suggested_name.as_deref().and_then(|s| s.to_str())
+        {
+            dialog = dialog.set_file_name(name);
         }
         // rfd constructs the AppKit sheet here, on winit's main thread. Its
         // future is awaited on the worker so the GUI keeps pumping events.
