@@ -1,7 +1,8 @@
 //! Startup ownership and a bounded bridge from local IPC to either frontend.
 //! Socket/pipe I/O happens before the event loop or on the dedicated IPC workers.
 use kwil_core_workspace::instance::{
-    InstanceEndpoint, InstanceServer, OpenFiles, WaitError, WaitOutcome, Waits, send_files, send_files_and_wait,
+    InstanceEndpoint, InstanceServer, OpenFiles, WaitError, WaitOutcome, Waits, send_files_and_wait_with_peer,
+    send_files_with_pid,
 };
 use kwil_view_model::document_worker::ExternalOpen;
 use std::{
@@ -49,9 +50,22 @@ fn runtime_root(runtime: Option<PathBuf>, home: Option<PathBuf>) -> io::Result<P
     Ok(root)
 }
 
+/// Grants the target primary process permission to bring its window to the
+/// foreground on Windows. No-op on other platforms.
+pub(crate) fn allow_foreground(pid: u32) {
+    #[cfg(windows)]
+    if pid != 0 {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = pid;
+}
+
 pub fn try_forward(endpoint: &InstanceEndpoint, files: &OpenFiles) -> io::Result<bool> {
-    match send_files(endpoint, files, CONNECT_TIMEOUT) {
-        Ok(()) => Ok(true),
+    match send_files_with_pid(endpoint, files, CONNECT_TIMEOUT, allow_foreground) {
+        Ok(_) => Ok(true),
         Err(error) if absent_owner(&error) => Ok(false),
         // A timeout, refused admission, or failed authentication never permits
         // deleting the endpoint or opening a competing editor instance.
@@ -105,7 +119,7 @@ pub fn wait_token() -> u64 {
 /// Sends `files` (carrying a wait token) to the running editor and blocks until
 /// every file is closed, the editor quits, or it dies.
 pub fn forward_and_wait(endpoint: &InstanceEndpoint, files: &OpenFiles) -> WaitResult {
-    match send_files_and_wait(endpoint, files, CONNECT_TIMEOUT) {
+    match send_files_and_wait_with_peer(endpoint, files, CONNECT_TIMEOUT, allow_foreground) {
         Ok(outcome) => WaitResult::Finished(outcome),
         Err(WaitError::NotDelivered(error)) if absent_owner(&error) => WaitResult::NoPrimary,
         Err(WaitError::NotDelivered(error)) => WaitResult::Refused(error),
@@ -169,7 +183,7 @@ pub fn claim(endpoint: InstanceEndpoint, files: &OpenFiles) -> io::Result<Start>
 fn forward_after_claim_loss(endpoint: &InstanceEndpoint, files: &OpenFiles) -> io::Result<()> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     retry_pre_admission(
-        |budget| send_files(endpoint, files, budget),
+        |budget| send_files_with_pid(endpoint, files, budget, allow_foreground).map(drop),
         || deadline.saturating_duration_since(Instant::now()),
         || std::thread::park_timeout(Duration::from_millis(2)),
     )

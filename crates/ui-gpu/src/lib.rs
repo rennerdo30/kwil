@@ -752,6 +752,10 @@ struct App {
     on_external_ready: Option<Box<dyn FnOnce(ExternalOpen)>>,
     external_open: Option<ExternalOpen>,
     external_inbox: kwil_view_model::document_worker::ExternalOpenInbox,
+    external_activate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    external_wake_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    external_activate_calls: std::cell::Cell<usize>,
     font_thread: Option<document_ui::StartupFont<Font>>,
     font_size: Option<std::sync::mpsc::SyncSender<f32>>,
     font: Option<Font>,
@@ -872,7 +876,13 @@ pub fn run_workspace_with_external_open(
             origin.receiver_mut().set_control_flow(ControlFlow::Wait);
             let proxy = proxy.clone();
             let open_proxy = proxy.clone();
+            let external_activate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let external_wake_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let wake_activate = external_activate.clone();
+            let wake_seq = external_wake_seq.clone();
             let (external_open, external_inbox) = kwil_view_model::document_worker::external_open_channel(move || {
+                wake_activate.store(true, std::sync::atomic::Ordering::Release);
+                wake_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
                 open_proxy
                     .send_event(UserEvent::OpenExternal)
                     .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "GUI closed"))
@@ -959,6 +969,10 @@ pub fn run_workspace_with_external_open(
                 logs: Default::default(),
                 logs_ime: None,
                 external_inbox: failure.external_inbox.take().unwrap(),
+                external_activate,
+                external_wake_seq,
+                #[cfg(test)]
+                external_activate_calls: std::cell::Cell::new(0),
                 font_thread: None,
                 font_size: None,
                 font: None,
@@ -1342,7 +1356,23 @@ impl App {
             }));
         }
         if let Some(callback) = self.on_external_ready.take() {
-            callback(self.external_open.take().unwrap());
+            let inner = self.external_open.take().unwrap();
+            let activate = self.external_activate.clone();
+            let wake_seq = self.external_wake_seq.clone();
+            let proxy = self.proxy.clone();
+            callback(Box::new(move |request| {
+                let before = wake_seq.load(std::sync::atomic::Ordering::Acquire);
+                inner(request)?;
+                let after = wake_seq.load(std::sync::atomic::Ordering::Acquire);
+                if after == before {
+                    // The inbox already had pending=true (e.g. deferred behind
+                    // a modal), so `wake()` did not fire. Still mark this fresh
+                    // arrival so the window/modal activates on the UI thread.
+                    activate.store(true, std::sync::atomic::Ordering::Release);
+                    let _ = proxy.send_event(UserEvent::OpenExternal);
+                }
+                Ok(())
+            }));
         }
     }
 
