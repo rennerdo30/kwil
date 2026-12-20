@@ -332,11 +332,13 @@ fn run_app(console_launcher: bool) -> ExitCode {
         })
     };
     // Hidden IPC checks require an explicit test namespace; default hidden runs
-    // never join or claim the owner's live instance. Explicit --tui or
-    // --renderer requests must not be swallowed by forwarding to a running GUI.
+    // never join or claim the owner's live instance. Explicit --tui requests
+    // must not be swallowed by forwarding to a running GUI.
+    // (--renderer keeps single-instance semantics so benchmarks and users
+    // launching Kwil with --renderer still own the IPC endpoint.)
     let join_primary = match join_primary_instance(
         args.hidden,
-        args.new_window || args.restore_window.is_some() || args.tui || args.renderer.is_some(),
+        args.new_window || args.restore_window.is_some() || args.tui,
         std::env::var_os("KWIL_INSTANCE_NAMESPACE").as_deref(),
     ) {
         Ok(join) => join,
@@ -746,15 +748,16 @@ mod isolation_tests {
     }
 
     #[test]
-    fn tui_and_renderer_flags_bypass_primary_forwarding() {
-        for args in
-            [vec!["--tui", "note.txt"], vec!["--renderer", "cpu", "note.txt"], vec!["--renderer=gpu", "note.txt"]]
-        {
+    fn tui_flag_bypasses_primary_forwarding_while_renderer_keeps_ipc() {
+        let tui = parse_args_values(["--tui", "note.txt"].into_iter().map(Into::into)).unwrap();
+        assert!(
+            !join_primary_instance(false, tui.new_window || tui.restore_window.is_some() || tui.tui, None).unwrap()
+        );
+        for args in [vec!["--renderer", "cpu", "note.txt"], vec!["--renderer=gpu", "note.txt"]] {
             let parsed = parse_args_values(args.into_iter().map(Into::into)).unwrap();
-            let independent =
-                parsed.new_window || parsed.restore_window.is_some() || parsed.tui || parsed.renderer.is_some();
-            assert!(independent);
-            assert!(!join_primary_instance(false, independent, None).unwrap());
+            let independent = parsed.new_window || parsed.restore_window.is_some() || parsed.tui;
+            assert!(!independent);
+            assert!(join_primary_instance(false, independent, None).unwrap());
         }
         assert!(recoverable_gui_start_failure(&kwil_ui_gpu::GuiStartReason::Admission(
             kwil_view_model::visual_rows::WrapError::Admission("test")
