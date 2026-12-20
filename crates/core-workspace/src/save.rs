@@ -465,8 +465,12 @@ fn preserve_metadata(_: &Path, temp: &Path, original: &fs::Metadata, _: &mut Vec
         })?;
     // chown may clear setuid/setgid; set permissions afterwards, clearing
     // setuid/setgid bits if their corresponding owner/group was not preserved.
-    let mode = effective_unix_mode(original.mode() & 0o7777, preserved);
-    fs::set_permissions(temp, fs::Permissions::from_mode(mode))
+    if preserved.uid && preserved.gid {
+        fs::set_permissions(temp, original.permissions())
+    } else {
+        let mode = effective_unix_mode(original.mode() & 0o7777, preserved);
+        fs::set_permissions(temp, fs::Permissions::from_mode(mode))
+    }
 }
 #[cfg(unix)]
 fn replace(temp: &Path, destination: &Path, _: Option<&Path>) -> io::Result<()> {
