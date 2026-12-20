@@ -322,21 +322,27 @@ fn install_with(
 }
 
 #[cfg(test)]
+pub(super) static FORK_LOCK_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     const EXE: &[u8] = b"new GUI executable";
     const COM: &[u8] = b"new console executable";
     const ASSETS: [(&str, &[u8]); 2] = [("kwil-target.exe", EXE), ("kwil-target.com", COM)];
 
-    struct Fixture(PathBuf);
+    struct Fixture(PathBuf, #[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
     impl Fixture {
         fn new() -> Self {
+            // Serialize against tests that fork child processes on macOS so a
+            // child never inherits an open flock() descriptor past drop(_lock).
+            let gate = FORK_LOCK_GATE.read().unwrap_or_else(|e| e.into_inner());
             // unique() includes a per-process monotonic counter, PID and time.
             let dir = std::env::temp_dir().join(format!("kwil-pair-test-{}", unique()));
             fs::create_dir(&dir).unwrap();
             fs::write(dir.join(FILES[0]), b"old GUI").unwrap();
             fs::write(dir.join(FILES[1]), b"old console").unwrap();
-            Self(dir)
+            Self(dir, gate)
         }
         fn old(&self) {
             assert_eq!(fs::read(self.0.join(FILES[0])).unwrap(), b"old GUI");
