@@ -1066,6 +1066,10 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use std::process::Command;
 
+        // Avoid spawning child processes while transaction tests hold flock()
+        // descriptors: forked children briefly inherit FDs before exec on macOS.
+        let _gate = transaction::FORK_LOCK_GATE.write().unwrap_or_else(|e| e.into_inner());
+
         let root = std::env::temp_dir().join(format!("kwil-update-macos-swap-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let apps = root.join("Applications");
