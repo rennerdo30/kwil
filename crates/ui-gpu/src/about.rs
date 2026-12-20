@@ -10,6 +10,11 @@ pub(super) struct About {
     hits: Vec<(Rect, Action)>,
     pub notice: String,
     scroll: usize,
+    pub hover: Option<usize>,
+    pub focus: Option<usize>,
+    pub page_lines: usize,
+    pub total_lines: usize,
+    license_cache: Option<(usize, u64, Vec<Line>)>,
 }
 #[derive(Clone, Copy)]
 pub(super) enum Action {
@@ -46,6 +51,39 @@ impl About {
     }
     pub fn hit(&self, point: (usize, usize)) -> Option<Action> {
         self.hits.iter().find(|(r, _)| r.contains(point)).map(|(_, a)| *a)
+    }
+    pub fn hit_index(&self, point: (usize, usize)) -> Option<usize> {
+        self.hits.iter().position(|(r, _)| r.contains(point))
+    }
+    pub fn button_action(&self, index: usize) -> Option<Action> {
+        self.hits.get(index).map(|(_, a)| *a)
+    }
+    #[cfg(test)]
+    pub fn button_count(&self) -> usize {
+        self.hits.len()
+    }
+    pub fn cycle_focus(&mut self, backwards: bool) {
+        let count = self.hits.len();
+        if count == 0 {
+            self.focus = None;
+            return;
+        }
+        self.focus = Some(match self.focus {
+            None if backwards => count - 1,
+            None => 0,
+            Some(i) if backwards => (i + count - 1) % count,
+            Some(i) => (i + 1) % count,
+        });
+    }
+    pub fn scroll_by(&mut self, delta: isize) {
+        let max = self.total_lines.saturating_sub(self.page_lines.max(1));
+        self.scroll = self.scroll.saturating_add_signed(delta).min(max);
+    }
+    pub fn scroll_to_end(&mut self) {
+        self.scroll = self.total_lines.saturating_sub(self.page_lines.max(1));
+    }
+    pub fn scroll_to_start(&mut self) {
+        self.scroll = 0;
     }
 }
 fn platform_version() -> String {
@@ -206,19 +244,21 @@ impl App {
                 }
             }
             Action::Website => {
-                if !self.opts.hidden {
-                    open_url(WEBSITE);
+                if !self.opts.hidden
+                    && let Err(msg) = open_url(WEBSITE)
+                {
+                    self.about.notice = msg;
                 }
             }
         }
     }
 }
-fn open_url(url: &str) {
+fn open_url(url: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
         let wide: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
-        unsafe {
+        let rc = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
                 std::ptr::null(),
@@ -226,11 +266,17 @@ fn open_url(url: &str) {
                 std::ptr::null(),
                 std::ptr::null(),
                 SW_SHOWNORMAL,
-            );
+            )
+        };
+        if rc as isize <= 32 {
+            return Err(format!("Open in browser: {url}"));
         }
+        Ok(())
     }
     #[cfg(not(windows))]
-    let _ = url;
+    {
+        Err(format!("Open in browser: {url}"))
+    }
 }
 /// One visual line of the about body: a grid row (muted key, value) or a
 /// continuation of a wrapped value or licence text (no key).
@@ -259,6 +305,49 @@ pub(super) fn grid(
         }
     }
     (column, lines)
+}
+
+/// Word-wraps one license line with no per-line truncation cap.
+fn wrap_license_line(font: &mut font::UiFont, line: &str, width: usize) -> Vec<String> {
+    if line.is_empty() {
+        return vec![String::new()];
+    }
+    let space = font.width(" ");
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut used = 0usize;
+    for word in line.split(' ').filter(|w| !w.is_empty()) {
+        let w = font.measure(word, width.saturating_add(1));
+        if cur.is_empty() {
+            if w > width {
+                let mut part = String::new();
+                for ch in word.chars() {
+                    let next_w = font.measure(&(part.clone() + &ch.to_string()), width.saturating_add(1));
+                    if !part.is_empty() && next_w > width {
+                        out.push(std::mem::take(&mut part));
+                    }
+                    part.push(ch);
+                }
+                cur = part;
+                used = font.measure(&cur, width.saturating_add(1));
+            } else {
+                cur.push_str(word);
+                used = w;
+            }
+        } else if used + space + w <= width {
+            cur.push(' ');
+            cur.push_str(word);
+            used += space + w;
+        } else {
+            out.push(std::mem::take(&mut cur));
+            cur.push_str(word);
+            used = w;
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -305,46 +394,67 @@ pub(super) fn draw(
     let bottom = size.1.saturating_sub(footer);
     let available = bottom.saturating_sub(top) / line.max(1);
     let body_w = size.0.saturating_sub(2 * pad);
-    let (column, lines) = if state.license {
-        let text = format!(
-            "{}\n\nThird-party components\nOS fonts are not redistributed.\n\n{}\n\n{}",
-            include_str!("../../../LICENSE"),
-            include_str!(concat!(env!("OUT_DIR"), "/third-party-notices.txt")),
-            include_str!("../../core-syntax/LICENSES.txt")
-        );
-        let lines = text
-            .lines()
-            .flat_map(|line| desktop::wrap(font, line, body_w, 8))
-            .map(|value| Line { key: None, value })
-            .collect();
-        (0, lines)
+    let (column, lines_storage);
+    let lines: &[Line] = if state.license {
+        let font_id = font.id();
+        let needs_rebuild = state.license_cache.as_ref().is_none_or(|(w, id, _)| *w != body_w || *id != font_id);
+        if needs_rebuild {
+            let text = format!(
+                "{}\n\nThird-party components\nOS fonts are not redistributed.\n\n{}\n\n{}",
+                include_str!("../../../LICENSE"),
+                include_str!(concat!(env!("OUT_DIR"), "/third-party-notices.txt")),
+                include_str!("../../core-syntax/LICENSES.txt")
+            );
+            let wrapped: Vec<Line> = text
+                .lines()
+                .flat_map(|l| wrap_license_line(font, l, body_w))
+                .map(|value| Line { key: None, value })
+                .collect();
+            state.license_cache = Some((body_w, font_id, wrapped));
+        }
+        column = 0;
+        &state.license_cache.as_ref().unwrap().2
     } else {
-        grid(font, facts, body_w, sizes.lg)
+        let (col, built) = grid(font, facts, body_w, sizes.lg);
+        column = col;
+        lines_storage = built;
+        &lines_storage
     };
+    state.page_lines = available.max(1);
+    state.total_lines = lines.len();
     state.scroll = state.scroll.min(lines.len().saturating_sub(available));
+    let text_w = if lines.len() > available { body_w.saturating_sub(sizes.thumb + sizes.gap) } else { body_w };
     for (index, row) in lines.iter().skip(state.scroll).take(available).enumerate() {
         let y = top + index * line;
         if let Some(key) = row.key {
-            let clip = Rect { x: pad, y, w: column, h: line };
+            let clip = Rect { x: pad, y, w: column.min(text_w), h: line };
             desktop::label(pixels, size.0, font, clip, key, colors.muted);
         }
-        let clip = Rect { x: pad + column, y, w: body_w.saturating_sub(column), h: line };
+        let clip = Rect { x: pad + column, y, w: text_w.saturating_sub(column), h: line };
         desktop::label(pixels, size.0, font, clip, &row.value, colors.fg);
+    }
+    if lines.len() > available {
+        let track = Rect { x: pad + body_w.saturating_sub(sizes.thumb), y: top, w: sizes.thumb, h: available * line };
+        desktop::scroll_thumb(pixels, size.0, track, state.scroll, available, lines.len(), &colors, &sizes);
     }
     // One action row: the main action first, then the rest; feedback after it.
     let mut x = pad;
     let y = size.1.saturating_sub(pad + sizes.control);
-    for (label, action, style) in [
+    for (idx, (label, action, style)) in [
         ("Copy diagnostics", Action::Copy, desktop::Style::Primary),
         (if state.license { "Diagnostics" } else { "Licenses" }, Action::License, desktop::Style::Secondary),
         ("Website", Action::Website, desktop::Style::Secondary),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let width = desktop::button_width(font, label, &sizes);
         if x + width > size.0.saturating_sub(pad) {
             break;
         }
         let r = Rect { x, y, w: width, h: sizes.control.min(size.1.saturating_sub(y)) };
-        desktop::button(pixels, size.0, font, r, label, style, r.contains(pointer), false, &colors, &sizes);
+        let focused = state.focus == Some(idx);
+        desktop::button(pixels, size.0, font, r, label, style, r.contains(pointer), focused, &colors, &sizes);
         state.hits.push((r, action));
         x += width + sizes.gap;
     }
@@ -445,5 +555,28 @@ mod tests {
         let name_rows = (pad..pad + edge)
             .filter(|y| pixels[y * size.0 + pad + edge..y * size.0 + size.0 / 2].iter().any(|p| *p != c.surface));
         assert!(name_rows.count() > m.dip(chrome::tok::BODY), "name and version stand out");
+    }
+
+    #[test]
+    fn about_license_caches_lines_without_truncation_and_supports_keyboard_scroll_and_focus() {
+        let Some(mut font) = font::UiFont::load(15.0) else { return };
+        let m = chrome::Metrics::new(1.0);
+        let theme = theme_ui::chrome();
+        let size = (600, 480);
+        let mut pixels = vec![0; size.0 * size.1];
+        let mut state = About { license: true, ..About::default() };
+        draw(&mut state, &[], &mut pixels, size, &mut font, &m, &theme, (0, 0));
+        assert!(state.license_cache.is_some());
+        assert!(state.total_lines > state.page_lines);
+        state.scroll_by(5);
+        assert_eq!(state.scroll, 5);
+        state.scroll_to_end();
+        assert_eq!(state.scroll, state.total_lines - state.page_lines);
+        state.scroll_to_start();
+        assert_eq!(state.scroll, 0);
+        state.cycle_focus(false);
+        assert_eq!(state.focus, Some(0));
+        state.cycle_focus(true);
+        assert_eq!(state.focus, Some(state.button_count() - 1));
     }
 }

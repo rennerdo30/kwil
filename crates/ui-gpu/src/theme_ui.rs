@@ -7,7 +7,17 @@ pub(super) fn chrome() -> Arc<Theme> {
     ACTIVE.with(|theme| theme.borrow().clone())
 }
 
-thread_local! { static ACTIVE: std::cell::RefCell<Arc<Theme>> = std::cell::RefCell::new(Arc::new(Theme::builtin(Scheme::Dark))); }
+#[derive(Default)]
+struct HoverState {
+    row: Option<usize>,
+    last_selected: Option<usize>,
+    last_pointer: Option<(usize, usize)>,
+}
+
+thread_local! {
+    static ACTIVE: std::cell::RefCell<Arc<Theme>> = std::cell::RefCell::new(Arc::new(Theme::builtin(Scheme::Dark)));
+    static HOVER: std::cell::RefCell<HoverState> = std::cell::RefCell::new(HoverState::default());
+}
 
 pub(super) fn select(theme: Arc<Theme>) -> bool {
     ACTIVE.with(|selected| {
@@ -54,16 +64,42 @@ impl App {
     pub(super) fn theme_pointer(&mut self, accept: bool) {
         let row = self.theme_hits.iter().find_map(|(area, row)| area.contains(self.pointer).then_some(*row));
         if let Some(row) = row {
-            if row == self.themes.selected() && !accept {
-                return;
-            }
-            self.themes.select(row);
             if accept {
+                HOVER.with(|state| {
+                    let mut state = state.borrow_mut();
+                    state.row = None;
+                    state.last_selected = Some(row);
+                    state.last_pointer = Some(self.pointer);
+                });
+                self.themes.select(row);
                 self.palette_input(kwil_view_model::palette_session::PaletteInput::Accept);
+                self.theme_redraw();
+            } else {
+                let changed = HOVER.with(|state| {
+                    let mut state = state.borrow_mut();
+                    let changed = state.row != Some(row);
+                    state.row = Some(row);
+                    state.last_selected = Some(self.themes.selected());
+                    state.last_pointer = Some(self.pointer);
+                    changed
+                });
+                if changed {
+                    self.palette_redraw();
+                }
             }
-            self.theme_redraw();
         } else if accept && self.palette_area.is_none_or(|area| !area.contains(self.pointer)) {
+            HOVER.with(|state| *state.borrow_mut() = HoverState::default());
             self.palette_input(kwil_view_model::palette_session::PaletteInput::Cancel);
+        } else if !accept {
+            let changed = HOVER.with(|state| {
+                let mut state = state.borrow_mut();
+                let changed = state.row.take().is_some();
+                state.last_pointer = Some(self.pointer);
+                changed
+            });
+            if changed {
+                self.palette_redraw();
+            }
         }
     }
 }
@@ -125,18 +161,26 @@ pub(super) fn draw(
         &s,
     );
     let first = host.selected().saturating_sub(visible.saturating_sub(1));
+    let hovered_row = HOVER.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.last_selected.is_some_and(|prev| prev != host.selected()) {
+            state.row = None;
+        }
+        state.last_selected = Some(host.selected());
+        state.row
+    });
     if !host.importing() {
         for (index, entry) in rows.iter().enumerate().skip(first).take(visible) {
             let row = Rect { y: field.y + field.h + s.gap + (index - first) * s.list_row, h: s.list_row, ..inner };
-            // Hovering a row selects it (live preview); the pointer still marks a
-            // row that the next paint has not selected yet.
-            let state = desktop::RowState::new(index == host.selected(), row.contains(pointer));
+            let hovered = hovered_row == Some(index) && row.contains(pointer);
+            let state = desktop::RowState::new(index == host.selected(), hovered);
             desktop::row(pixels, size.0, row, state, &c, &s);
+            let label_rect = Rect { x: row.x + s.pad, w: row.w.saturating_sub(2 * s.pad), ..row };
             desktop::label(
                 pixels,
                 size.0,
                 font,
-                row,
+                label_rect,
                 &format!("{}  ({})", entry.theme.name(), kwil_view_model::theme_session::name(&entry.id)),
                 c.fg,
             );
@@ -210,5 +254,32 @@ mod tests {
         app.palette_action(kwil_core_commands::palette::PaletteAction::Command("theme.import"));
         assert!(app.themes.importing());
         assert!(app.palette_open());
+    }
+
+    #[test]
+    fn hovering_a_theme_row_does_not_switch_the_active_theme_and_keyboard_nav_clears_hover() {
+        use kwil_view_model::palette_session::PaletteInput;
+        let (mut app, _events) = crate::search_ui::host_dispatch_tests::host("keep\n");
+        app.palette_action(kwil_core_commands::palette::PaletteAction::Command("theme.select"));
+        assert_eq!(chrome().scheme(), Scheme::Dark);
+        let target_row = 1;
+        app.theme_hits = vec![(Rect { x: 10, y: 100, w: 200, h: 32 }, target_row)];
+        app.pointer = (20, 110);
+        app.pending = Damage::default();
+        app.theme_pointer(false);
+        assert_eq!(app.themes.selected(), 0, "hover must not change selected theme");
+        assert_eq!(chrome().scheme(), Scheme::Dark, "hover must not flash active theme");
+        assert!(!app.pending.full, "hover must not trigger a full editor repaint");
+        assert_eq!(HOVER.with(|s| s.borrow().row), Some(target_row));
+        // Keyboard navigation changes host.selected() and draw clears stale hover.
+        app.palette_input(PaletteInput::Next);
+        assert_eq!(app.themes.selected(), 1);
+        if let Some(mut font) = font::UiFont::load(15.0) {
+            let mut pixels = vec![0u32; 800 * 600];
+            let mut hits = Vec::new();
+            draw(&app.themes, &mut hits, &mut pixels, (800, 600), &mut font, &chrome::Metrics::new(1.0), (20, 110));
+            assert_eq!(HOVER.with(|s| s.borrow().row), None, "keyboard nav clears hover");
+        }
+        app.palette_input(PaletteInput::Cancel);
     }
 }

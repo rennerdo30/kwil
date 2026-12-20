@@ -11,8 +11,19 @@ impl App {
         let body = self.body_area();
         if body.contains(self.pointer.0, self.pointer.1) {
             let ch = self.font.as_ref().map_or(1, |font| font.ch);
-            self.view.compare.expand_row((self.pointer.1 - body.y) / ch);
+            let row = (self.pointer.1 - body.y) / ch;
+            self.compare_header.focused_row = Some(row);
+            self.view.compare.expand_row(row);
         }
+    }
+    fn compare_expand_target(&self) -> Option<usize> {
+        let page = self.view.compare.page.as_ref()?;
+        if let Some(row) = self.compare_header.focused_row
+            && page.rows.get(row).is_some_and(|r| r.hidden > 0)
+        {
+            return Some(row);
+        }
+        page.rows.iter().position(|r| r.hidden > 0)
     }
     pub(super) fn compare_ready(&mut self) {
         let previous = self.view.compare.page.as_ref().map(|p| (p.top, p.total, p.ignore_whitespace, p.collapsed));
@@ -107,8 +118,16 @@ impl App {
             Key::Named(NamedKey::PageUp) => {
                 self.view.compare.action(Action::Scroll(-(self.view.rows().saturating_sub(2) as i64)))
             }
-            Key::Named(NamedKey::Enter | NamedKey::Space) => self.view.compare.expand_row(0),
-            Key::Character(c) if c == " " => self.view.compare.expand_row(0),
+            Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                if let Some(row) = self.compare_expand_target() {
+                    self.view.compare.expand_row(row);
+                }
+            }
+            Key::Character(c) if c == " " => {
+                if let Some(row) = self.compare_expand_target() {
+                    self.view.compare.expand_row(row);
+                }
+            }
             _ => {}
         }
         self.apply(Damage { full: !self.view.compare.open, status: true, ..Default::default() });
@@ -124,12 +143,16 @@ impl App {
 pub(super) struct Header {
     shown: Option<Shown>,
     pub hits: desktop::Hits<Toggle>,
+    pub focused_row: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Toggle {
     Whitespace,
     Unchanged,
+    Previous,
+    Next,
+    Close,
 }
 
 impl Toggle {
@@ -137,12 +160,18 @@ impl Toggle {
         match self {
             Self::Whitespace => "compare.toggleIgnoreWhitespace",
             Self::Unchanged => "compare.toggleUnchanged",
+            Self::Previous => "compare.previousChange",
+            Self::Next => "compare.nextChange",
+            Self::Close => "compare.close",
         }
     }
     fn label(self) -> &'static str {
         match self {
             Self::Whitespace => "Ignore whitespace",
             Self::Unchanged => "Hide unchanged",
+            Self::Previous => "Previous change",
+            Self::Next => "Next change",
+            Self::Close => "Close",
         }
     }
 }
@@ -274,12 +303,40 @@ pub(super) fn draw_header(
             x += w + s.sm;
         }
     }
-    // 3. Key hints: short, muted and right-aligned; dropped whole when the
-    // window is too narrow, never cut mid-word.
+    // 3. Action icons (Prev / Next / Close) right-aligned, then key hints when they fit.
+    let btn = s.control.min(band.h.saturating_sub(s.xs * 2)).max(1);
+    let btn_y = band.y + (band.h.saturating_sub(btn)) / 2;
+    let mut rx = right_edge;
+    let close_rect = Rect { x: rx.saturating_sub(btn), y: btn_y, w: btn, h: btn };
+    if close_rect.x >= start {
+        desktop::icon_button(
+            pixels,
+            stride,
+            close_rect,
+            desktop::Icon::Close,
+            hover == Some(Toggle::Close),
+            true,
+            &c,
+            &s,
+        );
+        header.hits.push(close_rect, Toggle::Close);
+        rx = close_rect.x.saturating_sub(s.xs);
+    }
+    if session.page.is_some() {
+        for (toggle, icon) in [(Toggle::Next, desktop::Icon::Down), (Toggle::Previous, desktop::Icon::Up)] {
+            if rx < start + btn {
+                break;
+            }
+            let r = Rect { x: rx - btn, y: btn_y, w: btn, h: btn };
+            desktop::icon_button(pixels, stride, r, icon, hover == Some(toggle), true, &c, &s);
+            header.hits.push(r, toggle);
+            rx = r.x.saturating_sub(s.xs);
+        }
+    }
     let small = font.small();
     let hints = small.measure(HINTS, usize::MAX);
-    if x + s.xl + hints <= right_edge {
-        let clip = Rect { x: right_edge - hints, w: hints, ..band };
+    if x + s.xl + hints <= rx {
+        let clip = Rect { x: rx - hints, w: hints, ..band };
         desktop::label(pixels, stride, small, clip, HINTS, c.muted);
     }
     // 4. Pane labels, aligned to the two panes and split where they split.
@@ -298,8 +355,8 @@ fn chip_width(font: &mut font::UiFont, text: &str, on: bool, s: &desktop::Sizes)
     font.measure(text, 400) + 2 * s.md + if on { s.lg + s.xs } else { 0 }
 }
 
-/// Name, then its muted tag. The tag says which side this is, so it keeps its
-/// room and the name is the one that gets an ellipsis.
+/// Name, then its muted tag. Keeps a truncated filename visible on narrow
+/// windows by hiding or shrinking the secondary tag first.
 #[allow(clippy::too_many_arguments)]
 fn side_label(
     pixels: &mut [u32],
@@ -311,14 +368,18 @@ fn side_label(
     c: &desktop::Colors,
     s: &desktop::Sizes,
 ) {
+    let min_name = if name.is_empty() { 0 } else { (pane.w / 2).min(font.measure("WWWW", pane.w)).max(1) };
     let tag_w = font.small().measure(tag, pane.w);
-    let name_room = pane.w.saturating_sub(tag_w + s.sm);
+    let show_tag = name.is_empty() || pane.w >= min_name + s.sm + tag_w;
+    let name_room = if show_tag { pane.w.saturating_sub(tag_w + s.sm) } else { pane.w };
     let mut x = pane.x;
     if !name.is_empty() && name_room > 0 {
         x = desktop::label(pixels, stride, font, Rect { w: name_room, ..pane }, name, c.fg) + s.sm;
     }
-    let clip = Rect { x, w: (pane.x + pane.w).saturating_sub(x), ..pane };
-    desktop::label(pixels, stride, font.small(), clip, tag, c.muted);
+    if show_tag {
+        let clip = Rect { x, w: (pane.x + pane.w).saturating_sub(x), ..pane };
+        desktop::label(pixels, stride, font.small(), clip, tag, c.muted);
+    }
 }
 
 /// A toggle chip: on is a selection-tinted pill with a check, off is an
@@ -363,12 +424,14 @@ fn draw_collapsed(
     hidden: usize,
     ui: Option<&mut font::UiFont>,
     gutter: usize,
+    hovered: bool,
 ) {
-    let band = chrome::mix(bg(), fg(), chrome::ramp::HOVER);
+    let base = chrome::mix(bg(), fg(), chrome::ramp::HOVER);
+    let band = if hovered { chrome::hover_color(base, fg()) } else { base };
     Canvas::new(pixels, width).fill(row, band);
     let Some(font) = ui else { return };
     let size = (font.px as usize).min(row.h).max(1);
-    let muted = chrome::mix(band, fg(), 0xa8);
+    let muted = if hovered { fg() } else { chrome::mix(band, fg(), 0xa8) };
     let gap = size / 3;
     let center = (gutter.saturating_sub(size + gap) as f32 + size as f32 / 2.0, (row.y + row.h / 2) as f32);
     icons::draw(pixels, width, icons::Icon::Down, center, size, muted);
@@ -387,7 +450,19 @@ pub(super) fn draw(
     pixels: &mut [u32],
     width: usize,
     font: &mut Font,
+    ui: Option<&mut font::UiFont>,
+    dirty: impl Fn(usize) -> bool,
+) {
+    draw_with_hover(session, pixels, width, font, ui, None, dirty);
+}
+
+pub(super) fn draw_with_hover(
+    session: &Session,
+    pixels: &mut [u32],
+    width: usize,
+    font: &mut Font,
     mut ui: Option<&mut font::UiFont>,
+    hover_row: Option<usize>,
     dirty: impl Fn(usize) -> bool,
 ) {
     if width == 0 {
@@ -411,7 +486,7 @@ pub(super) fn draw(
         let y = index * font.ch;
         if row.hidden > 0 {
             let rect = Rect { x: 0, y, w: width, h: font.ch };
-            draw_collapsed(pixels, width, rect, row.hidden, ui.as_deref_mut(), gutter);
+            draw_collapsed(pixels, width, rect, row.hidden, ui.as_deref_mut(), gutter, hover_row == Some(index));
             continue;
         }
         for side in 0..2 {
@@ -538,10 +613,13 @@ mod tests {
         assert_eq!(painted, Some(bar), "the first paint damages exactly the header");
         assert!(pixels[..bar.y * width].iter().all(|p| *p == 0), "nothing above the header is touched");
         assert!(pixels[(bar.y + bar.h) * width..].iter().all(|p| *p == 0), "nothing below it either");
-        // Two toggles in the summary band, in order, apart, each the real command.
+        // Two toggle chips plus Close, Next, Previous in the summary band.
         let (summary, _) = bands(&m);
         let hits: Vec<_> = header.hits.iter().copied().collect();
-        assert_eq!(hits.iter().map(|(_, t)| *t).collect::<Vec<_>>(), [Toggle::Whitespace, Toggle::Unchanged]);
+        assert_eq!(
+            hits.iter().map(|(_, t)| *t).collect::<Vec<_>>(),
+            [Toggle::Whitespace, Toggle::Unchanged, Toggle::Close, Toggle::Next, Toggle::Previous]
+        );
         for (rect, toggle) in &hits {
             assert!(rect.y >= bar.y && rect.y + rect.h <= bar.y + summary, "{toggle:?} sits in the summary band");
             assert!(rect.h >= m.dip(tok::TEXT), "{toggle:?} is a real click target");
@@ -550,6 +628,9 @@ mod tests {
         assert!(hits[0].0.x + hits[0].0.w < hits[1].0.x, "toggles do not overlap");
         assert_eq!(Toggle::Whitespace.command(), "compare.toggleIgnoreWhitespace");
         assert_eq!(Toggle::Unchanged.command(), "compare.toggleUnchanged");
+        assert_eq!(Toggle::Previous.command(), "compare.previousChange");
+        assert_eq!(Toggle::Next.command(), "compare.nextChange");
+        assert_eq!(Toggle::Close.command(), "compare.close");
         let ground = desktop::Colors::new(&theme).sidebar;
         let ink_rows = |pixels: &[u32], x0: usize, x1: usize, y0: usize, y1: usize| {
             (y0..y1).filter(|y| pixels[y * width + x0..y * width + x1].iter().any(|p| *p != ground)).count()
@@ -631,6 +712,17 @@ mod tests {
         let expected = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
         assert_eq!(pixels[width - 2], expected, "translucent added role is composited over the background");
         theme_ui::select(previous);
+    }
+
+    #[test]
+    fn collapsed_band_hover_brightens_fill() {
+        let (Some(mut font), Some(mut ui)) = (Font::load(14.0), font::UiFont::load(15.0)) else { return };
+        let width = 600;
+        let mut plain = vec![0; width * font.ch];
+        let mut hovered = vec![0; width * font.ch];
+        draw_with_hover(&collapsed_session(10), &mut plain, width, &mut font, Some(&mut ui), None, |_| true);
+        draw_with_hover(&collapsed_session(10), &mut hovered, width, &mut font, Some(&mut ui), Some(0), |_| true);
+        assert_ne!(plain[0], hovered[0], "hovered band uses distinct fill");
     }
 
     #[test]

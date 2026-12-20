@@ -1,19 +1,25 @@
 //! Status-anchored language list. The shared ticket owns document identity;
 //! painted rows additionally own their surface and list generation.
 use super::*;
-use desktop::{Colors, Hits, Sizes, Surface};
+use desktop::{Colors, Field, Hits, Sizes, Surface};
 use kwil_view_model::language_selection::{LanguagePicker, LanguagePickerItem};
+use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Default)]
 pub(super) struct LanguagePickerUi {
     ticket: Option<LanguagePicker>,
     rows: Vec<LanguagePickerItem>,
+    query: String,
+    cursor: usize,
     selected: usize,
     first: usize,
+    visible: usize,
+    shown: Option<(usize, usize)>,
     hover: Option<usize>,
     generation: u64,
     painted: Option<(Surface, u64)>,
     hits: Hits<usize>,
+    wheel_accum: f64,
     pub area: Option<Rect>,
     pub dirty: bool,
 }
@@ -38,18 +44,103 @@ impl LanguagePickerUi {
     }
 
     fn open(&mut self, ticket: LanguagePicker) {
+        self.query.clear();
+        self.cursor = 0;
         self.rows = ticket.items("").collect();
         self.selected = self.rows.iter().position(|row| row.selected).unwrap_or(0);
         self.first = 0;
+        self.visible = 0;
+        self.shown = None;
         self.hover = None;
+        self.wheel_accum = 0.0;
         self.ticket = Some(ticket);
         self.changed();
     }
 
+    fn refilter(&mut self) {
+        let Some(ticket) = &self.ticket else { return };
+        self.rows = ticket.items(&self.query).collect();
+        self.selected = 0;
+        self.first = 0;
+        self.shown = None;
+        self.hover = None;
+        self.changed();
+    }
+
+    fn edit_query(&mut self, text: &str) -> bool {
+        if text.is_empty() || text.chars().any(char::is_control) {
+            return false;
+        }
+        let cursor = self.cursor.min(self.query.len());
+        self.query.insert_str(cursor, text);
+        self.cursor = cursor + text.len();
+        self.refilter();
+        true
+    }
+
+    fn backspace(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        let prev = self.query[..self.cursor].grapheme_indices(true).next_back().map_or(0, |(idx, _)| idx);
+        self.query.replace_range(prev..self.cursor, "");
+        self.cursor = prev;
+        self.refilter();
+        true
+    }
+
+    fn delete(&mut self) -> bool {
+        if self.cursor >= self.query.len() {
+            return false;
+        }
+        let next = self.query[self.cursor..]
+            .grapheme_indices(true)
+            .nth(1)
+            .map_or(self.query.len(), |(idx, _)| self.cursor + idx);
+        self.query.replace_range(self.cursor..next, "");
+        self.refilter();
+        true
+    }
+
+    fn move_cursor(&mut self, left: bool) -> bool {
+        let next = if left {
+            self.query[..self.cursor].grapheme_indices(true).next_back().map_or(0, |(idx, _)| idx)
+        } else if self.cursor >= self.query.len() {
+            self.query.len()
+        } else {
+            self.query[self.cursor..]
+                .grapheme_indices(true)
+                .nth(1)
+                .map_or(self.query.len(), |(idx, _)| self.cursor + idx)
+        };
+        if next == self.cursor {
+            return false;
+        }
+        self.cursor = next;
+        self.changed();
+        true
+    }
+
+    fn scroll(&mut self, up: bool) -> bool {
+        let visible = self.visible.max(1);
+        let next = desktop::wheel(self.first, up, visible, self.rows.len());
+        if next == self.first {
+            return false;
+        }
+        self.first = next;
+        self.hover = None;
+        self.changed();
+        true
+    }
+
     fn close(&mut self) {
         self.ticket = None;
+        self.query.clear();
+        self.cursor = 0;
         self.hits = Hits::default();
         self.hover = None;
+        self.shown = None;
+        self.wheel_accum = 0.0;
         self.changed();
     }
 
@@ -84,10 +175,11 @@ fn card(size: (usize, usize), anchor: Rect, m: &chrome::Metrics, count: usize) -
     let s = Sizes::new(m);
     let width = m.dip(320.0).min(size.0.saturating_sub(2 * s.gap));
     let bottom = anchor.y.min(size.1).saturating_sub(s.gap);
-    let fixed = s.header + s.footer + 2 * s.hairline;
-    let visible = bottom.saturating_sub(s.gap + fixed) / s.list_row.max(1);
-    let visible = visible.min(10).min(count);
-    if width < m.dip(180.0) || visible == 0 {
+    let filter_h = s.control + s.gap;
+    let fixed = s.header + filter_h + s.footer + 2 * s.hairline;
+    let max_visible = bottom.saturating_sub(s.gap + fixed) / s.list_row.max(1);
+    let visible = max_visible.min(10).min(count.max(1));
+    if width < m.dip(180.0) || max_visible == 0 {
         return None;
     }
     let height = fixed + visible * s.list_row;
@@ -112,34 +204,66 @@ pub(super) fn draw(
     }
     let (area, visible) = card(size, anchor, m, state.rows.len())?;
     state.area = Some(area);
-    state.first = desktop::reveal(state.first, state.selected, visible, state.rows.len());
+    state.visible = visible;
+    if state.shown != Some((state.selected, visible)) {
+        state.first = desktop::reveal(state.first, state.selected, visible, state.rows.len());
+        state.shown = Some((state.selected, visible));
+    }
+    state.first = state.first.min(state.rows.len().saturating_sub(visible));
     let c = Colors::new(&theme_ui::chrome());
     let s = Sizes::new(m);
     let stride = size.0;
     desktop::card(pixels, stride, area, &c, &s);
+    let icon_sz = m.dip(16.0);
     let header = Rect { x: area.x + s.pad, y: area.y, w: area.w - 2 * s.pad, h: s.header };
     icons::draw(
         pixels,
         stride,
         icons::Icon::Text,
-        (header.x as f32 + s.icon as f32, (header.y + header.h / 2) as f32),
-        2 * s.icon,
+        ((header.x + icon_sz / 2) as f32, (header.y + header.h / 2) as f32),
+        icon_sz,
         c.muted,
     );
     desktop::label(
         pixels,
         stride,
         font.title(),
-        Rect { x: header.x + 3 * s.icon, w: header.w.saturating_sub(3 * s.icon), ..header },
+        Rect { x: header.x + icon_sz + s.gap, w: header.w.saturating_sub(icon_sz + s.gap), ..header },
         "Language",
         c.fg,
     );
-    desktop::hline(pixels, stride, area.x, area.y + s.header, area.w, &c, &s);
+    let filter_rect =
+        Rect { x: area.x + s.pad, y: area.y + s.header, w: area.w.saturating_sub(2 * s.pad), h: s.control };
+    desktop::text_field(
+        pixels,
+        stride,
+        font,
+        filter_rect,
+        Field {
+            text: &state.query,
+            cursor: state.cursor.min(state.query.len()),
+            placeholder: "Type to filter languages",
+            focused: true,
+            hovered: false,
+            search: true,
+            clear: false,
+        },
+        &c,
+        &s,
+    );
+    let list_top = filter_rect.y + filter_rect.h + s.gap;
+    desktop::hline(pixels, stride, area.x, list_top, area.w, &c, &s);
+    let scrolling = state.rows.len() > visible;
+    let rows_w = (area.w - 2 * s.hairline).saturating_sub(if scrolling { s.thumb + s.gap } else { 0 });
+    if state.rows.is_empty() {
+        let empty = Rect { x: area.x + s.pad, y: list_top + s.hairline, w: area.w - 2 * s.pad, h: s.list_row };
+        desktop::label(pixels, stride, font, empty, "No matching languages", c.muted);
+    }
     for (index, item) in state.rows.iter().enumerate().skip(state.first).take(visible) {
         let row = Rect {
             x: area.x + s.hairline,
-            y: area.y + s.header + s.hairline + (index - state.first) * s.list_row,
-            w: area.w - 2 * s.hairline,
+            y: list_top + s.hairline + (index - state.first) * s.list_row,
+            w: rows_w,
             h: s.list_row,
         };
         desktop::row(
@@ -151,17 +275,19 @@ pub(super) fn draw(
             &s,
         );
         state.hits.push(row, index);
-        let label = Rect { x: row.x + s.pad + 2 * s.icon, w: row.w.saturating_sub(2 * s.pad + 2 * s.icon), ..row };
+        let check_x = row.x + s.pad + icon_sz / 2;
         if item.selected {
             icons::draw(
                 pixels,
                 stride,
                 icons::Icon::Check,
-                ((row.x + s.pad) as f32, (row.y + row.h / 2) as f32),
-                2 * s.icon,
+                (check_x as f32, (row.y + row.h / 2) as f32),
+                icon_sz,
                 c.accent,
             );
         }
+        let label_left = row.x + s.pad + icon_sz + s.gap;
+        let label = Rect { x: label_left, w: (row.x + row.w).saturating_sub(label_left + s.pad), ..row };
         let suffix = if item.detected { "Detected" } else { "" };
         let suffix_width = if suffix.is_empty() { 0 } else { font.width(suffix) + s.pad };
         desktop::label(
@@ -176,9 +302,18 @@ pub(super) fn draw(
             desktop::label_right(pixels, stride, font, label, suffix, c.muted);
         }
     }
+    if scrolling {
+        let track = Rect {
+            x: area.x + s.hairline + rows_w,
+            y: list_top + s.hairline,
+            w: s.thumb + s.gap,
+            h: visible * s.list_row,
+        };
+        desktop::scroll_thumb(pixels, stride, track, state.first, visible, state.rows.len(), &c, &s);
+    }
     let footer = Rect { x: area.x + s.pad, y: area.y + area.h - s.footer, w: area.w - 2 * s.pad, h: s.footer };
     desktop::hline(pixels, stride, area.x, footer.y, area.w, &c, &s);
-    desktop::label(pixels, stride, font.small(), footer, "↑ ↓ select · Enter apply · Esc close", c.muted);
+    desktop::label(pixels, stride, font.small(), footer, "Type to filter · Enter apply · Esc close", c.muted);
     state.painted = Some((Surface::new(size, m), state.generation));
     Some(area)
 }
@@ -318,17 +453,52 @@ impl App {
         if !self.language_open() {
             return true;
         }
+        let ctrl = self.mods.control_key() || self.mods.super_key();
         let action = match event.logical_key {
             Key::Named(NamedKey::ArrowUp) => Some(Move::Previous),
             Key::Named(NamedKey::ArrowDown) => Some(Move::Next),
             Key::Named(NamedKey::Home) => Some(Move::Home),
             Key::Named(NamedKey::End) => Some(Move::End),
+            Key::Named(NamedKey::Backspace) => {
+                if self.language_picker.backspace() {
+                    self.request_frame();
+                }
+                None
+            }
+            Key::Named(NamedKey::Delete) => {
+                if self.language_picker.delete() {
+                    self.request_frame();
+                }
+                None
+            }
+            Key::Named(NamedKey::ArrowLeft) => {
+                if self.language_picker.move_cursor(true) {
+                    self.request_frame();
+                }
+                None
+            }
+            Key::Named(NamedKey::ArrowRight) => {
+                if self.language_picker.move_cursor(false) {
+                    self.request_frame();
+                }
+                None
+            }
             Key::Named(NamedKey::Enter) if !event.repeat => {
-                self.accept_language(self.language_picker.selected);
+                if !self.language_picker.rows.is_empty() {
+                    self.accept_language(self.language_picker.selected);
+                }
                 None
             }
             Key::Named(NamedKey::Escape) if !event.repeat => {
                 self.close_language();
+                None
+            }
+            _ if !ctrl || self.mods.alt_key() => {
+                if let Some(text) = event.text
+                    && self.language_picker.edit_query(text)
+                {
+                    self.request_frame();
+                }
                 None
             }
             _ => None,
@@ -368,11 +538,24 @@ impl App {
     }
 
     pub(super) fn language_wheel(&mut self, delta: MouseScrollDelta) {
-        let y = match delta {
-            MouseScrollDelta::LineDelta(_, y) => f64::from(y),
-            MouseScrollDelta::PixelDelta(point) => point.y,
+        let up = match delta {
+            MouseScrollDelta::LineDelta(_, y) => {
+                if y == 0.0 {
+                    return;
+                }
+                y > 0.0
+            }
+            MouseScrollDelta::PixelDelta(point) => {
+                self.language_picker.wheel_accum += point.y;
+                if self.language_picker.wheel_accum.abs() < 32.0 {
+                    return;
+                }
+                let up = self.language_picker.wheel_accum > 0.0;
+                self.language_picker.wheel_accum %= 32.0;
+                up
+            }
         };
-        if y != 0.0 && self.language_picker.navigate(if y > 0.0 { Move::Previous } else { Move::Next }) {
+        if self.language_picker.scroll(up) {
             self.request_frame();
         }
     }
@@ -420,6 +603,9 @@ mod tests {
         );
         app.edit(input::Action::Text("cannot edit behind list".into()));
         assert_eq!(bytes(&app), original);
+        assert_eq!(app.language_picker.query, "x", "typing filters the language list");
+        press(&mut app, NamedKey::Backspace);
+        assert_eq!(app.language_picker.query, "");
         let row = app
             .language_picker
             .rows
@@ -613,5 +799,24 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn language_picker_filters_by_query_and_wheel_scrolls_without_moving_selection() {
+        let workspace = Workspace::new(View::new(None)).unwrap();
+        let host = HighlightSession::new(|| {}).unwrap();
+        let mut picker = LanguagePickerUi::default();
+        picker.open(host.language_picker(&workspace));
+        let total = picker.rows.len();
+        picker.visible = 5;
+        picker.selected = 0;
+        assert!(picker.scroll(false));
+        assert_eq!(picker.selected, 0, "wheel must not move selection");
+        assert!(picker.first > 0, "wheel scrolls viewport");
+        assert!(picker.edit_query("rust"));
+        assert!(picker.rows.len() < total && !picker.rows.is_empty());
+        assert!(picker.backspace());
+        assert_eq!(picker.query, "rus");
+        shutdown_highlights(host);
     }
 }
