@@ -862,7 +862,7 @@ mod macos {
             }
         }
 
-        verify_bundle_signature(&staged_app, expected_team_id).map_err(&cleanup_err)?;
+        verify_bundle_signature(&staged_app, expected_team_id).map_err(cleanup_err)?;
 
         let script_path = stage_root.join("apply-update.sh");
         std::fs::write(&script_path, MACOS_APPLY_SCRIPT)
