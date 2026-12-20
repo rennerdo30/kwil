@@ -620,6 +620,65 @@ fn retire_renderer(renderer: thread::JoinHandle<()>, done: mpsc::Receiver<()>, d
     }
 }
 
+fn rect_contains(outer: Rect, inner: Rect) -> bool {
+    inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.x.saturating_add(inner.w) <= outer.x.saturating_add(outer.w)
+        && inner.y.saturating_add(inner.h) <= outer.y.saturating_add(outer.h)
+}
+
+fn try_merge_exact(a: Rect, b: Rect) -> Option<Rect> {
+    if rect_contains(a, b) {
+        return Some(a);
+    }
+    if rect_contains(b, a) {
+        return Some(b);
+    }
+    let ax2 = a.x.checked_add(a.w)?;
+    let bx2 = b.x.checked_add(b.w)?;
+    let ay2 = a.y.checked_add(a.h)?;
+    let by2 = b.y.checked_add(b.h)?;
+    if a.x == b.x && a.w == b.w && a.y <= by2 && b.y <= ay2 {
+        let y = a.y.min(b.y);
+        return Some(Rect { x: a.x, y, w: a.w, h: ay2.max(by2) - y });
+    }
+    if a.y == b.y && a.h == b.h && a.x <= bx2 && b.x <= ax2 {
+        let x = a.x.min(b.x);
+        return Some(Rect { x, y: a.y, w: ax2.max(bx2) - x, h: a.h });
+    }
+    None
+}
+
+/// Merge overlapping/contained/adjacent rectangles only when the union equals
+/// their bounding box, preserving exact pixel coverage.
+fn coalesce_rects(rects: &mut Vec<Rect>) {
+    if rects.len() <= 1 {
+        return;
+    }
+    rects.sort_unstable_by_key(|r| (r.y, r.x, r.h, r.w));
+    loop {
+        let mut merged_any = false;
+        let mut i = 0;
+        while i < rects.len() {
+            let mut j = i + 1;
+            while j < rects.len() {
+                if let Some(merged) = try_merge_exact(rects[i], rects[j]) {
+                    rects[i] = merged;
+                    rects.swap_remove(j);
+                    merged_any = true;
+                } else {
+                    j += 1;
+                }
+            }
+            i += 1;
+        }
+        if !merged_any {
+            break;
+        }
+    }
+    rects.sort_unstable_by_key(|r| (r.y, r.x, r.h, r.w));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pack(
     pixels: &[u32],
@@ -661,8 +720,9 @@ fn pack(
             ScrollPlan::Repaint => rects.push(body),
             ScrollPlan::None => {}
         }
+        coalesce_rects(&mut rects);
         let area = rects.iter().try_fold(0usize, |sum, r| r.w.checked_mul(r.h).and_then(|n| sum.checked_add(n)));
-        full = area.is_none_or(|area| area > count);
+        full = area.is_none_or(|area| area >= count);
     }
     if full {
         rects.clear();
@@ -787,6 +847,7 @@ struct Backend {
     window: Option<Arc<winit::window::Window>>,
     texture: Option<wgpu::Texture>,
     scratch: Option<wgpu::Texture>,
+    upload_scratch: Vec<u8>,
     size: (usize, usize),
     full: bool,
 }
@@ -890,6 +951,7 @@ impl Backend {
             window: None,
             texture: None,
             scratch: None,
+            upload_scratch: Vec::new(),
             size: (0, 0),
             full: true,
         })
@@ -1167,19 +1229,20 @@ impl Backend {
                 continue;
             }
             // valid_pixels proved all viewport byte arithmetic fits usize.
-            let mut data = Vec::new();
-            if data.try_reserve_exact(r.w * r.h * 4).is_err() {
+            let byte_len = r.w * r.h * 4;
+            self.upload_scratch.clear();
+            if self.upload_scratch.capacity() < byte_len && self.upload_scratch.try_reserve(byte_len).is_err() {
                 self.full = true; // A partial update must never be reused.
                 return false;
             }
             for y in r.y..r.y + r.h {
                 for &color in &pixels[y * w + r.x..y * w + r.x + r.w] {
-                    data.extend_from_slice(&[(color >> 16) as u8, (color >> 8) as u8, color as u8, 255]);
+                    self.upload_scratch.extend_from_slice(&[(color >> 16) as u8, (color >> 8) as u8, color as u8, 255]);
                 }
             }
             self.queue.write_texture(
                 copy(texture, r.x, r.y),
-                &data,
+                &self.upload_scratch,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(r.w as u32 * 4),
@@ -1591,6 +1654,42 @@ mod tests {
         let packet = pack(&pixels, (4, 4), &[rect], 0, 1, 4, body, false).unwrap();
         assert_eq!(packet.raw, [0xabcdef12]);
         assert!(!packet.full);
+    }
+
+    #[test]
+    fn coalesce_rects_merges_exact_neighbors_without_inflating_coverage() {
+        let pixels: Vec<u32> = (0..100).collect();
+        let body = Rect { x: 0, y: 0, w: 10, h: 10 };
+        // Three adjacent rows + duplicate row would exceed nothing individually,
+        // and duplicate rows must coalesce instead of inflating area into full.
+        let damage = [
+            Rect { x: 0, y: 2, w: 10, h: 1 },
+            Rect { x: 0, y: 3, w: 10, h: 1 },
+            Rect { x: 0, y: 2, w: 10, h: 1 },
+            Rect { x: 0, y: 4, w: 10, h: 1 },
+            Rect { x: 0, y: 3, w: 10, h: 1 },
+            Rect { x: 0, y: 4, w: 10, h: 1 },
+            Rect { x: 0, y: 2, w: 10, h: 1 },
+            Rect { x: 0, y: 3, w: 10, h: 1 },
+            Rect { x: 0, y: 4, w: 10, h: 1 },
+            Rect { x: 0, y: 2, w: 10, h: 1 },
+            Rect { x: 0, y: 3, w: 10, h: 1 },
+            Rect { x: 0, y: 4, w: 10, h: 1 },
+        ];
+        let packet = pack(&pixels, (10, 10), &damage, 0, 1, 10, body, false).unwrap();
+        assert!(!packet.full, "coalesced duplicates must stay partial");
+        assert_eq!(packet.damage, vec![Rect { x: 0, y: 2, w: 10, h: 3 }]);
+        assert_eq!(packet.raw, &pixels[20..50]);
+
+        // L-shaped disjoint/corner-touching rects must NOT merge into their bounding box.
+        let mut l_shape = vec![Rect { x: 0, y: 0, w: 4, h: 2 }, Rect { x: 0, y: 2, w: 2, h: 2 }];
+        coalesce_rects(&mut l_shape);
+        assert_eq!(l_shape.len(), 2);
+
+        // Horizontally adjacent same-height rects merge cleanly.
+        let mut horiz = vec![Rect { x: 1, y: 5, w: 2, h: 2 }, Rect { x: 3, y: 5, w: 3, h: 2 }];
+        coalesce_rects(&mut horiz);
+        assert_eq!(horiz, vec![Rect { x: 1, y: 5, w: 5, h: 2 }]);
     }
 
     #[test]
