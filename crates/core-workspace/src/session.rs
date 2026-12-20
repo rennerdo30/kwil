@@ -359,12 +359,14 @@ pub fn load_session(path: &Path) -> io::Result<Session> {
 pub fn store_session(path: &Path, session: &Session) -> io::Result<()> {
     let bytes = session.encode()?;
     let parent = path.parent().ok_or_else(|| invalid("metadata parent"))?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path.with_extension("session-lock"))?;
+    let mut lock_options = OpenOptions::new();
+    lock_options.create(true).truncate(false).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        lock_options.mode(0o600);
+    }
+    let lock = lock_options.open(path.with_extension("session-lock"))?;
     lock.try_lock().map_err(io::Error::other)?;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let temp = parent.join(format!(

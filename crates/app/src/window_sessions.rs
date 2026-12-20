@@ -1,3 +1,5 @@
+#[cfg(unix)]
+use std::process::Stdio;
 use std::{io, path::Path, process::Command};
 
 /// Runs on the existing document worker after the primary store is claimed.
@@ -23,6 +25,11 @@ pub(crate) fn restore(
         {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x08000000); // CREATE_NO_WINDOW; GUI visibility is controlled by --hidden
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
         }
         match command.spawn() {
             Ok(child) => eprintln!("kwil: restored window {id}, PID {}", child.id()),

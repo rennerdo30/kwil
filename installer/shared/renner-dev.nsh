@@ -357,14 +357,34 @@ Function un.onInit
   SetRegView 64
   StrCpy $Problem ""
   StrCpy $SetupMutex 0
+  System::Call 'kernel32::CreateMutexW(p 0,i 0,w "Local\renner.dev.${APP_ID}.setup")p.r0 ?e'
+  Pop $1
+  StrCpy $SetupMutex $0
+  ${If} $0 == 0
+  ${OrIf} $1 == 183
+    Call un.RD_CloseMutex
+    SetErrorLevel 2
+    Abort "Another ${APP_NAME} setup is running."
+  ${EndIf}
   Call un.RD_ValidateDirectory
   ${If} $Existing != 1
     StrCpy $Problem "The original installation record is missing. No files were removed."
   ${EndIf}
   ${If} $Problem != ""
+    Call un.RD_CloseMutex
     SetErrorLevel 2
     Abort "$Problem"
   ${EndIf}
+FunctionEnd
+
+Function un.onUninstSuccess
+  Call un.RD_CloseMutex
+FunctionEnd
+Function un.onUninstFailed
+  Call un.RD_CloseMutex
+FunctionEnd
+Function un.onGUIEnd
+  Call un.RD_CloseMutex
 FunctionEnd
 
 Section "Uninstall"
@@ -373,6 +393,7 @@ Section "Uninstall"
     DetailPrint "$Problem"
     IfSilent +2
       MessageBox MB_ICONSTOP|MB_OK "$Problem"
+    Call un.RD_CloseMutex
     SetErrorLevel 2
     Abort
   ${EndIf}
