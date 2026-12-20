@@ -11,7 +11,7 @@
     </linearGradient>
   </defs>
   <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#bg)"/>
-  <rect x="88" y="400" width="300" height="34" rx="17" fill="#5cc8ff"/>
+  <rect x="88" y="406" width="300" height="34" rx="17" fill="#5cc8ff"/>
   <g transform="translate(236 270) rotate(45)">
     <rect x="-66" y="-250" width="38" height="150" rx="19" fill="#5cc8ff"/>
     <rect x="28" y="-250" width="38" height="150" rx="19" fill="#5cc8ff"/>
