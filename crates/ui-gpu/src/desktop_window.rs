@@ -80,7 +80,11 @@ impl App {
             return;
         };
         let Some(owner) = self.gfx.as_ref() else { return };
-        let logical = if kind == Kind::Settings { (1080.0, 780.0) } else { (880.0, 660.0) };
+        let logical = match kind {
+            Kind::Settings => (1080.0, 780.0),
+            Kind::About => (600.0, 480.0),
+            Kind::Welcome => (880.0, 660.0),
+        };
         let scale = owner.window.scale_factor();
         let monitor = owner.window.current_monitor().or_else(|| el.primary_monitor());
         let work = monitor.as_ref().map(window_placement::work).unwrap_or(window_placement::Work {
@@ -222,38 +226,86 @@ impl App {
                 self.desktop_window.take();
             }
             other if self.about.open => {
+                let mut redraw = false;
                 match other {
                     WindowEvent::CursorMoved { position, .. } => {
+                        let ptr = (position.x.max(0.0) as usize, position.y.max(0.0) as usize);
                         if let Some(d) = &mut self.desktop_window {
-                            d.pointer = (position.x.max(0.0) as usize, position.y.max(0.0) as usize);
+                            d.pointer = ptr;
+                        }
+                        let hover = self.about.hit_index(ptr);
+                        if hover != self.about.hover {
+                            self.about.hover = hover;
+                            redraw = true;
                         }
                     }
                     WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                        self.about.focus = None;
                         if let Some(action) = self.desktop_window.as_ref().and_then(|d| self.about.hit(d.pointer)) {
                             self.about_action(action);
+                            redraw = true;
                         }
                     }
-                    WindowEvent::MouseWheel { delta, .. } => about::wheel(
-                        &mut self.about,
-                        match delta {
-                            MouseScrollDelta::LineDelta(_, y) => y > 0.0,
-                            MouseScrollDelta::PixelDelta(p) => p.y > 0.0,
-                        },
-                    ),
+                    WindowEvent::MouseWheel { delta, .. } => {
+                        about::wheel(
+                            &mut self.about,
+                            match delta {
+                                MouseScrollDelta::LineDelta(_, y) => y > 0.0,
+                                MouseScrollDelta::PixelDelta(p) => p.y > 0.0,
+                            },
+                        );
+                        redraw = true;
+                    }
                     WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                        let page = self.about.page_lines.max(1) as isize;
                         match event.logical_key {
                             Key::Named(NamedKey::Escape) => {
                                 self.about.open = false;
                             }
+                            Key::Named(NamedKey::Tab) => {
+                                self.about.cycle_focus(self.mods.shift_key());
+                                redraw = true;
+                            }
+                            Key::Named(NamedKey::Enter | NamedKey::Space) => {
+                                if let Some(action) = self.about.focus.and_then(|idx| self.about.button_action(idx)) {
+                                    self.about_action(action);
+                                    redraw = true;
+                                }
+                            }
+                            Key::Named(NamedKey::ArrowDown) => {
+                                self.about.scroll_by(1);
+                                redraw = true;
+                            }
+                            Key::Named(NamedKey::ArrowUp) => {
+                                self.about.scroll_by(-1);
+                                redraw = true;
+                            }
+                            Key::Named(NamedKey::PageDown) => {
+                                self.about.scroll_by(page);
+                                redraw = true;
+                            }
+                            Key::Named(NamedKey::PageUp) => {
+                                self.about.scroll_by(-page);
+                                redraw = true;
+                            }
+                            Key::Named(NamedKey::Home) => {
+                                self.about.scroll_to_start();
+                                redraw = true;
+                            }
+                            Key::Named(NamedKey::End) => {
+                                self.about.scroll_to_end();
+                                redraw = true;
+                            }
                             Key::Character(c) if self.mods.control_key() && c.eq_ignore_ascii_case("c") => {
-                                self.about_action(about::Action::Copy)
+                                self.about_action(about::Action::Copy);
+                                redraw = true;
                             }
                             _ => {}
                         }
                     }
                     _ => {}
                 }
-                if let Some(d) = &self.desktop_window {
+                if redraw && let Some(d) = &self.desktop_window {
                     d.gfx.window.request_redraw();
                 }
                 self.sync_desktop_window(el);
