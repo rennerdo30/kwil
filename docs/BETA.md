@@ -6,6 +6,9 @@ changes and its known limitations.
 
 ## Published
 
+- **0.1.0-beta.10**, published 2026-12-08 from `2df38f0`: copy, cut and paste
+  in every one-line field (palette, Find and Replace, log filter, Settings,
+  Save As path), Ctrl+Insert and Shift+Insert, and clipboard busy retry.
 - **0.1.0-beta.9**, published 2026-11-17 from `cd08e9c`: command line and Win+R
   on Windows, `kwil --wait` for Git, one consistent interface, theme-coloured
   compare, regex search across large files, replace-in-files exclusions,
@@ -31,11 +34,12 @@ changes and its known limitations.
   files match the published checksums.
 - **0.1.0-beta.1** was never published; its tag stays as history.
 
-## Next candidate: 0.1.0-beta.10
+## Next candidate: 0.1.0-beta.11
 
-Copy, cut and paste in every one-line field (palette, Find and Replace, log
-filter, Settings, Save As path), Ctrl+Insert and Shift+Insert, and a retry
-when another program briefly holds the clipboard.
+Single-instance foreground activation, crisp SDF icons and multi-size app
+icon, smooth HiDPI logo, double/triple-click selection, proper mouse cursors,
+core UX and dialog polish, horizontal-scroll and cache performance fixes, and
+macOS `.app`/`.dmg`/`.pkg` packaging with bundle self-updating.
 
 ## In beta.3
 
