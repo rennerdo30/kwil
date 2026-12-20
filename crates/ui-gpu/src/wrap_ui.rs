@@ -120,6 +120,12 @@ impl Paint<'_> {
         theme: &UiTheme,
         spans: &[&kwil_view_model::highlighting::Span],
         hits: impl Iterator<Item = Range<u64>>,
+        gutter_cols: usize,
+        pad_left: usize,
+        caret_w: usize,
+        caret_ins: usize,
+        active_line: Option<u64>,
+        show_whitespace: bool,
     ) {
         paint_row(
             pixels,
@@ -134,6 +140,12 @@ impl Paint<'_> {
             self.cursors,
             spans,
             hits,
+            gutter_cols,
+            pad_left,
+            caret_w,
+            caret_ins,
+            active_line,
+            show_whitespace,
         );
     }
 }
@@ -892,10 +904,11 @@ impl App {
         }
         let body = self.body_area();
         let (cw, ch) = self.font.as_ref().map_or((8, 16), |font| (font.cw.max(1), font.ch.max(1)));
+        let text_x = self.text_start_px(cw);
         let text = Rect {
-            x: body.x + GUTTER_COLS * cw,
+            x: body.x + text_x,
             y: body.y,
-            w: body.width.saturating_sub(GUTTER_COLS * cw + self.ui.bar),
+            w: body.width.saturating_sub(text_x + self.ui.bar),
             h: self.text_rows() * ch,
         };
         if !text.contains(self.pointer) && !self.selecting {
@@ -984,7 +997,7 @@ impl App {
         let visible = end.saturating_sub(extent.source_position).max(1);
         Some(scrollbar::Bar::sized(
             0,
-            self.text_rows() * self.ch(),
+            self.body_area().height.saturating_sub(self.ui.bar),
             visible,
             total.max(visible),
             extent.source_position,
@@ -1025,6 +1038,12 @@ impl App {
         self.wrap_prepare_font();
         let body = self.body_area();
         let (cw, ch) = self.font.as_ref().map_or((8, 16), |font| (font.cw.max(1), font.ch.max(1)));
+        let gutter_cols = self.gutter_cols();
+        let pad_left = text_pad_left(&self.ui);
+        let caret_w = caret_width(&self.ui);
+        let caret_ins = caret_inset(&self.ui, ch);
+        let active_line = self.view.editor().and_then(|e| e.byte_position(e.primary_cursor().head).ok().map(|p| p.0));
+        let show_ws = self.settings.editor.show_whitespace;
         let Some(context) = self.wrap.context else {
             paint_row(
                 &mut self.body_pixels,
@@ -1039,6 +1058,12 @@ impl App {
                 &[],
                 &[],
                 std::iter::empty(),
+                gutter_cols,
+                pad_left,
+                caret_w,
+                caret_ins,
+                active_line,
+                show_ws,
             );
             return true;
         };
@@ -1062,6 +1087,12 @@ impl App {
             cursors,
             spans,
             hits.iter().map(|hit| hit.offset..hit.offset.saturating_add(hit.len)),
+            gutter_cols,
+            pad_left,
+            caret_w,
+            caret_ins,
+            active_line,
+            show_ws,
         );
         true
     }
@@ -1104,12 +1135,18 @@ fn paint_row(
     cw: usize,
     ch: usize,
     page: Option<&LayoutPage>,
-    font: Option<&mut font::UiFont>,
+    _ui_font: Option<&mut font::UiFont>,
     editor_font: Option<&mut Font>,
     theme: &UiTheme,
     cursors: &[VisualCursor],
     spans: &[&kwil_view_model::highlighting::Span],
     hits: impl Iterator<Item = Range<u64>>,
+    gutter_cols: usize,
+    pad_left: usize,
+    caret_w: usize,
+    caret_ins: usize,
+    active_line: Option<u64>,
+    show_whitespace: bool,
 ) {
     if stride == 0 || cw == 0 || ch == 0 {
         return;
@@ -1119,65 +1156,116 @@ fn paint_row(
     if height == 0 {
         return;
     }
-    let gutter = (GUTTER_COLS * cw).min(stride);
     let background = theme_ui::rgb(theme, UiRole::Background);
-    let foreground = theme_ui::rgb(theme, UiRole::Foreground);
-    Canvas::new(pixels, stride)
-        .fill(Rect { x: 0, y, w: gutter, h: height }, theme_ui::rgb(theme, UiRole::GutterBackground));
-    Canvas::new(pixels, stride).fill(Rect { x: gutter, y, w: stride - gutter, h: height }, background);
-    let Some(page) = page else { return };
-    let Some(visual) = page.rows().get(row) else {
+    let Some(page) = page else {
+        Canvas::new(pixels, stride).fill(Rect { x: 0, y, w: stride, h: height }, background);
         return;
     };
+    let Some(visual) = page.rows().get(row) else {
+        // Leave empty space past EOF clean without heavy gutter background.
+        Canvas::new(pixels, stride).fill(Rect { x: 0, y, w: stride, h: height }, background);
+        return;
+    };
+    let gutter_px = (gutter_cols * cw).min(stride);
+    let text_x = (gutter_px + pad_left).min(stride);
+    let gbg = theme_ui::rgb(theme, UiRole::GutterBackground);
+    let border = theme_ui::rgb(theme, UiRole::Border);
+    let foreground = theme_ui::rgb(theme, UiRole::Foreground);
+    let is_active_line = active_line == Some(visual.logical_line);
+    let base_bg = if is_active_line { theme_ui::rgb(theme, UiRole::LineHighlight) } else { background };
+    Canvas::new(pixels, stride).fill(Rect { x: 0, y, w: gutter_px, h: height }, gbg);
+    if gutter_px > 0 {
+        Canvas::new(pixels, stride).fill(Rect { x: gutter_px - 1, y, w: 1, h: height }, chrome::mix(gbg, border, 0xa0));
+    }
+    Canvas::new(pixels, stride).fill(Rect { x: gutter_px, y, w: stride - gutter_px, h: height }, base_bg);
     let columns = usize::from(page.key.geometry.columns);
-    let right = gutter.saturating_add(columns * cw).min(stride);
-    if let Some(font) = font {
-        let baseline = font.baseline(y, ch);
-        // A continuation row has no invented logical line number.
-        if !visual.continuation {
-            font.draw(
-                pixels,
-                stride,
-                Rect { x: 0, y, w: gutter, h: height },
-                0,
-                baseline,
-                &format!("{:>7} ", visual.logical_line + 1),
-                theme_ui::rgb(theme, UiRole::GutterForeground),
-            );
+    let right = text_x.saturating_add(columns * cw).min(stride);
+
+    // Collect highlight backgrounds BEFORE drawing glyphs so glyphs keep full contrast.
+    let mut bg_spans: Vec<BgSpan> = Vec::new();
+    let search_color = crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::SearchMatch), SEARCH_BLEND);
+    for hit in hits {
+        for cells in page.selection_cells(row, hit) {
+            let start = usize::from(cells.start).min(columns);
+            let end = usize::from(cells.end).min(columns);
+            if end > start {
+                bg_spans.push(BgSpan { start, end, color: search_color });
+            }
         }
     }
+    let selection_color = crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::Selection), SELECTION_BLEND);
+    for cursor in cursors {
+        for cells in page.selection_cells(row, cursor.anchor.min(cursor.head)..cursor.anchor.max(cursor.head)) {
+            let start = usize::from(cells.start).min(columns);
+            let end = usize::from(cells.end).min(columns);
+            if end > start {
+                bg_spans.push(BgSpan { start, end, color: selection_color });
+            }
+        }
+    }
+    for span in &bg_spans {
+        let x0 = (text_x + span.start * cw).min(right);
+        let x1 = (text_x + span.end * cw).min(right);
+        if x1 > x0 {
+            Canvas::new(pixels, stride).fill(Rect { x: x0, y, w: x1 - x0, h: height }, span.color);
+        }
+    }
+
+    let ws_color = theme_ui::rgb(theme, UiRole::Whitespace);
     if let Some(font) = editor_font {
+        // Use the monospace editor Font for line numbers so toggling wrap never jumps faces.
+        if !visual.continuation {
+            let num_width = gutter_cols.saturating_sub(2);
+            let num = format!("{:>width$} ", visual.logical_line + 1, width = num_width);
+            let num_fg = if is_active_line { foreground } else { theme_ui::rgb(theme, UiRole::GutterForeground) };
+            draw_text(pixels, stride, font, 0, y, num.as_bytes(), gutter_cols.saturating_sub(1), num_fg, gbg);
+        }
         for atom in page.atoms(row) {
-            let x = gutter + usize::from(atom.cells.start).min(columns) * cw;
-            let end = (gutter + usize::from(atom.cells.end).min(columns) * cw).min(right);
-            if x >= end || atom.is_tab() {
+            let col0 = usize::from(atom.cells.start).min(columns);
+            let col1 = usize::from(atom.cells.end).min(columns);
+            let x = text_x + col0 * cw;
+            let end = (text_x + col1 * cw).min(right);
+            if x >= end {
+                continue;
+            }
+            if atom.is_tab() {
+                if show_whitespace {
+                    draw_whitespace_tab(pixels, stride, x, y, end - x, height, ws_color);
+                }
                 continue;
             }
             let color = atom_color(atom, spans, foreground);
-            let width = usize::from(atom.cells.end.saturating_sub(atom.cells.start));
+            let width = col1.saturating_sub(col0);
             if atom.text().bytes().all(|byte| (32..127).contains(&byte)) {
                 for (index, byte) in atom.text().bytes().take(width).enumerate() {
-                    if byte != b' ' {
-                        let left = x + index * cw;
-                        if left < end {
-                            copy_atom_tile(
-                                pixels,
-                                stride,
-                                left,
-                                y,
-                                cw,
-                                ch,
-                                (end - left).min(cw),
-                                height,
-                                font.tile(byte, color, background),
-                            );
+                    let left = x + index * cw;
+                    if left >= end {
+                        break;
+                    }
+                    if byte == b' ' {
+                        if show_whitespace {
+                            draw_whitespace_space(pixels, stride, left, y, (end - left).min(cw), height, ws_color);
                         }
+                    } else {
+                        let cell_bg = bg_at(col0 + index, base_bg, &bg_spans);
+                        copy_atom_tile(
+                            pixels,
+                            stride,
+                            left,
+                            y,
+                            cw,
+                            ch,
+                            (end - left).min(cw),
+                            height,
+                            font.tile(byte, color, cell_bg),
+                        );
                     }
                 }
             } else {
+                let cell_bg = bg_at(col0, base_bg, &bg_spans);
                 // Existing configured editor face/cache/worker; the display
                 // payload is bounded and never laid out into source positions.
-                let key = shaping::TileKey { text: atom.text().into(), columns: width, fg: color, bg: background };
+                let key = shaping::TileKey { text: atom.text().into(), columns: width, fg: color, bg: cell_bg };
                 if let Some(tile) = font.unicode_tile(key, y) {
                     copy_atom_tile(pixels, stride, x, y, width * cw, ch, end - x, height, tile);
                 } else {
@@ -1190,54 +1278,22 @@ fn paint_row(
                         ch,
                         (end - x).min(cw),
                         height,
-                        font.tile(b'?', color, background),
+                        font.tile(b'?', color, cell_bg),
                     );
                 }
             }
         }
     }
-    for hit in hits {
-        for cells in page.selection_cells(row, hit) {
-            tint_cells(
-                pixels,
-                stride,
-                gutter,
-                y,
-                height,
-                cw,
-                columns,
-                cells,
-                theme_ui::rgb(theme, UiRole::SearchMatch),
-            );
-        }
-    }
-    {
-        for cursor in cursors {
-            for cells in page.selection_cells(row, cursor.anchor.min(cursor.head)..cursor.anchor.max(cursor.head)) {
-                tint_cells(
-                    pixels,
-                    stride,
-                    gutter,
-                    y,
-                    height,
-                    cw,
-                    columns,
-                    cells,
-                    theme_ui::rgb(theme, UiRole::Selection),
-                );
-            }
-        }
-        for cursor in cursors {
-            if let Some(point) = page.source_to_screen(cursor.head, cursor.head_affinity)
-                && point.row == row
-                && columns != 0
-            {
-                let x = (gutter + usize::from(point.cell) * cw).min(right.saturating_sub(2));
-                Canvas::new(pixels, stride).fill(
-                    Rect { x, y, w: 2.min(right.saturating_sub(x)), h: height },
-                    theme_ui::rgb(theme, UiRole::Cursor),
-                );
-            }
+    let cursor_color = theme_ui::rgb(theme, UiRole::Cursor);
+    let caret_h = height.saturating_sub(2 * caret_ins).max(1);
+    for cursor in cursors {
+        if let Some(point) = page.source_to_screen(cursor.head, cursor.head_affinity)
+            && point.row == row
+            && columns != 0
+        {
+            let x = (text_x + usize::from(point.cell) * cw).min(right.saturating_sub(caret_w));
+            Canvas::new(pixels, stride)
+                .fill(Rect { x, y: y + caret_ins, w: caret_w.min(right.saturating_sub(x)), h: caret_h }, cursor_color);
         }
     }
 }
@@ -1262,27 +1318,6 @@ fn copy_atom_tile(
     for line in 0..height.min(tile.len() / tile_width) {
         let target = (y + line) * stride + x;
         pixels[target..target + width].copy_from_slice(&tile[line * tile_width..line * tile_width + width]);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn tint_cells(
-    pixels: &mut [u32],
-    stride: usize,
-    gutter: usize,
-    y: usize,
-    height: usize,
-    cw: usize,
-    columns: usize,
-    cells: Range<u16>,
-    color: u32,
-) {
-    let start = (gutter + usize::from(cells.start).min(columns) * cw).min(stride);
-    let end = (gutter + usize::from(cells.end).min(columns) * cw).min(stride);
-    for line in y..y + height {
-        for pixel in &mut pixels[line * stride + start..line * stride + end] {
-            *pixel = crate::canvas::blend(*pixel, color, 100);
-        }
     }
 }
 
@@ -1337,10 +1372,9 @@ mod tests {
     };
 
     fn geometry(app: &mut App, columns: usize, rows: usize) {
-        app.size = (
-            (GUTTER_COLS + columns) * 8 + app.ui.bar,
-            app.ui.menu + app.ui.tabs + app.ui.status + app.ui.bar + rows * 16,
-        );
+        let text_x = app.text_start_px(8);
+        app.size =
+            (text_x + columns * 8 + app.ui.bar, app.ui.menu + app.ui.tabs + app.ui.status + app.ui.bar + rows * 16);
         app.view.set_rows(rows);
         let body = app.body_area();
         app.body_pixels.resize(body.width * body.height, 0xabcdef);
@@ -1846,7 +1880,8 @@ mod tests {
         fill(&mut app, &rx);
         paint(&mut app);
         let body = app.body_area();
-        app.pointer = (body.x + (GUTTER_COLS + 2) * 8, body.y + 1);
+        let text_x = app.text_start_px(8);
+        app.pointer = (body.x + text_x + 2 * 8, body.y + 1);
         assert!(app.wrap_pointer(true));
         assert!(!app.wrap_mutation_allowed());
         let source = Source::capture(&app, None);
@@ -1856,12 +1891,12 @@ mod tests {
         assert_eq!(app.view.editor().unwrap().primary_cursor().head, "界".len() as u64);
         let theme = &theme_ui::chrome();
         let selected = crate::canvas::blend(
-            theme_ui::rgb(theme, UiRole::Background),
+            theme_ui::rgb(theme, UiRole::LineHighlight),
             theme_ui::rgb(theme, UiRole::Selection),
-            100,
+            SELECTION_BLEND,
         );
-        assert_eq!(app.body_pixels[GUTTER_COLS * 8], selected);
-        assert_eq!(app.body_pixels[(GUTTER_COLS + 1) * 8], selected, "both wide-glyph cells selected");
+        assert_eq!(app.body_pixels[text_x], selected);
+        assert_eq!(app.body_pixels[text_x + 8], selected, "both wide-glyph cells selected");
         assert_eq!(app.wrap_damage_source(0..3).rows, vec![0]);
         stop(&mut app);
     }
@@ -1967,18 +2002,19 @@ mod tests {
         worker.join().unwrap();
         let (cw, ch, generation) = (font.cw, font.ch, font.generation);
         app.font = Some(font);
-        app.size =
-            ((GUTTER_COLS + 4) * cw + app.ui.bar, app.ui.menu + app.ui.tabs + app.ui.status + app.ui.bar + 3 * ch);
+        let text_x = app.text_start_px(cw);
+        app.size = (text_x + 4 * cw + app.ui.bar, app.ui.menu + app.ui.tabs + app.ui.status + app.ui.bar + 3 * ch);
         let body = app.body_area();
         app.body_pixels.resize(body.width * body.height, 0);
         app.wrap_sync_live();
         app.wrap_lend_source();
         until(&mut app, &rx, |app| app.wrap_page().is_some());
         assert!(app.wrap.workspace.is_some());
-        let expected = app.font.as_mut().unwrap().tile(b'B', fg(), bg()).to_vec();
+        let expected_bg = theme_ui::rgb(&theme_ui::chrome(), UiRole::LineHighlight);
+        let expected = app.font.as_mut().unwrap().tile(b'B', fg(), expected_bg).to_vec();
         paint(&mut app);
         for y in 0..ch {
-            let start = y * body.width + (GUTTER_COLS + 1) * cw;
+            let start = y * body.width + text_x + cw;
             assert_eq!(&app.body_pixels[start..start + cw], &expected[y * cw..(y + 1) * cw]);
         }
         assert_eq!(app.font.as_ref().unwrap().generation, generation);

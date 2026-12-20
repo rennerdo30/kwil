@@ -51,7 +51,7 @@ pub(super) const UI_TEXT_DIP: f64 = tok::BODY;
 /// colours from these amounts, on card surfaces and on theme-coloured chrome
 /// alike, so light and dark themes get the same hierarchy.
 pub(super) mod ramp {
-    pub const HOVER: u8 = 0x10;
+    pub const HOVER: u8 = 0x18;
     pub const PRESSED: u8 = 0x1c;
     pub const SELECTED: u8 = 0xa0;
     pub const DISABLED: u8 = 0x66;
@@ -345,8 +345,56 @@ pub(super) struct Segment {
     pub warn: bool,
 }
 
+/// Display-case name for a syntax language identifier shown in the status bar.
+pub(super) fn display_language_label(id: &str) -> String {
+    match id {
+        "rust" => "Rust".into(),
+        "python" => "Python".into(),
+        "javascript" => "JavaScript".into(),
+        "typescript" => "TypeScript".into(),
+        "tsx" => "TSX".into(),
+        "c" => "C".into(),
+        "cpp" => "C++".into(),
+        "c-sharp" => "C#".into(),
+        "css" => "CSS".into(),
+        "html" => "HTML".into(),
+        "xml" => "XML".into(),
+        "json" => "JSON".into(),
+        "toml" => "TOML".into(),
+        "yaml" => "YAML".into(),
+        "sql" => "SQL".into(),
+        "ini" => "INI".into(),
+        "php" => "PHP".into(),
+        "bash" => "Bash".into(),
+        "powershell" => "PowerShell".into(),
+        "markdown" => "Markdown".into(),
+        "dockerfile" => "Dockerfile".into(),
+        "make" => "Makefile".into(),
+        "plaintext" => "Plain Text".into(),
+        "generic" => "Generic".into(),
+        "log" => "Log".into(),
+        "go" => "Go".into(),
+        "java" => "Java".into(),
+        "kotlin" => "Kotlin".into(),
+        "lua" => "Lua".into(),
+        "ruby" => "Ruby".into(),
+        "swift" => "Swift".into(),
+        "diff" => "Diff".into(),
+        "batch" => "Batch".into(),
+        "haskell" => "Haskell".into(),
+        "scala" => "Scala".into(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
 pub(super) fn language_segment(status: kwil_view_model::language_selection::LanguageStatus) -> Segment {
-    Segment { text: status.label().into(), command: Some("file.setType"), warn: false }
+    Segment { text: display_language_label(status.label()), command: Some("file.setType"), warn: false }
 }
 
 pub(super) fn line_ending_segment(view: &Workspace) -> Option<Segment> {
@@ -446,22 +494,38 @@ pub(super) fn draw_status(
     use kwil_core_commands::theme::UiRole;
     let bg = theme_ui::rgb(theme, UiRole::StatusBackground);
     let fg = theme_ui::rgb(theme, UiRole::StatusForeground);
+    let border = theme_ui::rgb(theme, UiRole::Border);
     let rect = tabs::rect(area);
     Canvas::new(pixels, stride).fill(rect, bg);
+    // Crisp 1px hairline separating the status bar from the editor body above.
+    Canvas::new(pixels, stride)
+        .fill(Rect { x: rect.x, y: rect.y, w: rect.w, h: m.line.min(rect.h) }, mix(bg, border, 0xa0));
     let mut hits = Vec::new();
     let Some(font) = font else { return hits };
+    let font = font.small();
     if area.height == 0 {
         return hits;
     }
     let baseline = font.baseline(area.y, area.height);
     let field_pad = m.dip(tok::SM);
+    let div_pad = m.dip(6.0).min(area.height / 4);
+    let div_color = mix(bg, border, 0x90);
     let mut right = area.x + area.width.saturating_sub(m.md / 2);
-    for (index, segment) in segments.iter().enumerate().rev() {
+    for (drawn, (index, segment)) in segments.iter().enumerate().rev().enumerate() {
         let dropdown = matches!(segment.command, Some("file.setType" | "file.setLineEnding"));
         let arrow = if dropdown { m.dip(tok::LG) } else { 0 };
         let width = font.width(&segment.text) + 2 * field_pad + arrow;
-        if width + m.md > right.saturating_sub(area.x) {
+        let sep_extra = if drawn > 0 { m.line } else { 0 };
+        if width + sep_extra + m.md > right.saturating_sub(area.x) {
             break;
+        }
+        if drawn > 0 {
+            let div_x = right.saturating_sub(m.line);
+            Canvas::new(pixels, stride).fill(
+                Rect { x: div_x, y: area.y + div_pad, w: m.line, h: area.height.saturating_sub(2 * div_pad) },
+                div_color,
+            );
+            right = div_x;
         }
         let field = Rect { x: right - width, y: area.y, w: width, h: area.height };
         if let Some(command) = segment.command {
@@ -483,7 +547,7 @@ pub(super) fn draw_status(
                 stride,
                 icons::Icon::Down,
                 ((field.x + field.w - field_pad - arrow / 2) as f32, (field.y + field.h / 2) as f32),
-                m.dip(tok::MD),
+                m.dip(14.0),
                 color,
             );
         }
@@ -657,5 +721,18 @@ mod tests {
         let top_inset = slot.close.y - slot.area.y;
         assert_eq!(right_inset, close_inset(&m, slot.area.height));
         assert_eq!(top_inset, (slot.area.height - slot.close.height) / 2);
+    }
+
+    #[test]
+    fn display_language_labels_are_properly_cased() {
+        assert_eq!(display_language_label("rust"), "Rust");
+        assert_eq!(display_language_label("javascript"), "JavaScript");
+        assert_eq!(display_language_label("typescript"), "TypeScript");
+        assert_eq!(display_language_label("c-sharp"), "C#");
+        assert_eq!(display_language_label("cpp"), "C++");
+        assert_eq!(display_language_label("json"), "JSON");
+        assert_eq!(display_language_label("plaintext"), "Plain Text");
+        assert_eq!(display_language_label("Automatic"), "Automatic");
+        assert_eq!(display_language_label("elixir"), "Elixir");
     }
 }

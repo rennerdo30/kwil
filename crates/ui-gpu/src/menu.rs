@@ -396,16 +396,17 @@ pub(super) struct Tool {
 pub(super) fn toolbar(area: TabArea, titles: &[TabArea], m: &Metrics, available: &Available) -> Vec<Tool> {
     let first = titles.last().map_or(area.x, |r| r.x + r.width).saturating_add(m.xxl);
     let width = m.dip(tok::MENU_BAR);
+    let group_gap = m.dip(9.0);
     let mut end = area.x + area.width;
     let mut tools = Vec::with_capacity(7);
-    for (icon, command) in [
-        (icons::Icon::Settings, "view.settings"),
-        (icons::Icon::Search, "search.find"),
-        (icons::Icon::GoTo, "navigation.goToLine"),
-        (icons::Icon::Redo, "edit.redo"),
-        (icons::Icon::Undo, "edit.undo"),
-        (icons::Icon::Save, "file.save"),
-        (icons::Icon::Open, "file.open"),
+    for (icon, command, sep_after) in [
+        (icons::Icon::Settings, "view.settings", true),
+        (icons::Icon::Search, "search.find", false),
+        (icons::Icon::GoTo, "navigation.goToLine", true),
+        (icons::Icon::Redo, "edit.redo", false),
+        (icons::Icon::Undo, "edit.undo", true),
+        (icons::Icon::Save, "file.save", false),
+        (icons::Icon::Open, "file.open", false),
     ] {
         if end.saturating_sub(first) < width {
             break;
@@ -419,6 +420,9 @@ pub(super) fn toolbar(area: TabArea, titles: &[TabArea], m: &Metrics, available:
             selected: false,
             label: None,
         });
+        if sep_after {
+            end = end.saturating_sub(group_gap);
+        }
     }
     tools
 }
@@ -618,7 +622,8 @@ pub(super) fn title_areas(area: TabArea, m: &Metrics, font: Option<&mut font::Ui
         .iter()
         .map(|menu| {
             let label = text(menu.title);
-            let width = font.as_deref_mut().map_or(label.len() * m.dip(tok::SM), |font| font.width(&label)) + 2 * pad;
+            let width =
+                font.as_deref_mut().map_or(label.len() * m.dip(tok::SM), |font| font.small().width(&label)) + 2 * pad;
             let title = TabArea { x, y: area.y, width, height: area.height };
             x += width;
             title
@@ -665,9 +670,16 @@ pub(super) fn draw_bar(
     use kwil_core_commands::theme::UiRole;
     let bg = theme_ui::rgb(theme, UiRole::TabBackground);
     let fg = theme_ui::rgb(theme, UiRole::TabForeground);
+    let border = theme_ui::rgb(theme, UiRole::Border);
     let rect = tabs::rect(area);
     Canvas::new(pixels, stride).fill(rect, bg);
+    // Crisp 1px hairline separating the menu bar from the tab strip below.
+    Canvas::new(pixels, stride).fill(
+        Rect { x: rect.x, y: (rect.y + rect.h).saturating_sub(m.line), w: rect.w, h: m.line.min(rect.h) },
+        chrome::mix(bg, border, 0x80),
+    );
     let Some(font) = font else { return };
+    let font = font.small();
     let baseline = font.baseline(area.y, area.height);
     let inset = m.dip(chrome::tok::XS).min(area.height / 4);
     for (index, (menu, title)) in MENUS.iter().zip(&bar.titles).enumerate() {
@@ -686,6 +698,22 @@ pub(super) fn draw_bar(
         font.draw(pixels, stride, rect, x, baseline, &label, fg);
         if bar.cues {
             underline(pixels, stride, font, rect, x, baseline, menu.title, fg, m);
+        }
+    }
+    let sep_inset = area.height / 4;
+    let sep_color = chrome::mix(bg, border, 0x90);
+    for pair in bar.toolbar.windows(2) {
+        let (right_tool, left_tool) = (pair[0], pair[1]);
+        if right_tool.label.is_some() || left_tool.label.is_some() {
+            continue;
+        }
+        let left_end = left_tool.rect.x + left_tool.rect.w;
+        if right_tool.rect.x > left_end + m.line {
+            let sep_x = left_end + (right_tool.rect.x - left_end - m.line) / 2;
+            Canvas::new(pixels, stride).fill(
+                Rect { x: sep_x, y: area.y + sep_inset, w: m.line, h: area.height.saturating_sub(2 * sep_inset) },
+                sep_color,
+            );
         }
     }
     for tool in &bar.toolbar {

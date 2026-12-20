@@ -204,8 +204,10 @@ fn input_for_key<'a>(
     Ok(Some(input))
 }
 pub(super) fn draw_signal(panel: &SearchPanel, pixels: &mut [u32], stride: usize, area: Rect, theme: &Theme) {
-    Canvas::new(pixels, stride).fill(area, theme_ui::rgb(theme, UiRole::GutterBackground));
-    if area.h == 0 {
+    let has_marks = panel.signal().iter().any(|&count| count != 0);
+    let bg = if has_marks { UiRole::GutterBackground } else { UiRole::Background };
+    Canvas::new(pixels, stride).fill(area, theme_ui::rgb(theme, bg));
+    if area.h == 0 || !has_marks {
         return;
     }
     let color = theme_ui::rgb(theme, UiRole::SearchMatch);
@@ -246,7 +248,7 @@ mod tests {
         assert_eq!(pixels[rect.y * size.0 + rect.x], theme_ui::rgb(&theme, UiRole::PanelBackground));
         let strip = Rect { x: 0, y: 0, w: 2, h: size.1 };
         draw_signal(&panel, &mut pixels, size.0, strip, &theme);
-        assert_eq!(pixels[0], theme_ui::rgb(&theme, UiRole::GutterBackground));
+        assert_eq!(pixels[0], theme_ui::rgb(&theme, UiRole::Background));
     }
 }
 
@@ -954,7 +956,9 @@ impl App {
         match search_view::click(&self.search_view, &self.search_panel, Some(rect), self.pointer) {
             search_view::Click::Outside => false,
             click => {
-                self.search_unfocused = false;
+                if std::mem::take(&mut self.search_unfocused) {
+                    self.search_dirty = true;
+                }
                 if let Some(keys) = &mut self.keys {
                     self.search_panel.enter_context(keys);
                 }
@@ -985,31 +989,6 @@ impl App {
 
 fn host_area(panel: &SearchPanel, size: (usize, usize), metrics: &chrome::Metrics, body_top: usize) -> Option<Rect> {
     search_view::area(panel, size, metrics, body_top)
-}
-
-/// Cached visible bytes only. Match rectangles enter the same row cache as
-/// syntax/selection so scroll-copy never drags stale hit overlays through it.
-pub(super) fn draw_marks(
-    panel: &SearchPanel,
-    pixels: &mut [u32],
-    stride: usize,
-    font: &Font,
-    view: &Workspace,
-    row: usize,
-) {
-    let color = theme_ui::rgb(&theme_ui::chrome(), UiRole::SearchMatch);
-    let gutter = GUTTER_COLS * font.cw;
-    let max = stride.saturating_sub(gutter + BAR) / font.cw.max(1);
-    for range in panel.highlight_columns(view, row, max) {
-        let a = (range.start as usize).min(max);
-        let b = (range.end as usize).min(max);
-        for y in row * font.ch..((row + 1) * font.ch).min(pixels.len() / stride.max(1)) {
-            for x in gutter + a * font.cw..gutter + b * font.cw {
-                let pixel = &mut pixels[y * stride + x];
-                *pixel = crate::canvas::blend(*pixel, color, 100);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1058,6 +1037,9 @@ pub(crate) mod host_dispatch_tests {
                 search_unfocused: false,
                 search_area: None,
                 compare_hover_row: None,
+                last_gutter_cols: gutter_cols_for_lines(None),
+                last_cursor_row: None,
+                last_bracket_rows: None,
                 search_view: Default::default(),
                 goto: None,
                 goto_epoch: 0,

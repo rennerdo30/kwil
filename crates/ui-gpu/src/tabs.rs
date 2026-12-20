@@ -61,7 +61,7 @@ pub(super) fn frame(
         .iter()
         .map(|name| match font.as_deref_mut() {
             // Only up to the widest tab matters; long names are never measured in full.
-            Some(font) => font.measure(name, m.tab_max),
+            Some(font) => font.small().measure(name, m.tab_max),
             None => name.chars().count() * m.dip(chrome::tok::SM),
         })
         .map(|width| width + s.xl)
@@ -143,15 +143,16 @@ pub(super) fn draw(
         } else if hovered {
             fg
         } else {
-            chrome::mix(strip_bg, fg, 0xb4)
+            chrome::mix(strip_bg, fg, 0xe8)
         };
         let gap = s.xxs;
-        if horizontal && slot.active {
+        let content_rect = if horizontal && slot.active {
             // The active tab is a raised sheet joined to the editor below it:
             // rounded top corners, square bottom, no hairline underneath.
             let sheet = Rect { x: area.x + gap, y: area.y + s.xs, w: area.w.saturating_sub(2 * gap), h: 0 };
             let sheet = Rect { h: (area.y + area.h).saturating_sub(sheet.y), ..sheet };
             Canvas::new(pixels, stride).top_rounded(sheet, s.card_radius, bg);
+            sheet
         } else if horizontal && hovered {
             let inset = s.xs.min(area.h / 4);
             let pill = Rect {
@@ -161,21 +162,25 @@ pub(super) fn draw(
                 h: area.h.saturating_sub(2 * inset),
             };
             Canvas::new(pixels, stride).round_rect(pill, m.radius, bg);
-        } else if slot.active || hovered {
-            let inset = m.inset;
-            let pill = Rect {
-                x: area.x + inset,
-                y: area.y + inset / 2,
-                w: area.w.saturating_sub(2 * inset + m.line),
-                h: area.h.saturating_sub(inset),
-            };
-            Canvas::new(pixels, stride).round_rect(pill, m.radius, bg);
-            if slot.active {
-                let h = area.h / 2;
-                let bar = Rect { x: pill.x, y: area.y + (area.h - h) / 2, w: m.indicator, h };
-                Canvas::new(pixels, stride).round_rect(bar, s.pill(m.indicator), accent);
+            area
+        } else {
+            if slot.active || hovered {
+                let inset = m.inset;
+                let pill = Rect {
+                    x: area.x + inset,
+                    y: area.y + inset / 2,
+                    w: area.w.saturating_sub(2 * inset + m.line),
+                    h: area.h.saturating_sub(inset),
+                };
+                Canvas::new(pixels, stride).round_rect(pill, m.radius, bg);
+                if slot.active {
+                    let h = area.h / 2;
+                    let bar = Rect { x: pill.x, y: area.y + (area.h - h) / 2, w: m.indicator, h };
+                    Canvas::new(pixels, stride).round_rect(bar, s.pill(m.indicator), accent);
+                }
             }
-        }
+            area
+        };
         if !slot.active && horizontal && !hovered {
             // Quiet separators between inactive neighbours only.
             let next_active = g.slots.get(index + 1).is_some_and(|next| next.active);
@@ -194,39 +199,31 @@ pub(super) fn draw(
             }
         }
         let close = slot.close;
+        let center_y = content_rect.y + content_rect.h / 2;
         if let Some(font) = font.as_deref_mut() {
+            let font = font.small();
             let icon = if is_markdown_title(title) { icons::Icon::Markdown } else { icons::Icon::File };
-            icons::draw(
-                pixels,
-                stride,
-                icon,
-                ((area.x + m.md + s.sm) as f32, (area.y + area.h / 2) as f32),
-                s.lg,
-                text_fg,
-            );
+            icons::draw(pixels, stride, icon, ((area.x + m.md + s.sm) as f32, center_y as f32), s.lg, text_fg);
             let left = area.x + m.md + s.xl;
             let room = close.x.saturating_sub(left + s.xs);
             let label = font.fit(title, room);
-            let baseline = font.baseline(area.y, area.h);
-            font.draw(pixels, stride, area, left, baseline, &label, text_fg);
+            let baseline = font.baseline(content_rect.y, content_rect.h);
+            font.draw(pixels, stride, content_rect, left, baseline, &label, text_fg);
         }
         let close_hovered = frame.hover == Hover::Close(index);
-        if frame.dirty.get(index).copied().unwrap_or(false) && !close_hovered {
-            let center = (close.x as f32 + close.width as f32 / 2.0, close.y as f32 + close.height as f32 / 2.0);
-            Canvas::new(pixels, stride).disc(center, s.xs as f32, text_fg);
+        let close_rect = if horizontal && slot.active {
+            Rect { x: close.x, y: center_y.saturating_sub(close.height / 2), w: close.width, h: close.height }
         } else {
+            rect(close)
+        };
+        let close_center = (close_rect.x as f32 + close_rect.w as f32 / 2.0, center_y as f32);
+        if frame.dirty.get(index).copied().unwrap_or(false) && !close_hovered {
+            Canvas::new(pixels, stride).disc(close_center, m.dip(3.0) as f32, text_fg);
+        } else if slot.active || hovered || close_hovered {
             if close_hovered {
-                Canvas::new(pixels, stride).round_rect(rect(close), m.radius, chrome::pressed_color(bg, fg));
+                Canvas::new(pixels, stride).round_rect(close_rect, m.radius, chrome::pressed_color(bg, fg));
             }
-            let mark = if slot.active || hovered { text_fg } else { chrome::mix(strip_bg, fg, chrome::ramp::FAINT) };
-            icons::draw(
-                pixels,
-                stride,
-                icons::Icon::Close,
-                ((close.x + close.width / 2) as f32, (close.y + close.height / 2) as f32),
-                s.lg,
-                mark,
-            );
+            icons::draw(pixels, stride, icons::Icon::Close, close_center, s.lg, text_fg);
         }
     }
     for (area, enabled, left, hover) in

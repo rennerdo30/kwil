@@ -6,9 +6,9 @@ base = "light"
 "editor.background" = "#f7f9fcff"
 "editor.foreground" = "#202c40ff"
 "gutter.background" = "#ecf0f6ff"
-"gutter.foreground" = "#65738aff"
+"gutter.foreground" = "#5c6a80ff"
 "status.background" = "#e7edf5ff"
-"status.foreground" = "#164e70ff"
+"status.foreground" = "#3b4b63ff"
 "selection.background" = "#c9dff5ff"
 "cursor.foreground" = "#202c40ff"
 "line.background" = "#eef2f8ff"
@@ -33,7 +33,7 @@ foreground = "#7042a0ff"
 foreground = "#356b30ff"
 
 [syntax.comment]
-foreground = "#66748aff"
+foreground = "#5c6a80ff"
 
 [syntax.number]
 foreground = "#93511bff"
