@@ -1825,9 +1825,9 @@ pub(super) fn draw_body(
             width = gutter_columns.saturating_sub(1)
         );
         draw_text(pixels, stride, font, 0, y, number.as_bytes(), gutter_columns, gutter_fg(), gutter_bg());
-        draw_text(pixels, stride, font, gutter, y, &row.bytes, columns, fg(), row_bg);
-        if let Some(color) = row.color {
-            draw_text(pixels, stride, font, gutter, y, &row.bytes, columns, color, row_bg);
+        let base_fg = row.color.unwrap_or_else(fg);
+        draw_text(pixels, stride, font, gutter, y, &row.bytes, columns, base_fg, row_bg);
+        if row.color.is_some() {
             continue;
         }
         if row.bytes.iter().take(columns).all(|byte| (32..127).contains(byte)) {

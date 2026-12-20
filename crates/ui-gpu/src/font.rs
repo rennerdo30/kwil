@@ -8,8 +8,8 @@ use std::collections::HashMap;
 
 /// System monospace fonts, first found wins: (path, index in collection).
 const CANDIDATES: &[(&str, u32, &str)] = &[
-    (r"C:\Windows\Fonts\consola.ttf", 0, "Consolas"),
     (r"C:\Windows\Fonts\CascadiaMono.ttf", 0, "Cascadia Mono"),
+    (r"C:\Windows\Fonts\consola.ttf", 0, "Consolas"),
     ("/System/Library/Fonts/SFNSMono.ttf", 0, "SF Mono"),
     ("/System/Library/Fonts/Menlo.ttc", 0, "Menlo"),
     ("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf", 0, "DejaVu Sans Mono"),
@@ -97,6 +97,37 @@ fn shape_code_pair(
     glyphs
 }
 
+const LIGATURE_UNPROBED: u16 = 1u16 << 15;
+
+fn system_fontdb() -> &'static fontdb::Database {
+    static DB: std::sync::OnceLock<fontdb::Database> = std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        db
+    })
+}
+
+fn cached_code_ligatures(face: &UiFace, px: f32) -> u16 {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<(swash::CacheKey, u32), u16>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key = (face.key, px.to_bits());
+    if let Ok(guard) = cache.lock()
+        && let Some(&mask) = guard.get(&key)
+    {
+        return mask;
+    }
+    let mask = probe_code_ligatures(face.font(), px);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key, mask);
+    }
+    mask
+}
+
 /// Probes whether the primary font face actually substitutes glyphs for each
 /// of `CODE_LIGATURES` when ligature features are enabled, so non-ligature
 /// monospace fonts (e.g. Consolas) stay on the ASCII fast path.
@@ -117,6 +148,7 @@ fn probe_code_ligatures(font: swash::FontRef<'_>, px: f32) -> u16 {
 pub struct Font {
     pub ligatures: bool,
     pub(crate) ligature_mask: u16,
+    ligature_probe: Option<std::sync::Arc<std::sync::atomic::AtomicU16>>,
     pub cw: usize,
     pub ch: usize,
     family: String,
@@ -138,20 +170,30 @@ pub struct Font {
 
 /// Parsed on the font worker while the event loop creates its window. Only
 /// rasterization waits for that window's actual monitor scale.
+#[derive(Clone)]
 struct PreparedFont {
     face: UiFace,
     family: String,
 }
 
+fn default_editor_prepared() -> Option<PreparedFont> {
+    static DEFAULT: std::sync::OnceLock<Option<PreparedFont>> = std::sync::OnceLock::new();
+    DEFAULT
+        .get_or_init(|| {
+            let (data, index, family) =
+                CANDIDATES.iter().find_map(|(p, i, family)| Some((std::fs::read(p).ok()?, *i, *family)))?;
+            Some(PreparedFont { face: UiFace::from_data(data, index as usize)?, family: family.into() })
+        })
+        .clone()
+}
+
 impl Font {
     pub fn load(px: f32) -> Option<Font> {
         let prepared = Self::prepare_default()?;
-        Self::from_face(prepared.face, px, &prepared.family)
+        Self::from_face(prepared.face, px, &prepared.family, true)
     }
     fn prepare_default() -> Option<PreparedFont> {
-        let (data, index, family) =
-            CANDIDATES.iter().find_map(|(p, i, family)| Some((std::fs::read(p).ok()?, *i, *family)))?;
-        Some(PreparedFont { face: UiFace::from_data(data, index as usize)?, family: family.into() })
+        default_editor_prepared()
     }
     pub fn startup(size: std::sync::mpsc::Receiver<f32>) -> Option<Font> {
         let prepared = Self::prepare_default()?;
@@ -160,31 +202,41 @@ impl Font {
         let px = size.recv().ok()?;
         #[cfg(all(target_os = "macos", feature = "frame-harness"))]
         crate::trace::mark("editor font scale received");
-        let font = Self::from_face(prepared.face, px, &prepared.family);
+        let mut font = Self::from_face(prepared.face.clone(), px, &prepared.family, false)?;
+        let probe = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(LIGATURE_UNPROBED));
+        font.ligature_probe = Some(probe.clone());
+        let canceled = font.canceled.clone();
+        let face = prepared.face;
+        let _ = std::thread::Builder::new().name("kwil-ligature-probe".into()).spawn(move || {
+            if canceled.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let mask = cached_code_ligatures(&face, px);
+            probe.store(mask, std::sync::atomic::Ordering::Relaxed);
+        });
         #[cfg(feature = "frame-harness")]
         crate::trace::mark("editor font rasterized");
-        font
+        Some(font)
     }
     pub fn load_named(px: f32, family: &str) -> Option<Font> {
         if family == "monospace" {
             return Self::load(px);
         }
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = system_fontdb();
         let id = db.query(&fontdb::Query { families: &[fontdb::Family::Name(family)], ..Default::default() })?;
         db.with_face_data(id, |data, index| Self::from_bytes(data.to_vec(), index, px, family))?
     }
     fn from_bytes(data: Vec<u8>, index: u32, px: f32, family: &str) -> Option<Font> {
-        Self::from_face(UiFace::from_data(data, index as usize)?, px, family)
+        Self::from_face(UiFace::from_data(data, index as usize)?, px, family, true)
     }
-    fn from_face(face: UiFace, px: f32, family: &str) -> Option<Font> {
+    fn from_face(face: UiFace, px: f32, family: &str, probe_ligatures: bool) -> Option<Font> {
         // Reuse chrome's on-demand scaler instead of constructing outlines for
         // every mapped glyph before the first frame. Unicode stays worker-only.
         let lm = face.font().metrics(&[]).scale(px);
         if lm.glyph_count == 0 {
             return None;
         }
-        let ligature_mask = probe_code_ligatures(face.font(), px);
+        let ligature_mask = if probe_ligatures { cached_code_ligatures(&face, px) } else { 0 };
         let mut ascii = UiFont::at_pixels(face, px)?;
         let glyphs: Vec<_> = (b' '..=b'~').map(|c| ascii.glyphs.remove(&(c as char)).unwrap()).collect();
         let cw = glyphs[(b'M' - b' ') as usize].advance.round().max(1.0) as usize;
@@ -194,6 +246,7 @@ impl Font {
         Some(Font {
             ligatures: true,
             ligature_mask,
+            ligature_probe: None,
             cw,
             ch,
             family: family.into(),
@@ -223,7 +276,13 @@ impl Font {
     }
 
     pub fn shapes_ligatures(&self, text: &[u8]) -> bool {
-        let mask = self.ligature_mask;
+        let mask = match &self.ligature_probe {
+            Some(probe) if self.ligature_mask == 0 => {
+                let probed = probe.load(std::sync::atomic::Ordering::Relaxed);
+                if probed == LIGATURE_UNPROBED { 0 } else { probed }
+            }
+            _ => self.ligature_mask,
+        };
         if !self.ligatures || mask == 0 || text.len() < 2 {
             return false;
         }
@@ -467,8 +526,7 @@ impl UiFace {
         Self::read(ui).or_else(|| Self::read(editor)).or_else(system)
     }
     fn system() -> Option<UiFace> {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = system_fontdb();
         [fontdb::Family::SansSerif, fontdb::Family::Monospace].into_iter().find_map(|family| {
             let id = db.query(&fontdb::Query { families: &[family], ..Default::default() })?;
             db.with_face_data(id, |data, index| Self::from_data(data.to_vec(), index as usize)).flatten()
@@ -522,8 +580,8 @@ pub struct UiFont {
     /// Coverage bytes retained by `glyphs`.
     bytes: usize,
     /// Type-scale faces (`tok::DISPLAY`, `TITLE`, `SMALL`) and the same-DPI
-    /// monospace. Only the display face is prepared eagerly; the others
-    /// rasterize glyphs on first use, so they cost nothing at startup.
+    /// monospace. All secondary faces rasterize glyphs lazily on first use so
+    /// they cost nothing on the startup critical path.
     heading: Option<Box<UiFont>>,
     title: Option<Box<UiFont>>,
     small: Option<Box<UiFont>>,
@@ -537,14 +595,14 @@ impl UiFont {
     /// then the ASCII set is rasterized once the window reports its scale.
     pub fn startup(px: std::sync::mpsc::Receiver<f32>) -> Option<UiFont> {
         let face = UiFace::chain()?;
-        let mono = UiFace::read(editor_candidates());
+        let mono = default_editor_prepared().map(|p| p.face);
         #[cfg(feature = "frame-harness")]
         crate::trace::mark("chrome fonts parsed");
         let px = px.recv().ok()?;
         #[cfg(all(target_os = "macos", feature = "frame-harness"))]
         crate::trace::mark("chrome font scale received");
         let mut font = Self::from_face(face, px)?;
-        font.monospace = mono.and_then(|face| Self::single_face(face, px)).map(Box::new);
+        font.monospace = mono.and_then(|face| Self::lazy(face, px)).map(Box::new);
         #[cfg(feature = "frame-harness")]
         crate::trace::mark("chrome fonts rasterized");
         Some(font)
@@ -552,7 +610,7 @@ impl UiFont {
     /// Worker-only (reads files).
     pub fn load(px: f32) -> Option<UiFont> {
         let mut font = Self::from_face(UiFace::chain()?, px)?;
-        font.monospace = UiFace::read(editor_candidates()).and_then(|face| Self::single_face(face, px)).map(Box::new);
+        font.monospace = default_editor_prepared().and_then(|p| Self::lazy(p.face, px)).map(Box::new);
         font.install_symbols(UiFace::symbols());
         Some(font)
     }
@@ -562,7 +620,7 @@ impl UiFont {
         let scaled = |size: f64| px * (size / tok::BODY) as f32;
         font.title = Self::lazy(face.clone(), scaled(tok::TITLE)).map(Box::new);
         font.small = Self::lazy(face.clone(), scaled(tok::SMALL)).map(Box::new);
-        font.heading = Some(Box::new(Self::single_face(face, scaled(tok::DISPLAY))?));
+        font.heading = Self::lazy(face, scaled(tok::DISPLAY)).map(Box::new);
         Some(font)
     }
     /// A face whose glyphs are rasterized only when first drawn.
@@ -611,8 +669,7 @@ impl UiFont {
     /// Reuses immutable font bytes; no disk access or system-font scan.
     pub(super) fn variant(&self, px: f32) -> Option<Self> {
         let mut font = Self::from_face(self.face.clone(), px)?;
-        font.monospace =
-            self.monospace.as_ref().and_then(|mono| Self::single_face(mono.face.clone(), px)).map(Box::new);
+        font.monospace = self.monospace.as_ref().and_then(|mono| Self::lazy(mono.face.clone(), px)).map(Box::new);
         font.install_symbols(self.symbols.clone());
         font.fallback = self.fallback.clone();
         font.fallback_state = self.fallback_state;
@@ -1388,6 +1445,7 @@ mod tests {
             ch: 10,
             ligatures: true,
             ligature_mask: u16::MAX,
+            ligature_probe: None,
             family: "monospace".into(),
             glyphs: vec![],
             baseline: 8,
@@ -1469,6 +1527,25 @@ mod tests {
         let arrived = crate::glyph_damage(&mut font, Tile { key, pixels: vec![0; 20] }, 10);
         assert!(arrived.status);
         assert!(arrived.rows.is_empty());
+    }
+
+    #[test]
+    fn startup_font_defers_ligature_probe_and_lazy_ui_faces() {
+        let (ui_tx, ui_rx) = std::sync::mpsc::sync_channel(1);
+        ui_tx.send(14.0).unwrap();
+        let ui_font = UiFont::startup(ui_rx).expect("UI font");
+        assert_eq!(ui_font.heading.as_ref().unwrap().rasterized, 0, "DISPLAY heading must initialize lazily");
+        assert_eq!(ui_font.monospace.as_ref().unwrap().rasterized, 0, "monospace face must initialize lazily");
+
+        let (ed_tx, ed_rx) = std::sync::mpsc::sync_channel(1);
+        ed_tx.send(14.0).unwrap();
+        let font = Font::startup(ed_rx).expect("editor font");
+        assert_eq!(font.ligature_mask, 0, "startup must not block on synchronous ligature probing");
+        assert!(font.ligature_probe.is_some());
+        #[cfg(windows)]
+        if std::path::Path::new(r"C:\Windows\Fonts\CascadiaMono.ttf").exists() {
+            assert_eq!(font.family, "Cascadia Mono");
+        }
     }
 
     #[test]

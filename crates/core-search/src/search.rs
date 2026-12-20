@@ -96,7 +96,7 @@ pub struct Options {
 
 #[derive(Clone, Debug)]
 enum Engine {
-    Literal(Vec<u8>),
+    Literal(Box<memmem::Finder<'static>>),
     Regex(Regex),
 }
 
@@ -149,7 +149,7 @@ impl Pattern {
             })
         } else {
             Ok(Self {
-                engine: Engine::Literal(needle.to_vec()),
+                engine: Engine::Literal(Box::new(memmem::Finder::new(needle).into_owned())),
                 max_len: needle.len(),
                 source_limit: None,
                 captures: false,
@@ -211,10 +211,10 @@ impl Pattern {
         mut hit: impl FnMut(Range<usize>) -> io::Result<bool>,
     ) -> io::Result<()> {
         match &self.engine {
-            Engine::Literal(needle) => {
-                let finder = memmem::Finder::new(needle);
+            Engine::Literal(finder) => {
+                let len = finder.needle().len();
                 for at in finder.find_iter(&bytes[start..]) {
-                    if !hit(start + at..start + at + needle.len())? {
+                    if !hit(start + at..start + at + len)? {
                         break;
                     }
                 }
@@ -244,8 +244,8 @@ impl Pattern {
 
     fn expand(&self, bytes: &[u8], at: Range<usize>, replacement: &[u8]) -> io::Result<Vec<u8>> {
         match &self.engine {
-            Engine::Literal(needle) => {
-                if bytes.get(at) != Some(needle.as_slice()) {
+            Engine::Literal(finder) => {
+                if bytes.get(at) != Some(finder.needle()) {
                     return Err(invalid("match no longer exists"));
                 }
                 Ok(replacement.to_vec())

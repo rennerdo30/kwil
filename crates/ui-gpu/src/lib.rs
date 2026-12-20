@@ -2684,7 +2684,18 @@ impl App {
         let body = geometry.body;
         let (bw, bh) = (body.width, body.height);
         self.body_pixels.resize(bw.saturating_mul(bh), bg());
-        let bars = self.bars();
+        let will_draw_bars = self.pending.full
+            || self.pending.scroll != 0
+            || !self.pending.rows.is_empty()
+            || self.document.live.update.is_some()
+            || projection_body_dirty
+            || self.pending.status
+            || self.search_dirty
+            || (self.palette_dirty && self.palette_area.is_some())
+            || (self.menu_dirty && (self.menu_area.is_some() || self.context_area.is_some()))
+            || (self.language_picker.dirty && !self.language_picker.is_open() && self.language_picker.area.is_some())
+            || self.logs.blocks_copy();
+        let bars = will_draw_bars.then(|| self.bars());
         let rows = geometry.text.height / ch;
         let palette_open = binary_pending
             || self.welcome.visible()
@@ -2704,17 +2715,27 @@ impl App {
         let wrap_context = self.wrap.context_for_paint();
         let markdown_source_top =
             self.wrap_page().and_then(|page| page.rows().first()).map_or(self.view.top(), |row| row.logical_line);
+        let will_draw_editor = !hex_active
+            && !binary_blocks_paint
+            && !projection_owns_body
+            && !self.view.compare.open
+            && (self.pending.full
+                || self.pending.scroll != 0
+                || !self.pending.rows.is_empty()
+                || self.document.live.update.is_some());
         let mut spans: Vec<_> = Vec::new();
-        if let Some(host) = self.highlighting.as_ref().filter(|_| !hex_active) {
+        if will_draw_editor && let Some(host) = self.highlighting.as_ref() {
             if wrap_active {
                 if let (Some(page), Some(context)) = (self.wrap_page(), wrap_context) {
                     spans.extend(host.spans_prepared(&self.view, page, context));
                 }
-            } else if !projection_owns_body && markdown_mode != markdown_ui::Mode::Preview {
+            } else if markdown_mode != markdown_ui::Mode::Preview {
                 spans.extend(host.spans(&self.view));
             }
         }
-        spans.sort_unstable_by_key(|span| span.range.start);
+        if spans.len() > 1 && !spans.is_sorted_by_key(|span| span.range.start) {
+            spans.sort_unstable_by_key(|span| span.range.start);
+        }
         let wrapped_hits = self
             .search_panel
             .visible_hits(self.view.active_id(), wrap_context.map_or(0, |context| context.key.source.revision));
@@ -2980,8 +3001,9 @@ impl App {
                 damage.push(area);
             }
         }
-        if body_changed || p.status || search_dirty {
-            let (vertical, horizontal) = bars;
+        if (body_changed || p.status || search_dirty)
+            && let Some((vertical, horizontal)) = bars
+        {
             let (bar, line, inset) = (self.ui.bar, self.ui.line, self.ui.inset);
             let vr = Rect { x: bw.saturating_sub(bar), y: 0, w: bar.min(bw), h: vertical.length };
             let hr = Rect { x: 0, y: vertical.length, w: bw, h: bar.min(bh.saturating_sub(vertical.length)) };
@@ -3815,10 +3837,9 @@ fn draw_text(
     bg: u32,
 ) {
     let (cw, ch) = (font.cw, font.ch);
+    let ligatures = font.shapes_ligatures(&text[..text.len().min(max_cols)]);
     // Pure ASCII avoids grapheme allocation and shaping entirely.
-    if !font.shapes_ligatures(&text[..text.len().min(max_cols)])
-        && text.iter().take(max_cols).all(|b| (32..127).contains(b))
-    {
+    if !ligatures && text.iter().take(max_cols).all(|b| (32..127).contains(b)) {
         for (i, &b) in text.iter().take(max_cols).enumerate() {
             if b != b' ' {
                 copy_tile(buf, stride, x + i * cw, y, cw, ch, font.tile(b, fg, bg));
@@ -3830,7 +3851,7 @@ fn draw_text(
     // Digits and neutral spaces belong to the same directional paragraph as
     // surrounding RTL text. Splitting them through the ASCII path loses UAX9
     // ordering. Keep all-ASCII and LTR-only mixed text on their existing paths.
-    if font.shapes_ligatures(&text[..text.len().min(max_cols)]) || cells.iter().any(|c| shaping::needs_bidi(&c.text)) {
+    if ligatures || cells.iter().any(|c| shaping::needs_bidi(&c.text)) {
         let mut paragraph = String::new();
         for c in &cells {
             if c.text == "\t" {
@@ -4051,10 +4072,8 @@ impl ApplicationHandler<UserEvent> for App {
 
         #[cfg(all(target_os = "macos", feature = "frame-harness"))]
         trace::mark("window created");
-        // AppKit already reports this window's monitor scale. Rasterize on the
-        // existing workers while placement and native surface setup finish.
-        // Placement below stays on the window's current monitor.
-        #[cfg(target_os = "macos")]
+        // Start font rasterization right after window creation on all platforms
+        // so workers overlap with placement, accessibility, and surface setup.
         self.start_startup_fonts(&window);
         if let Some(monitor) = window.current_monitor().or_else(|| el.primary_monitor()) {
             let placement =
@@ -4094,8 +4113,6 @@ impl ApplicationHandler<UserEvent> for App {
         if self.opts.hidden {
             cloak_and_show(hwnd);
         }
-        #[cfg(not(target_os = "macos"))]
-        self.start_startup_fonts(&window);
         let sz = window.inner_size();
         self.size = (sz.width as usize, sz.height as usize);
         self.gfx = Some(Gfx {

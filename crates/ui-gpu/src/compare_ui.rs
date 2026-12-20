@@ -255,20 +255,46 @@ pub(super) fn draw_header(
     hover: Option<Toggle>,
     force: bool,
 ) -> Option<Rect> {
-    let shown = Shown {
-        area,
-        left: left.to_owned(),
-        right: session.page.as_ref().map_or_else(String::new, |p| p.right_title.clone()),
-        saved: session.against_saved,
-        summary: session.page.as_ref().map(|p| (p.changes, p.ignore_whitespace, p.collapsed)),
-        notice: session.notice.clone(),
-        hover,
-        scale: m.scale.to_bits(),
-    };
-    if !force && header.shown.as_ref() == Some(&shown) {
+    let right = session.page.as_ref().map_or("", |p| p.right_title.as_str());
+    let summary = session.page.as_ref().map(|p| (p.changes, p.ignore_whitespace, p.collapsed));
+    let scale = m.scale.to_bits();
+    if !force
+        && let Some(prev) = &header.shown
+        && prev.area == area
+        && prev.left == left
+        && prev.right == right
+        && prev.saved == session.against_saved
+        && prev.summary == summary
+        && prev.notice == session.notice
+        && prev.hover == hover
+        && prev.scale == scale
+    {
         return None;
     }
-    header.shown = Some(shown);
+    if let Some(prev) = &mut header.shown {
+        prev.area = area;
+        prev.left.clear();
+        prev.left.push_str(left);
+        prev.right.clear();
+        prev.right.push_str(right);
+        prev.saved = session.against_saved;
+        prev.summary = summary;
+        prev.notice.clear();
+        prev.notice.push_str(&session.notice);
+        prev.hover = hover;
+        prev.scale = scale;
+    } else {
+        header.shown = Some(Shown {
+            area,
+            left: left.to_owned(),
+            right: right.to_owned(),
+            saved: session.against_saved,
+            summary,
+            notice: session.notice.clone(),
+            hover,
+            scale,
+        });
+    }
     header.hits = desktop::Hits::default();
     let c = desktop::Colors::new(theme);
     let s = desktop::Sizes::new(m);
@@ -503,16 +529,19 @@ pub(super) fn draw_with_hover(
             draw_text(pixels, width, font, x, y, label.as_bytes(), half / font.cw, gutter_fg(), color);
             let columns = half.saturating_sub(gutter + font.cw) / font.cw;
             draw_text(pixels, width, font, x + gutter, y, &row.text[side], columns, fg(), color);
-            for cell in text::cells(&row.text[side], columns, font.tab_size()) {
-                let words = &row.words[side];
-                if words
-                    .get(words.partition_point(|r| r.end <= cell.bytes.start))
-                    .is_some_and(|r| r.start < cell.bytes.end)
-                {
-                    let word_bg = word_fill(color);
-                    let cx = x + gutter + cell.column * font.cw;
-                    Canvas::new(pixels, width).fill(Rect { x: cx, y, w: cell.width * font.cw, h: font.ch }, word_bg);
-                    draw_text(pixels, width, font, cx, y, cell.text.as_bytes(), cell.width, fg(), word_bg);
+            if !row.words[side].is_empty() {
+                for cell in text::cells(&row.text[side], columns, font.tab_size()) {
+                    let words = &row.words[side];
+                    if words
+                        .get(words.partition_point(|r| r.end <= cell.bytes.start))
+                        .is_some_and(|r| r.start < cell.bytes.end)
+                    {
+                        let word_bg = word_fill(color);
+                        let cx = x + gutter + cell.column * font.cw;
+                        Canvas::new(pixels, width)
+                            .fill(Rect { x: cx, y, w: cell.width * font.cw, h: font.ch }, word_bg);
+                        draw_text(pixels, width, font, cx, y, cell.text.as_bytes(), cell.width, fg(), word_bg);
+                    }
                 }
             }
         }
