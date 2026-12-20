@@ -445,6 +445,7 @@ fn draw_collapsed(
     }
 }
 
+#[cfg(test)]
 pub(super) fn draw(
     session: &Session,
     pixels: &mut [u32],
