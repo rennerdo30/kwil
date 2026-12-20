@@ -699,6 +699,39 @@ struct StartupFonts {
     finished: bool,
 }
 
+/// Tracks rapid left clicks in the editor body for word/line selection.
+#[derive(Default)]
+struct ClickCount {
+    last: Option<(std::time::Instant, (usize, usize), u8)>,
+}
+
+impl ClickCount {
+    const WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
+    fn clear(&mut self) {
+        self.last = None;
+    }
+
+    fn register(&mut self, now: std::time::Instant, pos: (usize, usize), slop: usize) -> u8 {
+        let count = match self.last {
+            Some((at, prev, prev_count))
+                if now.saturating_duration_since(at) <= Self::WINDOW
+                    && pos.0.abs_diff(prev.0) <= slop
+                    && pos.1.abs_diff(prev.1) <= slop =>
+            {
+                if prev_count >= 3 {
+                    1
+                } else {
+                    prev_count + 1
+                }
+            }
+            _ => 1,
+        };
+        self.last = Some((now, pos, count));
+        count
+    }
+}
+
 struct App {
     accessibility: Option<accessibility::Host>,
     accessibility_dirty: bool,
@@ -718,6 +751,7 @@ struct App {
     search_origin: Option<search_ui::Origin>,
     search_ime: Option<search_ui::Composition>,
     search_dirty: bool,
+    search_unfocused: bool,
     search_area: Option<Rect>,
     search_view: search_view::View,
     goto: Option<palette_ui::GoToPrompt>,
@@ -752,6 +786,10 @@ struct App {
     on_external_ready: Option<Box<dyn FnOnce(ExternalOpen)>>,
     external_open: Option<ExternalOpen>,
     external_inbox: kwil_view_model::document_worker::ExternalOpenInbox,
+    external_activate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    external_wake_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    external_activate_calls: std::cell::Cell<usize>,
     font_thread: Option<document_ui::StartupFont<Font>>,
     font_size: Option<std::sync::mpsc::SyncSender<f32>>,
     font: Option<Font>,
@@ -771,7 +809,10 @@ struct App {
     error: Option<GuiError>,
     horizontal: u64,
     wheel: wheel::Wheel,
+    overlay_wheel: wheel::Wheel,
     pointer: (usize, usize),
+    last_cursor: std::cell::Cell<Option<winit::window::CursorIcon>>,
+    click_count: ClickCount,
     drag: Option<scrollbar::Drag>,
     started: std::time::Instant,
     composing: bool,
@@ -872,7 +913,13 @@ pub fn run_workspace_with_external_open(
             origin.receiver_mut().set_control_flow(ControlFlow::Wait);
             let proxy = proxy.clone();
             let open_proxy = proxy.clone();
+            let external_activate = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let external_wake_seq = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let wake_activate = external_activate.clone();
+            let wake_seq = external_wake_seq.clone();
             let (external_open, external_inbox) = kwil_view_model::document_worker::external_open_channel(move || {
+                wake_activate.store(true, std::sync::atomic::Ordering::Release);
+                wake_seq.fetch_add(1, std::sync::atomic::Ordering::Release);
                 open_proxy
                     .send_event(UserEvent::OpenExternal)
                     .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "GUI closed"))
@@ -921,6 +968,7 @@ pub fn run_workspace_with_external_open(
                 search_origin: None,
                 search_ime: None,
                 search_dirty: false,
+                search_unfocused: false,
                 search_area: None,
                 search_view: Default::default(),
                 goto: None,
@@ -959,6 +1007,10 @@ pub fn run_workspace_with_external_open(
                 logs: Default::default(),
                 logs_ime: None,
                 external_inbox: failure.external_inbox.take().unwrap(),
+                external_activate,
+                external_wake_seq,
+                #[cfg(test)]
+                external_activate_calls: std::cell::Cell::new(0),
                 font_thread: None,
                 font_size: None,
                 font: None,
@@ -978,7 +1030,10 @@ pub fn run_workspace_with_external_open(
                 error: None,
                 horizontal,
                 wheel: Default::default(),
+                overlay_wheel: Default::default(),
                 pointer: (0, 0),
+                last_cursor: std::cell::Cell::new(None),
+                click_count: Default::default(),
                 drag: None,
                 started: std::time::Instant::now(),
                 composing: false,
@@ -1342,7 +1397,23 @@ impl App {
             }));
         }
         if let Some(callback) = self.on_external_ready.take() {
-            callback(self.external_open.take().unwrap());
+            let inner = self.external_open.take().unwrap();
+            let activate = self.external_activate.clone();
+            let wake_seq = self.external_wake_seq.clone();
+            let proxy = self.proxy.clone();
+            callback(Box::new(move |request| {
+                let before = wake_seq.load(std::sync::atomic::Ordering::Acquire);
+                inner(request)?;
+                let after = wake_seq.load(std::sync::atomic::Ordering::Acquire);
+                if after == before {
+                    // The inbox already had pending=true (e.g. deferred behind
+                    // a modal), so `wake()` did not fire. Still mark this fresh
+                    // arrival so the window/modal activates on the UI thread.
+                    activate.store(true, std::sync::atomic::Ordering::Release);
+                    let _ = proxy.send_event(UserEvent::OpenExternal);
+                }
+                Ok(())
+            }));
         }
     }
 
@@ -1550,39 +1621,105 @@ impl App {
         }
     }
     fn update_pointer_cursor(&self) {
+        let icon = self.pointer_cursor();
+        if self.last_cursor.get() == Some(icon) {
+            return;
+        }
+        self.last_cursor.set(Some(icon));
         if let Some(gfx) = &self.gfx {
-            gfx.window.set_cursor(self.pointer_cursor());
+            gfx.window.set_cursor(icon);
         }
     }
     fn pointer_cursor(&self) -> winit::window::CursorIcon {
+        use winit::window::CursorIcon;
         let pointer = self.pointer;
-        let modal = self.file_modal()
-            || self.language_owns_input()
-            || self.save_path.is_some()
-            || self.settings_open()
-            || self.palette_open()
-            || self.search_panel.is_open()
-            || self.logs.is_open()
-            || self.menu.state.is_open();
+        if let Some(drag) = self.drag {
+            return if drag.vertical { CursorIcon::NsResize } else { CursorIcon::EwResize };
+        }
+        if self.context.is_open() {
+            return if self.context.interactive_at(pointer) { CursorIcon::Pointer } else { CursorIcon::Default };
+        }
+        if self.menu.state.is_open() {
+            let over_menu_control = self.menu.titles.iter().any(|area| area.contains(pointer.0, pointer.1))
+                || self.menu.toolbar.iter().any(|tool| tool.enabled && tool.rect.contains(pointer))
+                || self.menu.dropdown.as_ref().is_some_and(|list| {
+                    list.up.is_some_and(|s| s.contains(pointer.0, pointer.1))
+                        || list.down.is_some_and(|s| s.contains(pointer.0, pointer.1))
+                        || list
+                            .row_at(self.menu.state, pointer)
+                            .is_some_and(|(_, cmd)| menu::enabled(&self.menu_available(), cmd))
+                });
+            return if over_menu_control { CursorIcon::Pointer } else { CursorIcon::Default };
+        }
+        if self.search_panel.is_open() && self.search_view.area.is_some_and(|a| a.contains(pointer)) {
+            if self.search_view.is_text_field(pointer) {
+                return CursorIcon::Text;
+            }
+            if self.search_view.is_interactive(pointer) {
+                return CursorIcon::Pointer;
+            }
+            return CursorIcon::Default;
+        }
+        if self.settings_open() {
+            if let Some(target) = self.settings_view.hover {
+                return if matches!(
+                    target,
+                    settings_ui::Target::Search
+                        | settings_ui::Target::Edit { .. }
+                        | settings_ui::Target::EntryColumn(_)
+                ) {
+                    CursorIcon::Text
+                } else {
+                    CursorIcon::Pointer
+                };
+            }
+            return CursorIcon::Default;
+        }
+        if self.palette_open() {
+            if self.palette_view.hover.is_some() {
+                return CursorIcon::Pointer;
+            }
+            if let Some(area) = self.palette_area.filter(|a| a.contains(pointer)) {
+                let sizes = desktop::Sizes::new(&self.ui);
+                if pointer.1 < area.y + sizes.gap + sizes.control {
+                    return CursorIcon::Text;
+                }
+            }
+            return CursorIcon::Default;
+        }
+        if self.save_path.is_some() {
+            return if self.prompt_view.hover.is_some() {
+                CursorIcon::Pointer
+            } else if self.prompt_view.area.is_some_and(|a| a.contains(pointer)) {
+                CursorIcon::Text
+            } else {
+                CursorIcon::Default
+            };
+        }
+        let modal = self.file_modal() || self.language_owns_input() || self.logs.is_open();
+        let over_button = matches!(
+            self.hover,
+            chrome::Hover::Title(_)
+                | chrome::Hover::Tab(_)
+                | chrome::Hover::Close(_)
+                | chrome::Hover::Previous
+                | chrome::Hover::Next
+                | chrome::Hover::Status(_)
+                | chrome::Hover::CompareToggle(_)
+                | chrome::Hover::VerticalThumb
+                | chrome::Hover::HorizontalThumb
+        ) || self.menu.toolbar.iter().any(|tool| tool.enabled && tool.rect.contains(pointer))
+            || self.menu.titles.iter().any(|area| area.contains(pointer.0, pointer.1))
+            || self.status_hits.iter().any(|(area, _, _)| area.contains(pointer))
+            || self.compare_toggle_at(pointer).is_some();
+        if over_button {
+            return CursorIcon::Pointer;
+        }
         let text = !modal
-            && !self.context.is_open()
             && self.markdown_mode() != markdown_ui::Mode::Preview
             && self.chrome_frame.as_ref().is_some_and(|frame| frame.geometry.text.contains(pointer.0, pointer.1))
             && !markdown_ui::preview_area(self).is_some_and(|area| area.contains(pointer));
-        let button = self.menu.toolbar.iter().any(|tool| tool.enabled && tool.rect.contains(pointer))
-            || self.menu.titles.iter().any(|area| area.contains(pointer.0, pointer.1))
-            || self.status_hits.iter().any(|(area, _, _)| area.contains(pointer))
-            || self.compare_toggle_at(pointer).is_some()
-            || self.menu.dropdown.as_ref().is_some_and(|list| list.area.contains(pointer));
-        if let Some(drag) = self.drag {
-            if drag.vertical { winit::window::CursorIcon::NsResize } else { winit::window::CursorIcon::EwResize }
-        } else if text {
-            winit::window::CursorIcon::Text
-        } else if button {
-            winit::window::CursorIcon::Pointer
-        } else {
-            winit::window::CursorIcon::Default
-        }
+        if text { CursorIcon::Text } else { CursorIcon::Default }
     }
     fn update_hover(&mut self) {
         let (x, y) = self.pointer;
@@ -4542,11 +4679,22 @@ impl ApplicationHandler<UserEvent> for App {
         if self.view.compare.open && !self.palette_open() && !self.settings_open() && !self.menu.state.is_open() {
             match &ev {
                 WindowEvent::MouseWheel { delta, .. } => {
-                    let up = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => *y > 0.0,
-                        MouseScrollDelta::PixelDelta(p) => p.y > 0.0,
+                    let (line_y, pixel_y) = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => (Some(f64::from(*y)), None),
+                        MouseScrollDelta::PixelDelta(p) => (None, Some(p.y)),
                     };
-                    self.view.compare.action(kwil_view_model::compare_session::Action::Scroll(if up { -3 } else { 3 }));
+                    let steps = self.overlay_wheel.take_vertical(
+                        [101, self.view.active_id().0, self.ch() as u64, 0, 0],
+                        line_y,
+                        pixel_y,
+                        self.ch().max(1) as f64,
+                        3.0,
+                    );
+                    if steps != 0 {
+                        self.view
+                            .compare
+                            .action(kwil_view_model::compare_session::Action::Scroll(steps.clamp(-12, 12)));
+                    }
                     return;
                 }
                 WindowEvent::MouseInput { state, button, .. }
@@ -4708,11 +4856,16 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                 }
-                if self.save_path.is_none() && self.search_panel.is_open() {
-                    if state == ElementState::Pressed {
-                        self.search_mouse();
+                if self.save_path.is_none() && self.search_panel.is_open() && state == ElementState::Pressed {
+                    if self.search_mouse() {
+                        self.click_count.clear();
+                        return;
                     }
-                    return;
+                    self.search_unfocused = true;
+                    if let Some(keys) = &mut self.keys {
+                        keys.cancel_pending();
+                        keys.set_context(kwil_core_commands::Context::Editor);
+                    }
                 }
                 if self.settings_open() {
                     if state == ElementState::Pressed {
@@ -4740,6 +4893,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     let frame = self.tab_frame();
                     if let Some(action) = frame.geometry.hit(self.pointer.0, self.pointer.1) {
+                        self.click_count.clear();
                         let ids = tabs::ids(&self.view);
                         if let Some(action) = chrome::resolve_page(&frame.geometry, action, &ids)
                             && let Err(error) = self.view.tab_action(action, &frame.geometry)
@@ -4753,10 +4907,12 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(&(_, _, command)) =
                         self.status_hits.iter().find(|(rect, _, _)| rect.contains(self.pointer))
                     {
+                        self.click_count.clear();
                         self.run_menu_command(Some(el), command);
                         return;
                     }
                     if self.markdown_pointer() {
+                        self.click_count.clear();
                         return;
                     }
                     self.pointer_down();
@@ -4766,8 +4922,32 @@ impl ApplicationHandler<UserEvent> for App {
                         && self.pointer.0 - body.x < body.width.saturating_sub(self.ui.bar)
                         && self.pointer.1 - body.y < self.bars().0.length
                     {
-                        self.selecting = !self.view.hex_active() || !self.view.document_busy(self.view.active_id());
-                        self.place_caret(self.mods.shift_key());
+                        if self.mods.shift_key() || self.view.hex_active() {
+                            self.click_count.clear();
+                            self.selecting = !self.view.hex_active() || !self.view.document_busy(self.view.active_id());
+                            self.place_caret(self.mods.shift_key());
+                        } else {
+                            let slop = (4.0 * self.ui.scale).round().max(1.0) as usize;
+                            let clicks = self.click_count.register(std::time::Instant::now(), self.pointer, slop);
+                            match clicks {
+                                2 => {
+                                    self.selecting = false;
+                                    self.place_caret(false);
+                                    self.edit(input::Action::Command("edit.selectWord"));
+                                }
+                                3 => {
+                                    self.selecting = false;
+                                    self.place_caret(false);
+                                    self.edit(input::Action::Command("edit.selectLine"));
+                                }
+                                _ => {
+                                    self.selecting = true;
+                                    self.place_caret(false);
+                                }
+                            }
+                        }
+                    } else {
+                        self.click_count.clear();
                     }
                     self.view.checkpoint_session();
                 } else {
@@ -4785,11 +4965,7 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 // Middle click closes a tab, as in browsers and other editors.
-                if self.settings_open()
-                    || self.palette_open()
-                    || self.search_panel.is_open()
-                    || self.menu.state.is_open()
-                    || self.save_path.is_some()
+                if self.settings_open() || self.palette_open() || self.menu.state.is_open() || self.save_path.is_some()
                 {
                     return;
                 }
@@ -4959,6 +5135,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.close_context();
                 self.drag = None;
                 self.selecting = false;
+                self.click_count.clear();
                 self.composing = false;
                 self.ime_destination = Some(ime::Destination::Cancelled);
                 if let Some(keys) = &mut self.keys {
@@ -4983,57 +5160,97 @@ impl ApplicationHandler<UserEvent> for App {
                     self.language_wheel(delta);
                     return;
                 }
-                if self.save_path.is_some()
+                let (line_y, pixel_y) = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => (Some(f64::from(y)), None),
+                    MouseScrollDelta::PixelDelta(point) => (None, Some(point.y)),
+                };
+                let overlay_active = self.save_path.is_some()
                     || self.context.is_open()
                     || self.menu.state.is_open()
                     || self.logs.is_open()
                     || self.settings_open()
-                    || self.search_panel.is_open()
-                    || self.palette_open()
-                {
+                    || (self.search_panel.is_open() && self.search_area.is_some_and(|a| a.contains(self.pointer)))
+                    || self.palette_open();
+                if overlay_active {
                     self.wheel.clear();
-                }
-                if self.save_path.is_some() {
-                    return;
+                    self.menu.alt_tap = false;
+                    let kind = if self.context.is_open() {
+                        1
+                    } else if self.menu.state.is_open() {
+                        2
+                    } else if self.logs.is_open() {
+                        3
+                    } else if self.settings_open() {
+                        4
+                    } else if self.search_panel.is_open() && self.search_area.is_some_and(|a| a.contains(self.pointer))
+                    {
+                        5
+                    } else if self.palette_open() {
+                        6
+                    } else {
+                        7
+                    };
+                    let steps = self.overlay_wheel.take_vertical(
+                        [200, kind, self.ch() as u64, self.ui.row as u64, 0],
+                        line_y,
+                        pixel_y,
+                        self.ui.row.max(1) as f64,
+                        if kind == 6 { 1.0 } else { 3.0 },
+                    );
+                    if self.context.is_open() {
+                        let _ = self.context_wheel(steps);
+                        return;
+                    }
+                    if self.menu_wheel(steps) {
+                        return;
+                    }
+                    if self.logs.is_open() {
+                        if steps != 0 {
+                            self.logs_wheel(steps < 0);
+                        }
+                        return;
+                    }
+                    if self.settings_open() {
+                        if steps != 0 {
+                            // Scrolls the list; selection, drafts and reviews stay put.
+                            self.settings_wheel(steps < 0);
+                        }
+                        return;
+                    }
+                    if self.search_panel.is_open() && self.search_area.is_some_and(|a| a.contains(self.pointer)) {
+                        if self.search_panel.mode() == kwil_view_model::search_panel::SearchMode::Files && steps != 0 {
+                            let input = if steps < 0 {
+                                kwil_view_model::search_panel::SearchInput::RowPrevious
+                            } else {
+                                kwil_view_model::search_panel::SearchInput::RowNext
+                            };
+                            for _ in 0..steps.unsigned_abs().min(8) {
+                                self.search_input(input);
+                            }
+                        }
+                        return;
+                    }
+                    if self.palette_open() {
+                        if steps != 0 {
+                            for _ in 0..steps.unsigned_abs().min(8) {
+                                self.palette_input(if steps < 0 {
+                                    kwil_view_model::palette_session::PaletteInput::Previous
+                                } else {
+                                    kwil_view_model::palette_session::PaletteInput::Next
+                                });
+                            }
+                        }
+                        return;
+                    }
+                    // A file prompt card is modal: the wheel scrolls its list, not the text.
+                    if self.save_path.is_some() {
+                        if steps != 0 {
+                            self.prompt_wheel(steps < 0);
+                        }
+                        return;
+                    }
                 }
                 self.menu.alt_tap = false;
-                let up = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y > 0.0,
-                    MouseScrollDelta::PixelDelta(point) => point.y > 0.0,
-                };
-                if self.context.is_open() {
-                    return;
-                }
-                if self.menu_wheel(up) {
-                    return;
-                }
-                if self.logs_wheel(up) {
-                    return;
-                }
-                if self.settings_open() {
-                    // Scrolls the list; selection, drafts and reviews stay put.
-                    self.settings_wheel(up);
-                    return;
-                }
-                if self.search_panel.is_open() {
-                    return;
-                }
-                if self.palette_open() {
-                    let up = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => y > 0.0,
-                        MouseScrollDelta::PixelDelta(point) => point.y > 0.0,
-                    };
-                    self.palette_input(if up {
-                        kwil_view_model::palette_session::PaletteInput::Previous
-                    } else {
-                        kwil_view_model::palette_session::PaletteInput::Next
-                    });
-                    return;
-                }
-                // A file prompt card is modal: the wheel scrolls its list, not the text.
-                if self.save_path.is_some() && self.prompt_wheel(up) {
-                    return;
-                }
                 let (x, y) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (-f64::from(x) * 3.0, -f64::from(y) * 3.0),
                     MouseScrollDelta::PixelDelta(p) => (
@@ -5294,5 +5511,41 @@ impl App {
             let capture = GpuNotificationProducer { proxy, transfer, callback: GpuNotificationCallback { capability } };
             std::thread::spawn(move || capture.run());
         }
+    }
+}
+
+#[cfg(test)]
+mod input_ux_tests {
+    use super::*;
+
+    #[test]
+    fn click_count_tracks_double_and_triple_clicks_with_timeout_and_slop() {
+        let mut cc = ClickCount::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(cc.register(t0, (100, 100), 4), 1);
+        assert_eq!(cc.register(t0 + std::time::Duration::from_millis(200), (102, 99), 4), 2);
+        assert_eq!(cc.register(t0 + std::time::Duration::from_millis(400), (101, 101), 4), 3);
+        assert_eq!(cc.register(t0 + std::time::Duration::from_millis(550), (101, 101), 4), 1);
+        assert_eq!(cc.register(t0 + std::time::Duration::from_millis(650), (120, 101), 4), 1);
+        assert_eq!(cc.register(t0 + std::time::Duration::from_millis(1300), (120, 101), 4), 1);
+    }
+
+    #[test]
+    fn pointer_cursor_returns_hand_over_tabs_thumbs_and_text_over_editor() {
+        use winit::window::CursorIcon;
+        let (mut app, _rx) = search_ui::host_dispatch_tests::host("hello world");
+        app.chrome_frame = Some(app.tab_frame());
+        app.hover = chrome::Hover::Tab(0);
+        assert_eq!(app.pointer_cursor(), CursorIcon::Pointer);
+        app.hover = chrome::Hover::Close(0);
+        assert_eq!(app.pointer_cursor(), CursorIcon::Pointer);
+        app.hover = chrome::Hover::Previous;
+        assert_eq!(app.pointer_cursor(), CursorIcon::Pointer);
+        app.hover = chrome::Hover::VerticalThumb;
+        assert_eq!(app.pointer_cursor(), CursorIcon::Pointer);
+        app.hover = chrome::Hover::None;
+        let text = app.chrome_frame.as_ref().unwrap().geometry.text;
+        app.pointer = (text.x + 10, text.y + 10);
+        assert_eq!(app.pointer_cursor(), CursorIcon::Text);
     }
 }

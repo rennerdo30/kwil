@@ -162,6 +162,8 @@ pub(super) struct View {
     /// Card-only repaint (hover, wheel).
     pub paint: Paint,
     combo: Option<Combo>,
+    /// True after keyboard navigation; cleared by mouse clicks so focus rings appear only on keyboard origin.
+    pub keyboard_focus: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -595,6 +597,8 @@ fn key_route<'a>(
     if matches!(key, Key::Named(NamedKey::Tab)) {
         return if mode.compound && mode.editing {
             KeyRoute::Panel(if mods.shift_key() { PanelInput::Previous } else { PanelInput::Next })
+        } else if !mode.compound && mode.searching && !mods.shift_key() {
+            KeyRoute::Settings(SettingsInput::Accept)
         } else if !mode.editing {
             KeyRoute::Category(mods.shift_key())
         } else {
@@ -632,8 +636,12 @@ fn key_route<'a>(
         Key::Named(NamedKey::Enter) => Some(SettingsInput::Accept),
         Key::Named(NamedKey::ArrowDown) if !mode.editing => Some(SettingsInput::Next),
         Key::Named(NamedKey::ArrowUp) if !mode.editing => Some(SettingsInput::Previous),
+        Key::Named(NamedKey::Backspace) if text_mode && command => Some(SettingsInput::Clear),
         Key::Named(NamedKey::Backspace) if text_mode => Some(SettingsInput::Backspace),
-        Key::Named(NamedKey::Delete) => Some(if text_mode { SettingsInput::Delete } else { SettingsInput::Reset }),
+        Key::Named(NamedKey::Delete) if text_mode => Some(SettingsInput::Delete),
+        Key::Named(NamedKey::Delete) if mods.shift_key() || command => Some(SettingsInput::Reset),
+        Key::Named(NamedKey::ArrowLeft) if text_mode && command => Some(SettingsInput::Home),
+        Key::Named(NamedKey::ArrowRight) if text_mode && command => Some(SettingsInput::End),
         Key::Named(NamedKey::ArrowLeft) if text_mode => Some(SettingsInput::Left),
         Key::Named(NamedKey::ArrowRight) if text_mode => Some(SettingsInput::Right),
         Key::Named(NamedKey::Home) if text_mode => Some(SettingsInput::Home),
@@ -1005,7 +1013,7 @@ pub(super) fn draw(
     if let Some(combo) = &view.combo {
         let row_h = s.control;
         let height = combo.choices.len() * row_h + s.xs * 2;
-        let y = (combo.anchor.y + combo.anchor.h + s.gap / 2).min(size.1.saturating_sub(height + s.gap));
+        let y = combo_y(combo.anchor, height, size.1, &s);
         let area = Rect { x: combo.anchor.x, y, w: combo.anchor.w, h: height };
         desktop::popup(pixels, stride, area, &c, &s);
         for (i, value) in combo.choices.iter().copied().enumerate() {
@@ -1032,6 +1040,19 @@ pub(super) fn draw(
         }
     }
     Some(f.card)
+}
+
+/// Places a combo dropdown below its anchor, flipping above when it would clip the bottom.
+fn combo_y(anchor: Rect, height: usize, window_h: usize, s: &Sizes) -> usize {
+    let gap = s.gap / 2;
+    let below = anchor.y + anchor.h + gap;
+    if below + height + s.gap <= window_h {
+        below
+    } else if anchor.y >= height + gap + s.gap {
+        anchor.y - height - gap
+    } else {
+        window_h.saturating_sub(height + s.gap)
+    }
 }
 
 /// A compact card for windows below the minimum panel size. Escape still
@@ -1277,8 +1298,8 @@ fn scalar_page(
         );
         view.hits.push(r, Target::Row { index, id: row.spec.id });
         let draft = editing.filter(|_| is_selected);
-        // The selected row is where Space and Enter act; its control shows the ring.
-        let focus = is_selected && editing.is_none();
+        // The selected row is where Space and Enter act; its control shows the ring on keyboard origin.
+        let focus = view.keyboard_focus && is_selected && editing.is_none();
         caret = scalar_row(pixels, stride, font, m, r, layout.stacked, index, row, source, draft, focus, view, c, s)
             .or(caret);
     }
@@ -1360,7 +1381,7 @@ fn command_line_entry(
     }
     desktop::switch(pixels, stride, font, control, row.on, hovered, false, c, s);
     if !row.busy {
-        view.hits.push(control, Target::CommandLine);
+        view.hits.push(r, Target::CommandLine);
     }
 }
 
@@ -1445,20 +1466,18 @@ fn scalar_row(
         (SettingKind::Choice(choices), SettingValue::Text(value)) => {
             let _ = choices;
             let target = Target::CycleChoice { index, id };
-            desktop::button(
-                pixels,
-                stride,
-                font,
-                control,
-                choice_label(value),
-                Style::Secondary,
-                hover == Some(target),
-                focused,
-                c,
-                s,
-            );
+            let bg = if hover == Some(target) { c.control_hover } else { c.control };
+            desktop::button(pixels, stride, font, control, "", Style::Secondary, hover == Some(target), focused, c, s);
+            let right_reserve = s.pad + s.icon + s.xs;
+            let label_clip = Rect {
+                x: control.x + s.inner,
+                y: control.y,
+                w: control.w.saturating_sub(s.inner + right_reserve),
+                h: control.h,
+            };
+            desktop::label(pixels, stride, font, label_clip, choice_label(value), c.fg);
             let center = ((control.x + control.w) as f32 - s.pad as f32, control.y as f32 + control.h as f32 / 2.0);
-            desktop::icon(pixels, stride, Icon::Down, center, s.icon, c.muted, c.control, s);
+            desktop::icon(pixels, stride, Icon::Down, center, s.icon, c.muted, bg, s);
             view.hits.push(control, target);
             None
         }
@@ -2253,6 +2272,7 @@ impl App {
     /// Left click while the settings window is open. Outside the card it
     /// closes the window unless a draft is open, as before.
     pub(super) fn settings_mouse(&mut self) {
+        self.settings_view.keyboard_focus = false;
         let target = match admit(&self.settings_view, self.settings_epoch, self.overlay_surface(), self.pointer) {
             Admit::Ignore => return,
             Admit::Stale => {
@@ -2515,6 +2535,9 @@ impl App {
     pub(super) fn settings_key(&mut self, event: &KeyEvent) -> bool {
         if !self.settings_open() {
             return false;
+        }
+        if event.state == ElementState::Pressed {
+            self.settings_view.keyboard_focus = true;
         }
         if let Some(mut combo) = self.settings_view.combo.take() {
             if event.state != ElementState::Pressed {
@@ -3077,9 +3100,43 @@ mod tests {
     #[test]
     fn settings_gui_scalar_routing_and_compositions_stay_scoped() {
         let scalar = mode(false, false, false);
+        assert!(
+            matches!(
+                key_route(&Key::Named(NamedKey::Delete), None, ModifiersState::empty(), false, scalar),
+                KeyRoute::Ignore
+            ),
+            "bare Delete must not accidentally reset a setting"
+        );
         assert!(matches!(
-            key_route(&Key::Named(NamedKey::Delete), None, ModifiersState::empty(), false, scalar),
+            key_route(&Key::Named(NamedKey::Delete), None, ModifiersState::SHIFT, false, scalar),
             KeyRoute::Settings(SettingsInput::Reset)
+        ));
+        let searching = KeyMode { searching: true, ..scalar };
+        assert!(
+            matches!(
+                key_route(&Key::Named(NamedKey::Tab), None, ModifiersState::empty(), false, searching),
+                KeyRoute::Settings(SettingsInput::Accept)
+            ),
+            "Tab in search box moves into results"
+        );
+        assert!(
+            matches!(
+                key_route(&Key::Named(NamedKey::Backspace), None, ModifiersState::CONTROL, false, searching),
+                KeyRoute::Settings(SettingsInput::Clear)
+            ),
+            "Ctrl+Backspace clears in text mode"
+        );
+        assert!(matches!(
+            key_route(&Key::Named(NamedKey::ArrowLeft), None, ModifiersState::CONTROL, false, searching),
+            KeyRoute::Settings(SettingsInput::Home)
+        ));
+        assert!(matches!(
+            key_route(&Key::Named(NamedKey::ArrowRight), None, ModifiersState::CONTROL, false, searching),
+            KeyRoute::Settings(SettingsInput::End)
+        ));
+        assert!(matches!(
+            key_route(&Key::Named(NamedKey::Tab), None, ModifiersState::SHIFT, false, searching),
+            KeyRoute::Category(true)
         ));
         assert!(matches!(
             key_route(&Key::Named(NamedKey::Delete), None, ModifiersState::empty(), false, mode(true, false, false)),
@@ -3095,6 +3152,16 @@ mod tests {
                 KeyRoute::Ignore
             ));
         }
+    }
+
+    #[test]
+    fn settings_combo_flips_above_anchor_near_bottom_and_threshold_formats_human_size() {
+        let s = Sizes::new(&Metrics::new(1.0));
+        let anchor_top = Rect { x: 100, y: 100, w: 200, h: 32 };
+        assert_eq!(combo_y(anchor_top, 120, 600, &s), 136);
+        let anchor_bottom = Rect { x: 100, y: 520, w: 200, h: 32 };
+        assert_eq!(combo_y(anchor_bottom, 120, 600, &s), 396);
+        assert_eq!(value_text(SettingKind::Bytes { min: 0, max: 64 << 20 }, &SettingValue::Integer(64 << 20)), "64 MB");
     }
 
     #[test]

@@ -194,6 +194,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Anti-aliased line segment of `width` pixels.
+    #[cfg(test)]
     pub(crate) fn line(&mut self, a: (f32, f32), b: (f32, f32), width: f32, color: u32) {
         let half = width / 2.0 + 1.0;
         let (left, right) = ((a.0.min(b.0) - half).max(0.0) as usize, (a.0.max(b.0) + half).ceil() as usize);

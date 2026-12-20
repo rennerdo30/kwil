@@ -116,6 +116,29 @@ impl Native {
     }
 }
 
+/// Brings `owner_hwnd` (or its active modal/owned popup such as About,
+/// Welcome, Settings, or a native file dialog) to the foreground. Restores
+/// only when minimized so maximized windows stay maximized. Returns `false`
+/// when Windows refuses foreground activation so the caller can fall back to
+/// `request_user_attention`.
+pub(crate) fn activate_window(owner_hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetLastActivePopup, IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+    };
+    let owner = owner_hwnd as HWND;
+    if owner.is_null() {
+        return false;
+    }
+    unsafe {
+        if IsIconic(owner) != 0 {
+            ShowWindow(owner, SW_RESTORE);
+        }
+        let popup = GetLastActivePopup(owner);
+        let target = if popup.is_null() { owner } else { popup };
+        SetForegroundWindow(target) != 0
+    }
+}
+
 /// Keep OS-drawn Windows 11 caption buttons, Snap and hit-testing. Unsupported
 /// attributes are ignored by Windows 10; remote mode retains opaque surfaces.
 pub(crate) fn decorate_window(hwnd: isize, dark: bool, remote: bool, dialog: bool) {
