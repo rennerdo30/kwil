@@ -296,6 +296,7 @@ struct FileFlow {
     durable: HashMap<DocumentId, (u64, u64)>,
     journal_failed: HashMap<DocumentId, String>,
     metadata_durable: bool,
+    last_checkpoint_hash: Option<u64>,
     restore_session: Option<bool>,
     transient_root: Option<PathBuf>,
     window_session: Option<(kwil_core_workspace::window_session::WindowSession, crate::document_worker::WindowRestore)>,
@@ -1255,8 +1256,59 @@ impl Workspace {
         }
     }
 
-    pub fn sync_all(&mut self) {
-        for tab in self.session.tabs().iter().map(|t| t.id).collect::<Vec<_>>() {
+    fn tab_snapshot_differs(
+        tab: &kwil_core_workspace::session::Tab,
+        view: &View,
+        hex_navigation: Option<(u64, u64, u64)>,
+    ) -> bool {
+        let path_differs = match &view.path {
+            Some(path) => tab.path.as_ref() != Some(path) || tab.recovery_path.is_some(),
+            None => tab.path.is_some(),
+        };
+        if path_differs {
+            return true;
+        }
+        if let Some(editor) = view.editor()
+            && (tab.revision != editor.document().revision()
+                || tab.saved_revision != editor.document().saved_revision())
+        {
+            return true;
+        }
+        if let Some((cursor, anchor, top)) = hex_navigation {
+            tab.cursor != cursor || tab.anchor != anchor || tab.first_visible_line != top || tab.first_byte_column != 0
+        } else if let Some(editor) = view.editor() {
+            tab.first_visible_line != view.top()
+                || tab.first_byte_column != view.first_byte_column
+                || tab.cursor != editor.primary_cursor().head
+                || tab.anchor != editor.primary_cursor().anchor
+        } else {
+            tab.first_visible_line != view.top() || tab.first_byte_column != view.first_byte_column
+        }
+    }
+
+    fn sync_all_changed(&mut self) -> bool {
+        let mut any_dirty = false;
+        for tab in self.session.tabs() {
+            if let Some(view) = self.views.get(&tab.id)
+                && Self::tab_snapshot_differs(tab, view, self.hex_navigation(tab.id))
+            {
+                any_dirty = true;
+                break;
+            }
+        }
+        if !any_dirty {
+            return false;
+        }
+        let dirty: Vec<DocumentId> = self
+            .session
+            .tabs()
+            .iter()
+            .filter_map(|tab| {
+                let view = self.views.get(&tab.id)?;
+                Self::tab_snapshot_differs(tab, view, self.hex_navigation(tab.id)).then_some(tab.id)
+            })
+            .collect();
+        for tab in dirty {
             let hex_navigation = self.hex_navigation(tab);
             if let (Some(view), Some(metadata)) = (self.views.get(&tab), self.session.tab_mut(tab)) {
                 sync_tab_path(metadata, &view.path);
@@ -1276,6 +1328,55 @@ impl Workspace {
                 }
             }
         }
+        true
+    }
+
+    fn session_checkpoint_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.session.active().hash(&mut hasher);
+        self.session.tabs().len().hash(&mut hasher);
+        for tab in self.session.tabs() {
+            tab.id.hash(&mut hasher);
+            tab.path.hash(&mut hasher);
+            tab.recovery_path.hash(&mut hasher);
+            tab.revision.hash(&mut hasher);
+            tab.saved_revision.hash(&mut hasher);
+            tab.cursor.hash(&mut hasher);
+            tab.anchor.hash(&mut hasher);
+            tab.first_visible_line.hash(&mut hasher);
+            tab.first_byte_column.hash(&mut hasher);
+        }
+        self.session.recent().len().hash(&mut hasher);
+        for path in self.session.recent() {
+            path.hash(&mut hasher);
+        }
+        self.session.closed().len().hash(&mut hasher);
+        for tab in self.session.closed() {
+            tab.id.hash(&mut hasher);
+            tab.path.hash(&mut hasher);
+            tab.recovery_path.hash(&mut hasher);
+            tab.revision.hash(&mut hasher);
+            tab.saved_revision.hash(&mut hasher);
+            tab.cursor.hash(&mut hasher);
+            tab.anchor.hash(&mut hasher);
+            tab.first_visible_line.hash(&mut hasher);
+            tab.first_byte_column.hash(&mut hasher);
+        }
+        // Order-independent hash over in-flight binary tabs (excluded from snapshots).
+        let mut binary_hash = 0u64;
+        for id in self.binary.flights.keys() {
+            let mut item = std::collections::hash_map::DefaultHasher::new();
+            id.0.hash(&mut item);
+            binary_hash ^= item.finish();
+        }
+        self.binary.flights.len().hash(&mut hasher);
+        binary_hash.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    pub fn sync_all(&mut self) {
+        let _ = self.sync_all_changed();
     }
 
     /// Start only after the first frame. Every callback is already addressed.
@@ -1401,12 +1502,24 @@ impl Workspace {
         if self.hex.disposing {
             return;
         }
-        self.install_journal_observers();
-        self.sync_all();
+        if self.files.storage_ready && self.files.worker.is_some() && self.files.observed.len() < self.views.len() {
+            self.install_journal_observers();
+        }
+        let tabs_changed = self.sync_all_changed();
+        let hash = self.session_checkpoint_hash();
+        let force_flush = self.files.hot_exit || (self.files.quit && self.files.exit);
+        if !force_flush
+            && !tabs_changed
+            && self.files.last_checkpoint_hash == Some(hash)
+            && (self.files.metadata_durable || self.files.persist_pending || self.files.persist_inflight)
+        {
+            return;
+        }
+        self.files.last_checkpoint_hash = Some(hash);
         self.files.persist_pending = true;
         self.files.metadata_durable = false;
         if self.files.storage_ready && !self.files.persist_inflight {
-            if self.files.hot_exit || (self.files.quit && self.files.exit) {
+            if force_flush {
                 self.persist_snapshot();
             } else if !self.files.persist_timer {
                 self.files.persist_timer = true;
@@ -3206,7 +3319,9 @@ fn prepare_view_publication(view: &mut View, intended_wrap: bool, authoritative_
 
 fn sync_tab_path(tab: &mut kwil_core_workspace::session::Tab, path: &Option<PathBuf>) {
     if let Some(path) = path {
-        tab.path = Some(path.clone());
+        if tab.path.as_ref() != Some(path) {
+            tab.path = Some(path.clone());
+        }
         tab.recovery_path = None;
     } else if let Some(previous) = tab.path.take() {
         tab.recovery_path = Some(previous);
@@ -4809,6 +4924,39 @@ mod tests {
         assert!(
             matches!(workspace.files.queue.back(), Some(DocumentRequest::ReleaseReopen { document, generation: 7 }) if *document == first)
         );
+    }
+
+    #[test]
+    fn checkpoint_session_short_circuits_when_unchanged() {
+        let mut workspace = Workspace::new(View::new(None)).unwrap();
+        workspace
+            .execute("edit.insert", &crate::CommandArgs { text: Some("hello world".into()), ..Default::default() }, 1)
+            .unwrap();
+        workspace.files.storage_ready = true;
+        workspace.checkpoint_session();
+        assert!(workspace.files.persist_pending);
+        assert!(workspace.files.persist_timer);
+        assert_eq!(workspace.files.queue.len(), 1);
+
+        // Simulate completed flush; an unchanged checkpoint must not re-dirty or queue.
+        workspace.files.persist_timer = false;
+        workspace.files.persist_pending = false;
+        workspace.files.metadata_durable = true;
+        workspace.files.queue.clear();
+        workspace.checkpoint_session();
+        assert!(workspace.files.metadata_durable);
+        assert!(!workspace.files.persist_pending);
+        assert!(!workspace.files.persist_timer);
+        assert!(workspace.files.queue.is_empty());
+
+        // Moving the cursor dirties the checkpoint and schedules persistence again.
+        let cursor = workspace.editor().unwrap().primary_cursor().head - 1;
+        workspace.editor_mut().unwrap().set_cursors(vec![crate::Cursor::caret(cursor)], 0).unwrap();
+        workspace.checkpoint_session();
+        assert!(!workspace.files.metadata_durable);
+        assert!(workspace.files.persist_pending);
+        assert!(workspace.files.persist_timer);
+        assert_eq!(workspace.files.queue.len(), 1);
     }
 
     #[test]

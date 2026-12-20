@@ -88,28 +88,37 @@ fn copy_plan(
     plan.dirty.push(Rect { x: body.x, y: exposed, w: body.w, h: dy });
     Ok(plan)
 }
+const MAX_PRESENT_STALLS: u32 = 16;
+
 struct PendingPresent {
     plan: CopyPlan,
     buffer_index: usize,
     fence: u64,
-    retried: bool,
+    stalls: u32,
 }
 impl PendingPresent {
+    fn backoff_ms(&self) -> u64 {
+        if self.stalls == 0 { 0 } else { 1u64 << (self.stalls - 1).min(3) }
+    }
+
     fn outcome(&mut self, result: windows::core::HRESULT) -> Result<bool, String> {
         if result == DXGI_ERROR_WAS_STILL_DRAWING {
-            if self.retried {
-                // A stale/readily-signalled latency handle must not create a
-                // wake/retry busy loop. One readiness retry, then CPU fallback.
-                return Err(
-                    "DX12 Present1 still busy after GPU and frame-latency readiness; abandoning GPU presenter".into()
-                );
+            self.stalls = self.stalls.saturating_add(1);
+            if self.stalls >= MAX_PRESENT_STALLS {
+                // Keep a finite breaker so a permanently signalled latency
+                // handle cannot spin forever, while allowing transient DWM/DXGI
+                // stalls to defer cleanly without sticky CPU fallback.
+                return Err(format!(
+                    "DX12 Present1 remained busy after {} retries; abandoning GPU presenter",
+                    self.stalls
+                ));
             }
-            self.retried = true;
             return Ok(false);
         }
         if result != windows::core::HRESULT(0) {
             return Err(format!("DX12 Present1 did not present: {result:?}"));
         }
+        self.stalls = 0;
         Ok(true)
     }
 }
@@ -146,7 +155,7 @@ struct Backend {
     unsignalled: bool,
 }
 enum Wait {
-    Ready { value: u64, latency: Arc<Event>, _swap: IDXGISwapChain3 },
+    Ready { value: u64, latency: Arc<Event>, delay_ms: u64, _swap: IDXGISwapChain3 },
     Retire(Retirement),
 }
 // A disconnected/panicking worker must not drop an unread retirement message
@@ -323,10 +332,13 @@ impl Gpu {
                     let mut failure: Option<String> = None;
                     while let Ok(message) = rx.recv() {
                         match message {
-                            Wait::Ready { value, latency, _swap } => {
+                            Wait::Ready { value, latency, delay_ms, _swap } => {
                                 let result = if let Some(error) = &failure {
                                     Err(error.clone())
                                 } else {
+                                    if delay_ms > 0 {
+                                        thread::sleep(std::time::Duration::from_millis(delay_ms));
+                                    }
                                     wait_fence(&waiter, value).and_then(|()| wait_event(&latency, "frame-latency wait"))
                                 };
                                 if let Err(error) = &result {
@@ -445,9 +457,11 @@ impl Gpu {
         }
         *state = Readiness::Waiting { notify };
         let value = b.pending.as_ref().map_or(b.serial, |p| p.fence);
+        let delay_ms = b.pending.as_ref().map_or(0, PendingPresent::backoff_ms);
         let message = Wait::Ready {
             value,
             latency: b.latency.as_ref().ok_or("DX12 latency handle unavailable")?.clone(),
+            delay_ms,
             _swap: b.swap.as_ref().ok_or("DX12 swap chain unavailable")?.clone(),
         };
         if self.wait.send(message).is_err() {
@@ -680,7 +694,7 @@ impl Backend {
                     .CreateSwapChainForHwnd(&self.queue, HWND(hwnd as _), &desc, None, None)
                     .map_err(|e| e.to_string())?;
                 let swap: IDXGISwapChain3 = swap.cast().map_err(|e| e.to_string())?;
-                swap.SetMaximumFrameLatency(1).map_err(|e| e.to_string())?;
+                swap.SetMaximumFrameLatency(2).map_err(|e| e.to_string())?;
                 let handle = swap.GetFrameLatencyWaitableObject();
                 if handle.is_invalid() {
                     return Err("DX12 swap chain returned no latency handle".into());
@@ -825,7 +839,7 @@ impl Backend {
             self.queue.ExecuteCommandLists(&[Some(command)]);
             self.queue.Signal(&self.fence, serial).map_err(|e| e.to_string())?;
             self.unsignalled = false;
-            self.pending = Some(PendingPresent { plan, buffer_index, fence: serial, retried: false });
+            self.pending = Some(PendingPresent { plan, buffer_index, fence: serial, stalls: 0 });
             self.full = false;
             Ok(())
         }
@@ -1152,17 +1166,24 @@ mod tests {
     #[test]
     fn pending_present_keeps_exact_dirty_scroll_buffer_and_fence_until_success() {
         let plan = copy_plan((8, 8), false, &[rect(2, 2, 2, 2)], -1, 1, rect(1, 1, 6, 6)).unwrap();
-        let mut pending = PendingPresent { plan: plan.clone(), buffer_index: 2, fence: 42, retried: false };
+        let mut pending = PendingPresent { plan: plan.clone(), buffer_index: 2, fence: 42, stalls: 0 };
         assert!(!pending.outcome(DXGI_ERROR_WAS_STILL_DRAWING).unwrap());
+        assert_eq!(pending.backoff_ms(), 1);
+        assert!(!pending.outcome(DXGI_ERROR_WAS_STILL_DRAWING).unwrap());
+        assert_eq!(pending.backoff_ms(), 2);
         assert_eq!((&pending.plan, pending.buffer_index, pending.fence), (&plan, 2, 42));
         assert!(pending.outcome(windows::core::HRESULT(0)).unwrap());
+        assert_eq!(pending.stalls, 0);
         assert_eq!((&pending.plan, pending.buffer_index, pending.fence), (&plan, 2, 42));
     }
     #[test]
-    fn pending_present_busy_retry_and_occlusion_are_terminal_not_idle_loops() {
+    fn pending_present_defers_transient_stalls_and_breaks_only_after_cap() {
         let plan = copy_plan((2, 2), true, &[], 0, 1, rect(0, 0, 2, 2)).unwrap();
-        let mut pending = PendingPresent { plan, buffer_index: 0, fence: 1, retried: false };
-        assert!(!pending.outcome(DXGI_ERROR_WAS_STILL_DRAWING).unwrap());
+        let mut pending = PendingPresent { plan, buffer_index: 0, fence: 1, stalls: 0 };
+        for i in 1..MAX_PRESENT_STALLS {
+            assert!(!pending.outcome(DXGI_ERROR_WAS_STILL_DRAWING).unwrap(), "stall {i} must defer");
+            assert!(pending.backoff_ms() >= 1 && pending.backoff_ms() <= 8);
+        }
         assert!(pending.outcome(DXGI_ERROR_WAS_STILL_DRAWING).is_err());
         assert!(pending.outcome(windows::core::HRESULT(0x087A0001)).is_err());
         assert!(pending.outcome(DXGI_ERROR_DEVICE_REMOVED).is_err());
