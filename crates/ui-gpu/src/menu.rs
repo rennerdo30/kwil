@@ -37,7 +37,7 @@ pub(super) const MENUS: &[Menu] = &[
             Separator,
             Item("&Save", "file.save"),
             Item("Save &As\u{2026}", "file.saveAs"),
-            Item("Save &uncompressed as\u{2026}", "file.saveUncompressedAs"),
+            Item("Save &Uncompressed As\u{2026}", "file.saveUncompressedAs"),
             Item("Save A&ll", "file.saveAll"),
             Item("Change File T&ype\u{2026}", "file.setType"),
             Separator,
@@ -346,7 +346,7 @@ pub(super) fn pretty(keys: &str) -> String {
                     "cmd" | "super" | "meta" | "win" => {
                         (if cfg!(target_os = "macos") { "Cmd" } else { "Win" }).to_owned()
                     }
-                    "plus" => "Plus".to_owned(),
+                    "plus" => "+".to_owned(),
                     "escape" | "esc" => "Esc".to_owned(),
                     "pageup" | "pgup" => "PgUp".to_owned(),
                     "pagedown" | "pgdn" => "PgDn".to_owned(),
@@ -767,14 +767,17 @@ pub(super) fn draw_dropdown(
         Canvas::new(pixels, stride).fill(line, chrome::mix(c.surface, c.border, 0xc0));
     }
     // Chevrons mark entries hidden above or below a list taller than the window.
-    let stroke = (1.25 * m.scale as f32).max(1.0);
     for (strip, up) in [(dropdown.up, true), (dropdown.down, false)] {
         if let Some(strip) = strip {
             let (cx, cy) = (strip.x as f32 + strip.width as f32 / 2.0, strip.y as f32 + strip.height as f32 / 2.0);
-            let (h, q) = (m.glyph as f32 / 2.0, m.glyph as f32 / 4.0);
-            let (tip, tail) = if up { (cy - q, cy + q) } else { (cy + q, cy - q) };
-            Canvas::new(pixels, stride).line((cx - h, tail), (cx, tip), stroke, c.muted);
-            Canvas::new(pixels, stride).line((cx, tip), (cx + h, tail), stroke, c.muted);
+            icons::draw(
+                pixels,
+                stride,
+                if up { icons::Icon::Up } else { icons::Icon::Down },
+                (cx, cy),
+                m.dip(tok::MD),
+                c.muted,
+            );
         }
     }
     for &(index, row) in &dropdown.rows {
@@ -800,6 +803,8 @@ pub(super) fn draw_dropdown(
         }
     }
 }
+
+const WHEEL_ROWS: usize = 3;
 
 impl App {
     pub(super) fn ime_preedit(&mut self, text: &str) {
@@ -1039,6 +1044,14 @@ impl App {
         if let Some(dropdown) = self.current_dropdown()
             && dropdown.area.contains(pointer)
         {
+            if dropdown.up.is_some_and(|strip| strip.contains(pointer.0, pointer.1)) {
+                self.menu_scroll_by(&dropdown, true, WHEEL_ROWS);
+                return true;
+            }
+            if dropdown.down.is_some_and(|strip| strip.contains(pointer.0, pointer.1)) {
+                self.menu_scroll_by(&dropdown, false, WHEEL_ROWS);
+                return true;
+            }
             if let Some((_, command)) = dropdown.row_at(self.menu.state, pointer)
                 && enabled(&self.menu_available(), command)
             {
@@ -1074,13 +1087,29 @@ impl App {
             return;
         }
         let available = self.menu_available();
-        let row = self
-            .current_dropdown()
+        let dropdown = self.current_dropdown();
+        let inside = dropdown.as_ref().is_some_and(|d| d.area.contains(pointer));
+        let row = dropdown
+            .as_ref()
             .and_then(|dropdown| dropdown.row_at(self.menu.state, pointer))
             .filter(|(_, command)| enabled(&available, command))
             .map(|(index, _)| index);
-        if row.is_some() && row != item {
+        if (inside || (!keyboard && item.is_some())) && row != item {
             self.menu_set(State::Open { menu, item: row, keyboard }, self.menu.cues);
+        }
+    }
+
+    fn menu_scroll_by(&mut self, dropdown: &Dropdown, up: bool, rows: usize) {
+        let scroll = if up {
+            dropdown.scroll.saturating_sub(rows)
+        } else {
+            dropdown.scroll.saturating_add(rows).min(dropdown.max_scroll)
+        };
+        if scroll != self.menu.scroll {
+            self.menu.scroll = scroll;
+            self.menu.reveal = false;
+            self.menu_dirty = true;
+            self.request_frame();
         }
     }
 
@@ -1092,27 +1121,26 @@ impl App {
 
     /// Wheel over an open list scrolls it; any wheel is consumed while a menu
     /// has focus so the document never scrolls underneath.
-    pub(super) fn menu_wheel(&mut self, up: bool) -> bool {
+    pub(super) fn menu_wheel(&mut self, steps: i64) -> bool {
         if !self.menu.state.is_open() {
             return false;
         }
-        if let Some(dropdown) = self.current_dropdown()
+        if steps != 0
+            && let Some(dropdown) = self.current_dropdown()
             && dropdown.area.contains(self.pointer)
         {
-            let scroll =
-                if up { dropdown.scroll.saturating_sub(1) } else { (dropdown.scroll + 1).min(dropdown.max_scroll) };
-            if scroll != self.menu.scroll {
-                self.menu.scroll = scroll;
-                self.menu.reveal = false;
-                self.menu_dirty = true;
-                self.request_frame();
-            }
+            self.menu_scroll_by(&dropdown, steps < 0, steps.unsigned_abs() as usize);
         }
         true
     }
 
     pub(super) fn toolbar_track(&mut self) {
-        let hovered = self.menu.toolbar.iter().find(|tool| tool.rect.contains(self.pointer)).map(|tool| tool.command);
+        let hovered = self
+            .menu
+            .toolbar
+            .iter()
+            .find(|tool| tool.enabled && tool.rect.contains(self.pointer))
+            .map(|tool| tool.command);
         if hovered != self.menu.toolbar_hover {
             self.menu.toolbar_hover = hovered;
             self.chrome_dirty = true;
@@ -1398,6 +1426,8 @@ mod tests {
         let labels = keys.labels(Preset::VsCode, &[], Mode::Insert);
         assert_eq!(labels.get("file.save").map(String::as_str), Some("Ctrl+S"));
         assert_eq!(labels.get("view.zoomIn").map(String::as_str), Some("Ctrl+="));
+        assert_eq!(pretty("ctrl+plus"), "Ctrl++");
+        assert_eq!(pretty("ctrl+shift+p"), "Ctrl+Shift+P");
         let moved = [
             Binding { keys: "ctrl+s".into(), command: String::new(), context: None, mode: None },
             Binding { keys: "ctrl+alt+w".into(), command: "file.save".into(), context: None, mode: None },

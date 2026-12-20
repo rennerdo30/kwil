@@ -146,7 +146,7 @@ impl App {
         if self.goto.is_some() {
             return ime::Destination::Palette { epoch: self.goto_epoch };
         }
-        if self.search_panel.is_open() {
+        if self.search_panel.is_open() && !self.search_unfocused {
             return ime::Destination::Cancelled;
         }
         match self.palette.as_ref().filter(|palette| palette.model().is_open()) {
@@ -455,6 +455,16 @@ impl App {
                     };
                     if let Some(input) = input {
                         self.palette_input(input);
+                    } else if call.id == "motion.wordBackward" {
+                        self.palette_word_move(false);
+                    } else if call.id == "motion.wordForward" {
+                        self.palette_word_move(true);
+                    } else if call.id == "edit.deleteWordBackward" {
+                        self.palette_word_delete(false);
+                    } else if call.id == "edit.deleteWordForward" {
+                        self.palette_word_delete(true);
+                    } else if call.id == "edit.selectAll" {
+                        // Palette queries have no partial selection; keep the palette open.
                     } else if call.id == "edit.paste" {
                         self.palette_paste();
                     } else if matches!(call.id, "edit.copy" | "edit.cut") {
@@ -482,6 +492,28 @@ impl App {
                 VimResult::Unbound => {}
             }
         }
+        let ctrl = self.mods.control_key() || self.mods.super_key();
+        if ctrl && !self.mods.alt_key() {
+            match event.logical_key {
+                Key::Named(NamedKey::Backspace) => {
+                    self.palette_word_delete(false);
+                    return true;
+                }
+                Key::Named(NamedKey::Delete) => {
+                    self.palette_word_delete(true);
+                    return true;
+                }
+                Key::Named(NamedKey::ArrowLeft) => {
+                    self.palette_word_move(false);
+                    return true;
+                }
+                Key::Named(NamedKey::ArrowRight) => {
+                    self.palette_word_move(true);
+                    return true;
+                }
+                _ => {}
+            }
+        }
         let input = match event.logical_key {
             Key::Named(NamedKey::Backspace) => Some(PaletteInput::Backspace),
             Key::Named(NamedKey::Delete) => Some(PaletteInput::Delete),
@@ -500,16 +532,64 @@ impl App {
         true
     }
 
+    fn palette_query_and_cursor(&self) -> (String, usize) {
+        if self.themes.is_open() {
+            return (self.themes.query().to_owned(), self.themes.cursor());
+        }
+        if let Some(prompt) = &self.goto {
+            return (prompt.model.query().to_owned(), prompt.model.cursor());
+        }
+        self.palette
+            .as_ref()
+            .map(|palette| (palette.model().query().to_owned(), palette.model().cursor()))
+            .unwrap_or_default()
+    }
+
+    fn palette_word_move(&mut self, forward: bool) {
+        use kwil_view_model::palette_session::PaletteInput;
+        use unicode_segmentation::UnicodeSegmentation;
+        let (query, cursor) = self.palette_query_and_cursor();
+        let target =
+            if forward { input::next_word_boundary(&query, cursor) } else { input::prev_word_boundary(&query, cursor) };
+        if target == cursor {
+            return;
+        }
+        let (lo, hi) = if target < cursor { (target, cursor) } else { (cursor, target) };
+        let steps = query[lo..hi].graphemes(true).count();
+        let step = if forward { PaletteInput::Right } else { PaletteInput::Left };
+        for _ in 0..steps {
+            self.palette_input(match step {
+                PaletteInput::Right => PaletteInput::Right,
+                _ => PaletteInput::Left,
+            });
+        }
+    }
+
+    fn palette_word_delete(&mut self, forward: bool) {
+        use kwil_view_model::palette_session::PaletteInput;
+        use unicode_segmentation::UnicodeSegmentation;
+        let (mut query, cursor) = self.palette_query_and_cursor();
+        let target =
+            if forward { input::next_word_boundary(&query, cursor) } else { input::prev_word_boundary(&query, cursor) };
+        if target == cursor {
+            return;
+        }
+        let (start, end) = if forward { (cursor, target) } else { (target, cursor) };
+        query.replace_range(start..end, "");
+        let tail_steps = query[start..].graphemes(true).count();
+        self.palette_input(PaletteInput::Clear);
+        if !query.is_empty() {
+            self.palette_input(PaletteInput::Text(&query));
+        }
+        for _ in 0..tail_steps {
+            self.palette_input(PaletteInput::Left);
+        }
+    }
+
     /// The text in the open palette's query line (themes, Go to Line or
     /// the command/file palette).
     fn palette_query(&self) -> String {
-        if self.themes.is_open() {
-            return self.themes.query().to_owned();
-        }
-        if let Some(prompt) = &self.goto {
-            return prompt.model.query().to_owned();
-        }
-        self.palette.as_ref().map(|palette| palette.model().query().to_owned()).unwrap_or_default()
+        self.palette_query_and_cursor().0
     }
 
     /// Ctrl+C / Ctrl+X in a one-line field: puts `text` on the system
@@ -595,9 +675,7 @@ impl App {
             return;
         }
         if self.goto.is_some() {
-            if self.palette_area.is_some_and(|area| area.contains(self.pointer)) {
-                self.palette_input(kwil_view_model::palette_session::PaletteInput::Accept);
-            } else {
+            if !self.palette_area.is_some_and(|area| area.contains(self.pointer)) {
                 self.palette_input(kwil_view_model::palette_session::PaletteInput::Cancel);
             }
             return;
@@ -702,5 +780,53 @@ mod command_contract {
             }
         }
         assert!(broken.is_empty(), "palette commands without a GUI host:\n{}", broken.join("\n"));
+    }
+
+    #[test]
+    fn goto_line_click_inside_keeps_prompt_open_and_outside_cancels() {
+        let (mut app, _events) = crate::search_ui::host_dispatch_tests::host("alpha\nbeta\n");
+        app.dispatch_palette("navigation.goToLine");
+        let area = crate::Rect { x: 100, y: 50, w: 300, h: 80 };
+        app.palette_area = Some(area);
+        app.pointer = (150, 70);
+        app.palette_mouse();
+        assert!(app.goto.is_some(), "clicking inside Go to Line must not submit or close it");
+        app.pointer = (10, 10);
+        app.palette_mouse();
+        assert!(app.goto.is_none(), "clicking outside Go to Line cancels it");
+    }
+
+    #[test]
+    fn palette_ctrl_word_motion_and_deletion_work_in_query() {
+        let (mut app, _events) = crate::search_ui::host_dispatch_tests::host("alpha\n");
+        app.dispatch_palette("navigation.goToLine");
+        for ch in "12:34".chars() {
+            let s = ch.to_string();
+            app.palette_key(&crate::HostKey {
+                logical_key: crate::Key::Character(s.clone().into()),
+                text: Some(&s),
+                repeat: false,
+            });
+        }
+        assert_eq!(app.goto.as_ref().unwrap().model.query(), ":12:34");
+        app.mods = crate::ModifiersState::CONTROL;
+        app.palette_key(&crate::HostKey {
+            logical_key: crate::Key::Named(crate::NamedKey::ArrowLeft),
+            text: None,
+            repeat: false,
+        });
+        assert_eq!(app.goto.as_ref().unwrap().model.cursor(), 4);
+        app.palette_key(&crate::HostKey {
+            logical_key: crate::Key::Named(crate::NamedKey::Backspace),
+            text: None,
+            repeat: false,
+        });
+        assert_eq!(app.goto.as_ref().unwrap().model.query(), ":34");
+        app.palette_key(&crate::HostKey {
+            logical_key: crate::Key::Named(crate::NamedKey::Delete),
+            text: None,
+            repeat: false,
+        });
+        assert_eq!(app.goto.as_ref().unwrap().model.query(), ":");
     }
 }
