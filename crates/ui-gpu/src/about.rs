@@ -368,16 +368,8 @@ pub(super) fn draw(
     pixels.fill(colors.surface);
     state.hits.clear();
     // Identity first: the logo, the name in the display face, the version under it.
-    let logo = include_bytes!("icon.rgba");
     let edge = ui.dip(52.0).min(size.0 / 5).max(1);
-    for y in 0..edge.min(size.1.saturating_sub(pad)) {
-        for x in 0..edge {
-            let i = ((y * 32 / edge) * 32 + x * 32 / edge) * 4;
-            let to = (pad + y) * size.0 + pad + x;
-            let color = (u32::from(logo[i]) << 16) | (u32::from(logo[i + 1]) << 8) | u32::from(logo[i + 2]);
-            pixels[to] = crate::canvas::blend(pixels[to], color, logo[i + 3]);
-        }
-    }
+    desktop::blit_logo(pixels, size.0, (pad, pad), edge);
     let text_x = pad + edge + sizes.lg;
     let head = Rect { x: text_x, y: pad, w: size.0.saturating_sub(text_x + pad), h: edge };
     if state.license {

@@ -16,7 +16,7 @@
     </linearGradient>
   </defs>
   <!-- Mark (same geometry as kwil-mark.svg, scaled) -->
-  <g transform="translate(-14 -40) scale(0.6)">
+  <g transform="translate(-24 -40) scale(0.6)">
     <g transform="translate(232 284) rotate(45)">
       <rect x="-54" y="-250" width="18" height="160" rx="9" fill="url(#trail)"/>
       <rect x="-9" y="-292" width="18" height="170" rx="9" fill="url(#trail)"/>
@@ -33,7 +33,7 @@
     <path d="M372 88 L398 170 L430 104 L462 170 L488 88"/>
     <path d="M530 98 V170"/>
     <path d="M582 40 V150 Q582 170 602 170"/>
-    <line x1="112" y1="194" x2="640" y2="194" stroke-width="8" stroke-opacity="0.35"/>
+    <line x1="52" y1="194" x2="640" y2="194" stroke-width="8" stroke-opacity="0.35"/>
   </g>
   <circle cx="530" cy="52" r="15" fill="#bfefff"/>
 </svg>
