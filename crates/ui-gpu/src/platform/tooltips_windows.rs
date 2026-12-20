@@ -8,32 +8,39 @@ use windows_sys::Win32::{
 struct Tip {
     _text: Vec<u16>,
 }
+fn tool_name(command: &str) -> &str {
+    match command {
+        "file.open" => "Open file",
+        "file.save" => "Save",
+        "edit.undo" => "Undo",
+        "edit.redo" => "Redo",
+        "search.find" => "Find",
+        "navigation.goToLine" => "Go to line",
+        "view.settings" => "Settings",
+        _ => command,
+    }
+}
+
+fn source_unchanged(
+    tools: &[menu::Tool],
+    labels: &HashMap<&'static str, String>,
+    source: &[(&'static str, Rect, Option<String>)],
+) -> bool {
+    tools.len() == source.len()
+        && tools.iter().zip(source).all(|(t, (cmd, rect, key_label))| {
+            t.command == *cmd && t.rect == *rect && labels.get(t.command).map(String::as_str) == key_label.as_deref()
+        })
+}
+
 #[derive(Default)]
 pub(super) struct Tips {
     window: HWND,
-    source: Vec<(&'static str, Rect, String)>,
+    source: Vec<(&'static str, Rect, Option<String>)>,
     tips: Vec<Tip>,
 }
 impl Tips {
     pub fn update(&mut self, owner: HWND, tools: &[menu::Tool], labels: &HashMap<&'static str, String>) {
-        let source: Vec<_> = tools
-            .iter()
-            .map(|t| {
-                let name = match t.command {
-                    "file.open" => "Open file",
-                    "file.save" => "Save",
-                    "edit.undo" => "Undo",
-                    "edit.redo" => "Redo",
-                    "search.find" => "Find",
-                    "navigation.goToLine" => "Go to line",
-                    "view.settings" => "Settings",
-                    _ => t.command,
-                };
-                let text = labels.get(t.command).map_or_else(|| name.to_owned(), |keys| format!("{name} ({keys})"));
-                (t.command, t.rect, text)
-            })
-            .collect();
-        if source == self.source {
+        if source_unchanged(tools, labels, &self.source) {
             return;
         }
         if self.window.is_null() {
@@ -77,9 +84,14 @@ impl Tips {
             }
         }
         self.tips.clear();
-        self.source = source;
-        for (index, (_, rect, text)) in self.source.iter().enumerate() {
-            let mut text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        self.source.clear();
+        self.source.extend(tools.iter().map(|t| (t.command, t.rect, labels.get(t.command).cloned())));
+        for (index, (command, rect, key_label)) in self.source.iter().enumerate() {
+            let name = tool_name(command);
+            let mut text: Vec<u16> = match key_label {
+                Some(keys) => format!("{name} ({keys})").encode_utf16().chain(Some(0)).collect(),
+                None => name.encode_utf16().chain(Some(0)).collect(),
+            };
             let info = TTTOOLINFOW {
                 cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
                 uFlags: TTF_SUBCLASS | TTF_TRANSPARENT,
@@ -101,6 +113,7 @@ impl Tips {
         }
     }
 }
+
 impl Drop for Tips {
     fn drop(&mut self) {
         if !self.window.is_null() {
@@ -108,5 +121,38 @@ impl Drop for Tips {
                 DestroyWindow(self.window);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_unchanged_detects_command_rect_and_shortcut_changes() {
+        let rect = Rect { x: 1, y: 2, w: 20, h: 20 };
+        let tools = vec![menu::Tool {
+            command: "file.open",
+            icon: crate::icons::Icon::Open,
+            rect,
+            enabled: true,
+            selected: false,
+            label: None,
+        }];
+        let mut labels = HashMap::from([("file.open", "Ctrl+O".to_owned())]);
+        let stored = vec![("file.open", rect, Some("Ctrl+O".to_owned()))];
+        assert!(source_unchanged(&tools, &labels, &stored));
+        labels.insert("file.open", "Ctrl+Shift+O".to_owned());
+        assert!(!source_unchanged(&tools, &labels, &stored));
+        labels.insert("file.open", "Ctrl+O".to_owned());
+        let moved = vec![menu::Tool {
+            command: "file.open",
+            icon: crate::icons::Icon::Open,
+            rect: Rect { x: 5, ..rect },
+            enabled: true,
+            selected: false,
+            label: None,
+        }];
+        assert!(!source_unchanged(&moved, &labels, &stored));
     }
 }

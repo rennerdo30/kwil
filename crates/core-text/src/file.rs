@@ -503,7 +503,7 @@ impl TextFile {
     }
 
     pub fn line_start(&self, line: u64) -> Result<Option<u64>, ReadError> {
-        self.validate_source()?;
+        self.validate_batched()?;
         self.index()
             .expect("indexed original")
             .start_reader(line, |r| self.cached_range(r).map_err(io::Error::other))
@@ -511,7 +511,7 @@ impl TextFile {
     }
 
     pub fn line_of_offset(&self, at: u64) -> Result<Option<u64>, ReadError> {
-        self.validate_source()?;
+        self.validate_batched()?;
         self.index()
             .expect("indexed original")
             .rank_reader(at, |r| self.cached_range(r).map_err(io::Error::other))

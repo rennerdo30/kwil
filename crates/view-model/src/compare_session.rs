@@ -31,9 +31,13 @@ impl ActiveState {
         cancel: &diff::CancellationToken,
         stop: &AtomicBool,
         settings: &CompareSettings,
+        visible_rows: usize,
     ) -> Result<Self, String> {
         match State::open(left.clone(), path.clone(), cancel, stop, settings) {
-            Ok(state) => Ok(Self::Capped(Box::new(state))),
+            Ok(mut state) => {
+                state.visible_rows = visible_rows.clamp(1, PAGE_ROWS);
+                Ok(Self::Capped(Box::new(state)))
+            }
             Err(error) if error == failure(diff::DiffError::TooLarge) => {
                 large::LargeState::open(left, path, stop, settings).map(|state| Self::Large(Box::new(state)))
             }
@@ -67,6 +71,7 @@ pub struct Session {
     /// The right side is the active tab's own saved file (Compare with Saved),
     /// not another file the user picked.
     pub against_saved: bool,
+    visible_rows: Option<usize>,
 }
 pub struct Page {
     pub rows: Vec<Row>,
@@ -95,7 +100,7 @@ impl Row {
     }
 }
 enum Request {
-    Start(Snapshot, PathBuf, CompareSettings),
+    Start(Snapshot, PathBuf, CompareSettings, usize),
     Action(Action),
     Close,
 }
@@ -151,6 +156,8 @@ struct State {
     backing: Option<crate::document_worker::PreparedDecodedDocument>,
     model: diff::Comparison,
     segments: Vec<diff::DisplaySegment>,
+    total_rows: usize,
+    visible_rows: usize,
     options: diff::Options,
     collapsed: bool,
     context: usize,
@@ -208,6 +215,8 @@ impl State {
             backing: Some(prepared),
             model: diff::Comparison::default(),
             segments: Vec::new(),
+            total_rows: 0,
+            visible_rows: PAGE_ROWS,
             options: diff::Options {
                 whitespace: if settings.ignore_whitespace { diff::Whitespace::All } else { diff::Whitespace::Exact },
                 ..Default::default()
@@ -233,16 +242,18 @@ impl State {
         } else {
             vec![diff::DisplaySegment::Rows(0..self.model.row_count())]
         };
-        self.top = self.top.min(self.total().saturating_sub(1));
-    }
-    fn total(&self) -> usize {
-        self.segments
+        self.total_rows = self
+            .segments
             .iter()
             .map(|s| match s {
                 diff::DisplaySegment::Rows(r) => r.len(),
                 _ => 1,
             })
-            .sum()
+            .sum();
+        self.top = self.top.min(self.total_rows.saturating_sub(1));
+    }
+    fn total(&self) -> usize {
+        self.total_rows
     }
     fn display_row(&self, mut index: usize) -> (usize, usize) {
         for segment in &self.segments {
@@ -310,47 +321,77 @@ impl State {
                         .find(|segment| matches!(segment, diff::DisplaySegment::Collapsed(r) if r.start == row))
                 {
                     *segment = diff::DisplaySegment::Rows(row..row + hidden);
+                    self.total_rows = self.total_rows.saturating_add(hidden - 1);
                 }
             }
         }
         Ok(())
     }
     fn page(&self, cancel: &diff::CancellationToken) -> Result<Page, String> {
-        let mut rows = Vec::new();
-        for index in self.top..self.total().min(self.top + PAGE_ROWS) {
-            let (at, hidden) = self.display_row(index);
-            let Some(row) = self.model.row(at) else { break };
-            let mut text = [Vec::new(), Vec::new()];
-            if hidden == 0 {
-                for (side, line) in [row.left, row.right].into_iter().enumerate() {
-                    if let Some(line) = line {
-                        let input = if side == 0 { &self.left } else { &self.right };
-                        let start = input.0.line_start(line as u64).map_err(|e| e.to_string())?.unwrap();
-                        let end =
-                            input.0.line_start(line as u64 + 1).map_err(|e| e.to_string())?.unwrap_or(input.0.len());
-                        for chunk in
-                            input.0.chunks(start..end.min(start + ROW_BYTES as u64)).map_err(|e| e.to_string())?
-                        {
-                            text[side].extend_from_slice(&chunk.map_err(|e| e.to_string())?);
-                        }
-                        while text[side].last().is_some_and(|b| matches!(b, b'\r' | b'\n')) {
-                            text[side].pop();
+        let mut rows = Vec::with_capacity(PAGE_ROWS.min(self.total_rows.saturating_sub(self.top)));
+        // Walk `segments` once starting at `self.top` instead of rescanning from 0 per row.
+        let mut remaining = self.top;
+        let mut emitted = 0usize;
+        let limit = PAGE_ROWS.min(self.total_rows.saturating_sub(self.top));
+        for segment in &self.segments {
+            if emitted >= limit {
+                break;
+            }
+            let (range, collapsed) = match segment {
+                diff::DisplaySegment::Rows(r) => (r, false),
+                diff::DisplaySegment::Collapsed(r) => (r, true),
+            };
+            let seg_len = if collapsed { 1 } else { range.len() };
+            if remaining >= seg_len {
+                remaining -= seg_len;
+                continue;
+            }
+            let start_in_seg = remaining;
+            remaining = 0;
+            let take = (seg_len - start_in_seg).min(limit - emitted);
+            for step in 0..take {
+                let (at, hidden) =
+                    if collapsed { (range.start, range.len()) } else { (range.start + start_in_seg + step, 0) };
+                let Some(row) = self.model.row(at) else {
+                    emitted = limit;
+                    break;
+                };
+                let mut text = [Vec::new(), Vec::new()];
+                if hidden == 0 {
+                    for (side, line) in [row.left, row.right].into_iter().enumerate() {
+                        if let Some(line) = line {
+                            let input = if side == 0 { &self.left } else { &self.right };
+                            let start = input.0.line_start(line as u64).map_err(|e| e.to_string())?.unwrap();
+                            let end = input
+                                .0
+                                .line_start(line as u64 + 1)
+                                .map_err(|e| e.to_string())?
+                                .unwrap_or(input.0.len());
+                            for chunk in
+                                input.0.chunks(start..end.min(start + ROW_BYTES as u64)).map_err(|e| e.to_string())?
+                            {
+                                text[side].extend_from_slice(&chunk.map_err(|e| e.to_string())?);
+                            }
+                            while text[side].last().is_some_and(|b| matches!(b, b'\r' | b'\n')) {
+                                text[side].pop();
+                            }
                         }
                     }
                 }
+                let words = if hidden == 0 && emitted < self.visible_rows && row.kind == Kind::Modify {
+                    self.model.refine(at, &self.left, &self.right, cancel).map_err(failure)?
+                } else {
+                    None
+                };
+                let words = words.map_or_else(|| [Vec::new(), Vec::new()], |w| [w.left, w.right]);
+                rows.push(Row { left: row.left, right: row.right, kind: row.kind, text, words, hidden });
+                emitted += 1;
             }
-            let words = if hidden == 0 {
-                self.model.refine(at, &self.left, &self.right, cancel).map_err(failure)?
-            } else {
-                None
-            };
-            let words = words.map_or_else(|| [Vec::new(), Vec::new()], |w| [w.left, w.right]);
-            rows.push(Row { left: row.left, right: row.right, kind: row.kind, text, words, hidden });
         }
         Ok(Page {
             rows,
             top: self.top,
-            total: self.total(),
+            total: self.total_rows,
             changes: self.model.hunks.len(),
             ignore_whitespace: self.options.whitespace != diff::Whitespace::Exact,
             collapsed: self.collapsed,
@@ -378,9 +419,10 @@ impl Session {
                         break;
                     }
                     let result = match request {
-                        Request::Start(snapshot, path, settings) => {
+                        Request::Start(snapshot, path, settings, visible_rows) => {
                             state = None;
-                            ActiveState::open(snapshot, path, &cancelled, &stopped, &settings).map(|s| state = Some(s))
+                            ActiveState::open(snapshot, path, &cancelled, &stopped, &settings, visible_rows)
+                                .map(|s| state = Some(s))
                         }
                         Request::Action(action) => {
                             state.as_mut().map_or(Ok(()), |s| s.action(action, &cancelled, &stopped))
@@ -490,7 +532,8 @@ impl Workspace {
             self.compare_identity().ok_or_else(|| io::Error::other("Wait for the current tab to finish opening"))?;
         let snapshot = self.editor().unwrap().document().snapshot();
         let settings = self.editor().unwrap().settings.compare.clone();
-        self.compare.send(Request::Start(snapshot, path, settings))?;
+        let visible_rows = self.compare.visible_rows.unwrap_or_else(|| self.rows()).clamp(1, PAGE_ROWS);
+        self.compare.send(Request::Start(snapshot, path, settings, visible_rows))?;
         self.compare.open = true;
         self.compare.source = Some(source);
         self.compare.page = None;
@@ -582,7 +625,9 @@ mod tests {
         buffer.insert(0, b"changed ").unwrap();
         buffer.insert(130_000 * 21 + 8, b"   ").unwrap();
         let mut session = Session::default();
-        session.send(Request::Start(buffer.snapshot(), fixture.0.clone(), CompareSettings::default())).unwrap();
+        session
+            .send(Request::Start(buffer.snapshot(), fixture.0.clone(), CompareSettings::default(), PAGE_ROWS))
+            .unwrap();
         let result = session.worker.as_ref().unwrap().rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         let page = result.expect("above-limit saved buffer must compare").unwrap();
         assert_eq!(page.changes, 2);
@@ -645,7 +690,9 @@ mod tests {
         let other = Fixture::new(format!("other {text}").as_bytes());
         let original = kwil_core_text::Buffer::from_file(TextFile::open_saved_version(&fixture.0).unwrap()).unwrap();
         session.busy = false;
-        session.send(Request::Start(original.snapshot(), other.0.clone(), CompareSettings::default())).unwrap();
+        session
+            .send(Request::Start(original.snapshot(), other.0.clone(), CompareSettings::default(), PAGE_ROWS))
+            .unwrap();
         let files = session
             .worker
             .as_ref()
@@ -683,7 +730,9 @@ mod tests {
         let mut buffer = kwil_core_text::Buffer::from_file(file).unwrap();
         buffer.insert(0, b"changed ").unwrap();
         let mut session = Session::default();
-        session.send(Request::Start(buffer.snapshot(), fixture.0.clone(), CompareSettings::default())).unwrap();
+        session
+            .send(Request::Start(buffer.snapshot(), fixture.0.clone(), CompareSettings::default(), PAGE_ROWS))
+            .unwrap();
         let result = session.worker.as_ref().unwrap().rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         let page = result.expect("a long line must compare without copying it into RAM").unwrap();
         assert_eq!(page.changes, 1);
@@ -779,6 +828,37 @@ mod tests {
         )
         .unwrap();
         assert!(shown.page(&cancel).unwrap().rows.iter().all(|r| r.hidden == 0));
+    }
+    #[test]
+    fn compare_page_refines_words_only_within_visible_viewport() {
+        let mut left_text = String::new();
+        let mut right_text = String::new();
+        for n in 0..20 {
+            left_text.push_str(&format!("old word {n}\n"));
+            right_text.push_str(&format!("new word {n}\n"));
+        }
+        let fixture = Fixture::new(right_text.as_bytes());
+        let view = workspace(&left_text);
+        let cancel = diff::CancellationToken::default();
+        let mut state = State::open(
+            view.editor().unwrap().document().snapshot(),
+            fixture.0.clone(),
+            &cancel,
+            &AtomicBool::new(false),
+            &CompareSettings { collapse_unchanged: false, ..Default::default() },
+        )
+        .unwrap();
+        state.visible_rows = 4;
+        let page = state.page(&cancel).unwrap();
+        assert!(page.rows.len() >= 20);
+        for (i, row) in page.rows.iter().take(20).enumerate() {
+            assert_eq!(row.kind, Kind::Modify);
+            if i < 4 {
+                assert!(!row.words[0].is_empty(), "visible row {i} must have word diff");
+            } else {
+                assert!(row.words[0].is_empty() && row.words[1].is_empty(), "offscreen row {i} must skip refine");
+            }
+        }
     }
     #[test]
     fn compare_page_aligns_words_and_navigates_collapsed_changes() {

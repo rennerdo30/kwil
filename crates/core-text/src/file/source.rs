@@ -14,6 +14,10 @@ impl TextFile {
         }
     }
 
+    pub(crate) fn validate_batched(&self) -> Result<(), ReadError> {
+        if let Some(result) = read_batch::admitted(self) { result } else { self.validate_source() }
+    }
+
     pub(super) fn cached_range(&self, range: Range<u64>) -> Result<Vec<u8>, ReadError> {
         self.with_cached_range(range, <[u8]>::to_vec)
     }
@@ -25,7 +29,7 @@ impl TextFile {
         use_bytes: impl FnOnce(&[u8]) -> R,
     ) -> Result<R, ReadError> {
         if let Bytes::Owned(bytes) = &self.shared.bytes {
-            self.validate_source()?;
+            self.validate_batched()?;
             return Ok(use_bytes(&bytes[range.start as usize..range.end as usize]));
         }
         let mut cache = self
@@ -34,7 +38,7 @@ impl TextFile {
             .lock()
             .map_err(|_| ReadError::Io(io::Error::other("source window lock poisoned")))?;
         if range.start >= cache.0 && range.end <= cache.0 + cache.1.len() as u64 {
-            self.validate_source()?;
+            self.validate_batched()?;
             return Ok(use_bytes(&cache.1[(range.start - cache.0) as usize..(range.end - cache.0) as usize]));
         }
         let end = range.end;
@@ -64,9 +68,12 @@ impl TextFile {
         if end.is_none() {
             return Err(ReadError::Io(io::Error::new(io::ErrorKind::InvalidInput, "source range out of bounds")));
         }
-        self.validate_source()?;
         match &self.shared.bytes {
-            Bytes::Owned(bytes) => output.copy_from_slice(&bytes[offset as usize..end.unwrap() as usize]),
+            Bytes::Owned(bytes) => {
+                self.validate_batched()?;
+                output.copy_from_slice(&bytes[offset as usize..end.unwrap() as usize]);
+                Ok(())
+            }
             _ => {
                 let mut done = 0;
                 while done < output.len() {
@@ -81,7 +88,12 @@ impl TextFile {
                         self.shared._file.seek_read(&mut output[done..], offset + done as u64)
                     };
                     match read {
-                        Ok(0) => return Err(ReadError::Changed(FileState::Truncated)),
+                        Ok(0) => {
+                            if !self.shared.detached.load(Ordering::Acquire) {
+                                self.shared.read_generation.fetch_add(1, Ordering::Relaxed);
+                            }
+                            return Err(ReadError::Changed(FileState::Truncated));
+                        }
                         Ok(n) => done += n,
                         Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(e) => {
@@ -90,11 +102,11 @@ impl TextFile {
                         }
                     }
                 }
+                // Detect rotation, growth and same-size writes during the read,
+                // as well as truncation after a successful final positioned read.
+                self.validate_batched()
             }
         }
-        // Detect rotation, growth and same-size writes during the read, as
-        // well as truncation after a successful final positioned read.
-        self.validate_source()
     }
 
     /// Read at most READ_CHUNK bytes. Only Kwil-owned immutable storage may be
@@ -266,5 +278,35 @@ mod tests {
                 assert_eq!(actual, raw, "{} payload window", encoding.name());
             }
         }
+    }
+
+    #[test]
+    fn positioned_read_batch_detects_truncation_and_explicit_check_invalidation() {
+        let fixture = Fixture::new();
+        let file = fixture.source(b"0123456789abcdef");
+        read_batch::with_checked_read_batch(|| {
+            let mut buf = [0u8; 4];
+            file.read_into(0, &mut buf).unwrap();
+            assert_eq!(&buf, b"0123");
+            file.read_into(4, &mut buf).unwrap();
+            assert_eq!(&buf, b"4567");
+            File::options().write(true).open(file.path()).unwrap().set_len(2).unwrap();
+            // Positioned EOF truncation must still fail immediately inside a batch.
+            assert!(matches!(file.read_into(8, &mut buf), Err(ReadError::Changed(FileState::Truncated))));
+            // Subsequent reads in the same batch stay invalidated even within the surviving prefix.
+            assert!(file.read_into(0, &mut buf[..1]).is_err());
+        });
+        assert!(matches!(file.read_into(0, &mut [0u8; 1]), Err(ReadError::Changed(FileState::Truncated))));
+
+        let fixture = Fixture::new();
+        let file = fixture.source(b"abcdef");
+        read_batch::with_checked_read_batch(|| {
+            let mut buf = [0u8; 3];
+            file.read_into(0, &mut buf).unwrap();
+            assert_eq!(&buf, b"abc");
+            std::fs::write(file.path(), b"abcdef-grown").unwrap();
+            assert!(matches!(file.check(), Ok(FileState::Grown { .. })));
+            assert!(file.read_into(0, &mut buf).is_err());
+        });
     }
 }

@@ -129,18 +129,21 @@ pub(super) struct Paint<'a> {
     pub damage: &'a Damage,
 }
 /// Fixed 00..0F header aligned to `hex::hex_column` and `hex::ASCII_COLUMN`.
-fn header_text() -> String {
-    let mut out = String::with_capacity(ASCII_COLUMN + 16);
-    out.push_str("Offset            ");
-    for byte in 0..16u8 {
-        if byte == 8 {
-            out.push(' ');
+fn header_text() -> &'static str {
+    static HEADER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HEADER.get_or_init(|| {
+        let mut out = String::with_capacity(ASCII_COLUMN + 16);
+        out.push_str("Offset            ");
+        for byte in 0..16u8 {
+            if byte == 8 {
+                out.push(' ');
+            }
+            use std::fmt::Write;
+            write!(out, "{byte:02X} ").expect("String write cannot fail");
         }
-        use std::fmt::Write;
-        write!(out, "{byte:02X} ").expect("String write cannot fail");
-    }
-    out.push_str(" | ASCII");
-    out
+        out.push_str(" | ASCII");
+        out
+    })
 }
 
 /// Apply the hex scroll copy to this body-local retained buffer, then paint
