@@ -898,7 +898,7 @@ pub(super) fn draw(
                 stride,
                 icon,
                 center,
-                s.icon,
+                s.icon * 3 / 2,
                 c.fg,
                 if hot { c.control_hover } else { c.control },
                 &s,
@@ -958,7 +958,16 @@ pub(super) fn draw(
             search: true,
             clear,
         };
-        let search_caret = desktop::text_field(pixels, stride, font, f.search, field, &c, &s);
+        let search_caret = desktop::text_field_with_clear_hover(
+            pixels,
+            stride,
+            font,
+            f.search,
+            field,
+            hover == Some(Target::ClearSearch),
+            &c,
+            &s,
+        );
         if clear {
             view.hits.push(desktop::field_clear(f.search, &s), Target::ClearSearch);
         }
@@ -979,7 +988,16 @@ pub(super) fn draw(
             search: true,
             clear,
         };
-        let search_caret = desktop::text_field(pixels, stride, font, f.search, field, &c, &s);
+        let search_caret = desktop::text_field_with_clear_hover(
+            pixels,
+            stride,
+            font,
+            f.search,
+            field,
+            hover == Some(Target::ClearSearch),
+            &c,
+            &s,
+        );
         if !hosted_open {
             view.hits.push(f.search, Target::Search);
         }
@@ -1316,7 +1334,7 @@ fn hosted_entry(
     desktop::label(pixels, stride, font, text, page.title(), c.fg);
     desktop::label(pixels, stride, font, Rect { y: text.y + s.text, ..text }, &page.summary(), c.muted);
     let chevron = (r.x as f32 + r.w as f32 - s.pad as f32 * 1.5, r.y as f32 + r.h as f32 / 2.0);
-    desktop::icon(pixels, stride, Icon::Forward, chevron, s.icon, c.muted, c.surface, s);
+    desktop::icon(pixels, stride, Icon::Forward, chevron, s.icon * 3 / 2, c.muted, c.surface, s);
     hits.push(r, Target::OpenHosted);
 }
 
@@ -1459,7 +1477,7 @@ fn scalar_row(
             };
             desktop::label(pixels, stride, font, label_clip, choice_label(value), c.fg);
             let center = ((control.x + control.w) as f32 - s.pad as f32, control.y as f32 + control.h as f32 / 2.0);
-            desktop::icon(pixels, stride, Icon::Down, center, s.icon * 3 / 4, c.muted, bg, s);
+            desktop::icon(pixels, stride, Icon::Down, center, s.icon, c.muted, bg, s);
             view.hits.push(control, target);
             None
         }
