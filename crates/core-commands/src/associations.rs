@@ -731,11 +731,17 @@ fn change_ini_list(
             values.push(entry.into());
         }
     }
-    let line = format!("{key}={};", values.join(";"));
-    if matches.is_empty() {
-        lines.insert(index, line);
+    if values.is_empty() && add.is_none() {
+        if !matches.is_empty() {
+            lines.remove(index);
+        }
     } else {
-        lines[index] = line;
+        let line = format!("{key}={};", values.join(";"));
+        if matches.is_empty() {
+            lines.insert(index, line);
+        } else {
+            lines[index] = line;
+        }
     }
     let length = lines
         .iter()
@@ -914,19 +920,34 @@ fn write_user_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> 
         options.mode(0o600);
     }
     let mut file = options.open(&temp)?;
-    let result = (|| {
+    let renamed = (|| {
         file.write_all(bytes)?;
-        if let Ok(m) = std::fs::metadata(path) {
-            file.set_permissions(m.permissions())?;
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if !m.file_type().is_symlink() && m.is_file() => {
+                file.set_permissions(m.permissions())?;
+            }
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "association path is not a regular file",
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
         file.sync_all()?;
         drop(file);
         std::fs::rename(&temp, path)
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temp);
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&temp);
+        return renamed;
     }
-    result
+    #[cfg(unix)]
+    {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -1402,5 +1423,13 @@ mod tests {
         assert!(after.contains("[Default Applications]\ntext/plain=other.desktop;"));
         assert!(rollback(&mut adapter, &mut receipt).is_empty());
         assert_eq!(adapter.read(&location).unwrap(), Some(original));
+    }
+
+    #[test]
+    fn removing_last_ini_entry_deletes_empty_key_line() {
+        let source = "[Removed Associations]\ntext/plain=kwil.desktop;\napplication/json=kwil.desktop;\n";
+        let updated = change_ini_list(source, "Removed Associations", "text/plain", "kwil.desktop", None).unwrap();
+        assert!(!updated.contains("text/plain="), "empty key line should be removed: {updated:?}");
+        assert!(updated.contains("application/json=kwil.desktop;"));
     }
 }
