@@ -13,4 +13,4 @@ sha2 = "0.11.1"
 self-replace = "1.5.0"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Registry"] }
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Registry"] }
