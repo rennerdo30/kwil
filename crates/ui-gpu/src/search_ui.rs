@@ -347,8 +347,9 @@ impl App {
             self.request_frame();
         }
     }
-    /// The wide-coverage face arrived: everything drawn with boxes repaints.
-    pub(super) fn fallback_installed(&mut self) {
+    /// The interface font arrived for a new monitor scale, or the face for
+    /// characters that were drawn as boxes: everything that uses it repaints.
+    pub(super) fn chrome_font_changed(&mut self) {
         self.chrome_dirty = true;
         self.menu_dirty = true;
         self.search_dirty |= self.search_panel.is_open();
@@ -2549,11 +2550,11 @@ pub(crate) mod host_dispatch_tests {
     fn boxes_in_the_results_repaint_when_the_wide_font_arrives() {
         let (mut app, _rx) = host("");
         app.search_dirty = false;
-        app.fallback_installed();
+        app.chrome_font_changed();
         assert!(!app.search_dirty, "nothing to repaint while the panel is closed");
         app.dispatch_search("search.findInFiles");
         app.search_dirty = false;
-        app.fallback_installed();
+        app.chrome_font_changed();
         assert!(app.search_dirty && app.chrome_dirty);
     }
 

@@ -5285,8 +5285,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Some(font) => self.ui_font = Some(*font),
                     None => return,
                 }
-                self.chrome_dirty = true;
-                self.menu_dirty = true;
+                self.chrome_font_changed();
                 Damage { status: true, ..Default::default() }
             }
             UserEvent::UiFallbackReady(id, face) => {
@@ -5311,7 +5310,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     dialog.gfx.window.request_redraw();
                 }
-                self.fallback_installed();
+                self.chrome_font_changed();
                 Damage { status: true, ..Default::default() }
             }
             UserEvent::DroppedFile(path) => {
