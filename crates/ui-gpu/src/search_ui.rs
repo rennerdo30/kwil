@@ -1137,6 +1137,7 @@ pub(crate) mod host_dispatch_tests {
                 menu_area: None,
                 menu_dirty: false,
                 hover: chrome::Hover::None,
+                tab_drag: None,
                 status_hits: Vec::new(),
                 compare_header: Default::default(),
                 window_title: String::new(),

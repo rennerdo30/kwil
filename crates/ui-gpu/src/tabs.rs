@@ -6,7 +6,56 @@ use super::*;
 use crate::canvas::Canvas;
 use chrome::{Hover, Metrics};
 use kwil_core_commands::settings::TabLayout;
-use kwil_view_model::{TabArea, TabGeometry};
+use kwil_view_model::{SessionDocumentId, TabArea, TabGeometry};
+
+/// A pressed tab. It becomes a drag only after the pointer left the threshold,
+/// so a click never reorders tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Drag {
+    pub document: SessionDocumentId,
+    origin: (usize, usize),
+    /// Where the tab would go: before the tab with this index of the strip.
+    pub drop: Option<usize>,
+}
+
+impl Drag {
+    pub fn new(document: SessionDocumentId, origin: (usize, usize)) -> Self {
+        Self { document, origin, drop: None }
+    }
+
+    /// Follows the pointer; true when the drop position changed.
+    pub fn follow(&mut self, pointer: (usize, usize), frame: &Frame, threshold: usize) -> bool {
+        let moved = pointer.0.abs_diff(self.origin.0).max(pointer.1.abs_diff(self.origin.1));
+        if self.drop.is_none() && moved < threshold {
+            return false;
+        }
+        let drop = Some(drop_at(frame, pointer));
+        std::mem::replace(&mut self.drop, drop) != drop
+    }
+}
+
+/// The gap between tabs nearest to the pointer, along the direction of the
+/// strip. A page arrow stands for the nearest place on its page.
+fn drop_at(frame: &Frame, (x, y): (usize, usize)) -> usize {
+    let g = &frame.geometry;
+    let end = g.first + g.slots.len();
+    if g.first > 0 && g.previous.contains(x, y) {
+        return g.first - 1;
+    }
+    if end < g.total && g.next.contains(x, y) {
+        return end + 1;
+    }
+    let passed = |area: TabArea| match frame.kind {
+        TabLayout::Horizontal => area.x + area.width / 2 <= x,
+        TabLayout::Vertical => area.y + area.height / 2 <= y,
+    };
+    g.first + g.slots.iter().filter(|slot| passed(slot.area)).count()
+}
+
+/// Index a tab at `from` ends up with when it is dropped into the gap `drop`.
+pub(super) fn landing(from: usize, drop: usize) -> usize {
+    if drop > from { drop - 1 } else { drop }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Frame {
@@ -20,6 +69,8 @@ pub(super) struct Frame {
     /// The + button; empty when there is no room for it.
     pub plus: TabArea,
     pub title: titlebar::State,
+    /// The dragged tab, once the drag has started.
+    pub drag: Option<Drag>,
 }
 
 impl Frame {
@@ -117,6 +168,7 @@ pub(super) fn frame(
         kind,
         plus,
         title,
+        drag: None,
     }
 }
 
@@ -202,7 +254,10 @@ pub(super) fn draw(
         } else {
             strip_bg
         };
-        let text_fg = if slot.active {
+        let dragged = frame.drag.is_some_and(|drag| drag.document == slot.document);
+        let text_fg = if dragged {
+            chrome::disabled_color(bg, if slot.active { active_fg } else { fg })
+        } else if slot.active {
             active_fg
         } else if hovered {
             fg
@@ -213,13 +268,13 @@ pub(super) fn draw(
             // A flat sheet that runs into the menu row below, under an accent
             // line; hovered tabs lift the same way without the line.
             Canvas::new(pixels, stride).fill(area, bg);
-            if slot.active {
+            if slot.active && !dragged {
                 Canvas::new(pixels, stride).fill(Rect { h: m.indicator.min(area.h), ..area }, accent);
             }
         } else if slot.active || hovered {
             let pill = side_pill(area, m);
             Canvas::new(pixels, stride).round_rect(pill, m.radius, bg);
-            if slot.active {
+            if slot.active && !dragged {
                 let h = area.h / 2;
                 let bar = Rect { x: pill.x, y: area.y + (area.h - h) / 2, w: m.indicator, h };
                 Canvas::new(pixels, stride).round_rect(bar, s.pill(m.indicator), accent);
@@ -266,6 +321,13 @@ pub(super) fn draw(
             icons::draw(pixels, stride, icons::Icon::Close, close_center, s.lg, text_fg);
         }
     }
+    // The accent marks where a dragged tab goes: a bar in a visible gap, or the
+    // arrow of the neighbouring page.
+    let gap = frame.drag.and_then(|drag| drag.drop);
+    let page = g.first..=g.first + g.slots.len();
+    if let Some(gap) = gap.filter(|gap| page.contains(gap)) {
+        Canvas::new(pixels, stride).fill(drop_marker(frame, gap, m), accent);
+    }
     for (area, enabled, left, hover) in
         [(g.previous, g.first > 0, true, Hover::Previous), (g.next, g.first + g.capacity < g.total, false, Hover::Next)]
     {
@@ -273,11 +335,18 @@ pub(super) fn draw(
             continue;
         }
         let r = rect(area);
-        if enabled && frame.hover == hover {
+        let target = gap.is_some_and(|gap| if left { gap < g.first } else { gap > *page.end() });
+        if enabled && (frame.hover == hover || target) {
             let color = chrome::hover_color(strip_bg, fg);
             Canvas::new(pixels, stride).round_rect(strip_pill(r, m), m.radius, color);
         }
-        let mark = if enabled { fg } else { chrome::disabled_color(strip_bg, fg) };
+        let mark = if target {
+            accent
+        } else if enabled {
+            fg
+        } else {
+            chrome::disabled_color(strip_bg, fg)
+        };
         icons::draw(
             pixels,
             stride,
@@ -295,6 +364,27 @@ pub(super) fn draw(
         }
         let x = if horizontal { r.x + r.w / 2 } else { r.x + m.md + s.sm };
         icons::draw(pixels, stride, icons::Icon::Plus, (x as f32, (r.y + r.h / 2) as f32), s.lg, fg);
+    }
+}
+
+/// Accent bar in the gap where the dragged tab would go, inside the strip.
+fn drop_marker(frame: &Frame, gap: usize, m: &Metrics) -> Rect {
+    let g = &frame.geometry;
+    let strip = rect(g.chrome);
+    let index = gap.saturating_sub(g.first);
+    let before = g.slots.get(index).map(|slot| rect(slot.area));
+    let last = g.slots.last().map_or(strip, |slot| rect(slot.area));
+    let width = m.indicator;
+    let start = |at: usize, low: usize, high: usize| at.saturating_sub(width / 2).clamp(low, high.max(low));
+    match frame.kind {
+        TabLayout::Horizontal => {
+            let x = start(before.map_or(last.x + last.w, |r| r.x), strip.x, (strip.x + strip.w).saturating_sub(width));
+            Rect { x, y: strip.y, w: width.min(strip.w), h: strip.h }
+        }
+        TabLayout::Vertical => {
+            let y = start(before.map_or(last.y + last.h, |r| r.y), strip.y, (strip.y + strip.h).saturating_sub(width));
+            Rect { x: strip.x, y, w: strip.w, h: width.min(strip.h) }
+        }
     }
 }
 
@@ -419,6 +509,93 @@ mod tests {
         let last = frame.geometry.slots.last().unwrap().area;
         assert_eq!(frame.plus.x, last.x + last.width, "+ follows the last tab");
         assert_eq!(hover(&frame, 500, 400), Hover::None, "the editor body is not a tab target");
+    }
+
+    #[test]
+    fn a_drag_needs_the_threshold_and_every_gap_of_both_strips_is_reachable() {
+        let mut workspace = Workspace::new(View::new(None)).unwrap();
+        for _ in 0..3 {
+            workspace.file_command("file.new").unwrap();
+        }
+        let ids = ids(&workspace);
+        for scale in [1.0, 1.5, 2.0] {
+            let m = Metrics::new(scale);
+            for kind in [TabLayout::Horizontal, TabLayout::Vertical] {
+                let size = (m.dip(1200.0), m.dip(700.0));
+                let mut frame = frame(&workspace, size, &m, 18, kind, None, Hover::None, Default::default());
+                let slots: Vec<_> = frame.geometry.slots.iter().map(|slot| slot.area).collect();
+                let press = (slots[1].x + 10, slots[1].y + 5);
+                let mut drag = Drag::new(ids[1], press);
+                assert!(!drag.follow((press.0 + m.xs - 1, press.1 + m.xs - 1), &frame, m.xs), "still a click");
+                assert_eq!(drag.drop, None);
+                assert!(drag.follow((press.0 + m.xs, press.1), &frame, m.xs), "{kind:?} at {scale} starts");
+                for (index, area) in slots.iter().enumerate() {
+                    // First quarter: the gap before this tab. Last quarter: after it.
+                    for (quarter, gap) in [(1, index), (3, index + 1)] {
+                        let at = match kind {
+                            TabLayout::Horizontal => (area.x + area.width * quarter / 4, area.y + 3),
+                            TabLayout::Vertical => (area.x + 3, area.y + area.height * quarter / 4),
+                        };
+                        drag.follow(at, &frame, m.xs);
+                        assert_eq!(drag.drop, Some(gap), "{kind:?} tab {index} quarter {quarter}");
+                        frame.drag = Some(drag);
+                        let marker = drop_marker(&frame, gap, &m);
+                        let strip = rect(frame.geometry.chrome);
+                        assert!(marker.x >= strip.x && marker.x + marker.w <= strip.x + strip.w);
+                        assert!(marker.y >= strip.y && marker.y + marker.h <= strip.y + strip.h);
+                    }
+                }
+                // Back at the start it stays a drag and can still be dropped in place.
+                drag.follow(press, &frame, m.xs);
+                assert!(drag.drop.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_arrow_takes_a_dragged_tab_to_the_neighbouring_page() {
+        let mut workspace = Workspace::new(View::new(None)).unwrap();
+        for _ in 0..19 {
+            workspace.file_command("file.new").unwrap();
+        }
+        let ids = ids(&workspace);
+        let m = Metrics::new(1.0);
+        for kind in [TabLayout::Horizontal, TabLayout::Vertical] {
+            workspace.activate(ids[10]);
+            let shown = |workspace: &Workspace| {
+                frame(workspace, (600, 320), &m, 18, kind, None, Hover::None, Default::default())
+            };
+            let before = shown(&workspace);
+            let g = &before.geometry;
+            let page = g.first..g.first + g.slots.len();
+            assert!(page.start > 0 && page.end < ids.len() && page.contains(&10), "{kind:?} shows a middle page");
+            for (arrow, next) in [(g.previous, false), (g.next, true)] {
+                let mut drag = Drag::new(ids[10], (0, 0));
+                drag.follow((arrow.x + arrow.width / 2, arrow.y + arrow.height / 2), &before, m.xs);
+                let to = landing(10, drag.drop.unwrap());
+                assert_eq!(to, if next { page.end } else { page.start - 1 }, "{kind:?}");
+                let geometry = before.geometry.clone();
+                workspace.tab_action(kwil_view_model::TabAction::Move(ids[10], to), &geometry).unwrap();
+                let after = shown(&workspace);
+                assert!(after.geometry.slots.iter().any(|slot| slot.active), "the moved tab stays visible");
+                workspace.tab_action(kwil_view_model::TabAction::Move(ids[10], 10), &geometry).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_dropped_tab_lands_in_the_marked_gap() {
+        let order = |from: usize, drop: usize| {
+            let mut tabs = vec!['a', 'b', 'c', 'd'];
+            let tab = tabs.remove(from);
+            tabs.insert(landing(from, drop), tab);
+            tabs.into_iter().collect::<String>()
+        };
+        assert_eq!(order(0, 2), "bacd", "between b and c");
+        assert_eq!(order(0, 4), "bcda");
+        assert_eq!(order(3, 0), "dabc");
+        assert_eq!(order(2, 1), "acbd");
+        assert_eq!((order(1, 1), order(1, 2)), ("abcd".into(), "abcd".into()), "both own edges change nothing");
     }
 
     #[test]
