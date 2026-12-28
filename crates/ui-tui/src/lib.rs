@@ -2117,8 +2117,8 @@ fn accept_language(
         if host.apply_picker(view, &current.ticket, row.choice) {
             prepare_highlighting_for_draw(host, view);
         }
-        let label = host.language_status(view).label();
-        view.set_notice(format!("File type: {label}"));
+        let label = host.language_status(view).display_name();
+        view.set_notice(format!("Language: {label}"));
     } else {
         view.set_notice("Language highlighting is unavailable".into());
     }
@@ -2204,7 +2204,7 @@ fn draw_language_status(
     if bounds.height == 0 {
         return;
     }
-    let text = format!(" {} ", host.language_status(view).label());
+    let text = format!(" {} ", host.language_status(view).display_name());
     let width = (text.len() as u16).min(bounds.width);
     frame.render_widget(
         Paragraph::new(text).style(

@@ -31,22 +31,19 @@ pub(super) const MENUS: &[Menu] = &[
         entries: &[
             Item("&New File", "file.new"),
             Item("&Open File\u{2026}", "file.open"),
-            Item("Open as &Hex\u{2026}", "file.openHex"),
+            Item("Open &Folder\u{2026}", "file.openFolder"),
             Item("Open &Recent\u{2026}", "file.recent"),
             Item("Reopen Close&d Tab", "file.reopenClosed"),
             Separator,
             Item("&Save", "file.save"),
             Item("Save &As\u{2026}", "file.saveAs"),
-            Item("Save &Uncompressed As\u{2026}", "file.saveUncompressedAs"),
             Item("Save A&ll", "file.saveAll"),
-            Item("Change File T&ype\u{2026}", "file.setType"),
+            Item("Reload from Dis&k", "file.reload"),
             Separator,
             Item("&Close Tab", "file.close"),
             Item("Clos&e All Tabs", "file.closeAll"),
             Separator,
             Item("Se&ttings", "view.settings"),
-            Item("Open Settings F&ile", "view.settingsFile"),
-            Separator,
             Item("E&xit", "file.quit"),
         ],
     },
@@ -59,24 +56,12 @@ pub(super) const MENUS: &[Menu] = &[
             Item("Cu&t", "edit.cut"),
             Item("&Copy", "edit.copy"),
             Item("&Paste", "edit.paste"),
-            Separator,
-            Item("Toggle Line Co&mment", "edit.toggleComment"),
-            Item("&Duplicate Line", "edit.duplicateLine"),
-            Item("Mo&ve Line Up", "edit.moveLineUp"),
-            Item("Move Line Do&wn", "edit.moveLineDown"),
-            Item("De&lete Line", "edit.deleteLine"),
-            Separator,
-            Item("&Indent", "edit.indent"),
-            Item("&Outdent", "edit.outdent"),
-            Item("Trim Trailing W&hitespace", "edit.trimTrailingWhitespace"),
-        ],
-    },
-    Menu {
-        title: "&Selection",
-        entries: &[
             Item("Select &All", "edit.selectAll"),
-            Item("Select &Line", "edit.selectLine"),
-            Item("Select &Word", "edit.selectWord"),
+            Separator,
+            Item("&Duplicate Line", "edit.duplicateLine"),
+            Item("De&lete Line", "edit.deleteLine"),
+            Item("&Move Line Up", "edit.moveLineUp"),
+            Item("Move Line Do&wn", "edit.moveLineDown"),
             Separator,
             Item("Add &Next Occurrence", "edit.selectNextMatch"),
             Item("Add Cursor A&bove", "edit.addCursorAbove"),
@@ -84,31 +69,70 @@ pub(super) const MENUS: &[Menu] = &[
         ],
     },
     Menu {
+        title: "&Search",
+        entries: &[
+            Item("&Find\u{2026}", "search.find"),
+            Item("Find &Next", "search.findNext"),
+            Item("Find &Previous", "search.findPrevious"),
+            Item("&Replace\u{2026}", "search.replace"),
+            Separator,
+            Item("Find &in Files\u{2026}", "search.findInFiles"),
+            Item("R&eplace in Files\u{2026}", "search.replaceInFiles"),
+            Separator,
+            Item("Go to Fi&le\u{2026}", "view.fileFinder"),
+            Item("&Go to Line\u{2026}", "navigation.goToLine"),
+            Item("Go to Matching &Bracket", "navigation.matchBracket"),
+        ],
+    },
+    Menu {
         title: "&View",
         entries: &[
             Item("&Command Palette\u{2026}", "view.commandPalette"),
+            Separator,
+            Item("&Word Wrap", "view.toggleWordWrap"),
+            Item("Show White&space", "view.toggleWhitespace"),
             Separator,
             Item("Zoom &In", "view.zoomIn"),
             Item("Zoom &Out", "view.zoomOut"),
             Item("&Reset Zoom", "view.zoomReset"),
             Separator,
-            Item("&Log Filters", "view.logFilters"),
-            Item("Toggle &Hex View", "view.toggleHex"),
             Item("Markdown &Text", "view.markdownText"),
             Item("Markdown &Preview", "view.markdownPreview"),
-            Item("Markdown &Split", "view.markdownSplit"),
+            Item("Markdown Sp&lit", "view.markdownSplit"),
+            Separator,
+            Item("&Hex View", "view.toggleHex"),
+            Item("Them&e\u{2026}", "theme.select"),
         ],
     },
     Menu {
-        title: "Sea&rch",
+        title: "F&ormat",
         entries: &[
-            Item("&Find\u{2026}", "search.find"),
-            Item("&Replace\u{2026}", "search.replace"),
-            Item("Replace &All", "search.replaceAll"),
+            Item("Toggle Line Co&mment", "edit.toggleComment"),
+            Item("&Indent", "edit.indent"),
+            Item("&Outdent", "edit.outdent"),
             Separator,
-            Item("Go to &Line\u{2026}", "navigation.goToLine"),
-            Item("&Go to File\u{2026}", "view.fileFinder"),
-            Item("Go to Matching &Bracket", "navigation.matchBracket"),
+            Item("&Format Document", "edit.formatDocument"),
+            Item("Format &Selection", "edit.formatSelection"),
+            Item("Trim Trailing &Whitespace", "edit.trimTrailingWhitespace"),
+            Separator,
+            Item("&Language\u{2026}", "file.setType"),
+            Item("&Encoding\u{2026}", "file.setEncoding"),
+            Item("Line E&ndings\u{2026}", "file.setLineEnding"),
+        ],
+    },
+    Menu {
+        title: "&Tools",
+        entries: &[
+            Item("&Compare Files\u{2026}", "compare.files"),
+            Item("Compare with &Saved", "compare.saved"),
+            Separator,
+            Item("&Follow Log", "log.toggleFollow"),
+            Item("Filter &Log\u{2026}", "log.filter"),
+            Separator,
+            Item("Open as &Hex\u{2026}", "file.openHex"),
+            Item("Save &Uncompressed As\u{2026}", "file.saveUncompressedAs"),
+            Separator,
+            Item("Open Settings F&ile", "view.settingsFile"),
         ],
     },
     Menu {
@@ -168,20 +192,36 @@ pub(super) struct Available {
     pub zoom_in: bool,
     pub zoom_out: bool,
     pub zoom_reset: bool,
+    /// The active tab has a file on disk.
+    pub path: bool,
+    /// The active tab was read from a compressed file.
+    pub compressed: bool,
+    pub wrap: bool,
+    pub whitespace: bool,
+    pub hex: bool,
+    pub following: bool,
+    pub undo: bool,
+    pub redo: bool,
+    pub markdown_mode: Option<markdown_ui::Mode>,
 }
 
 pub(super) fn enabled(available: &Available, command: &str) -> bool {
     match command {
-        "view.logFilters" => available.log,
+        "view.logFilters" | "log.toggleFollow" | "log.filter" => available.log,
         "view.toggleMarkdown" | "view.markdownText" | "view.markdownPreview" | "view.markdownSplit" => {
             available.markdown
         }
-        "search.find" | "search.replace" | "search.replaceAll" => available.search,
-        "edit.cut" | "edit.copy" => available.editor && available.selection,
+        command if command.starts_with("search.") => available.search,
+        "edit.undo" => available.editor && available.undo,
+        "edit.redo" => available.editor && available.redo,
+        "edit.cut" | "edit.copy" | "edit.formatSelection" => available.editor && available.selection,
+        "file.reload" | "compare.saved" => available.editor && available.path,
+        "file.saveUncompressedAs" => available.editor && available.compressed,
+        "compare.files" | "file.setType" | "file.setEncoding" | "file.setLineEnding" => available.editor,
         "file.recent" => available.recent,
         "file.reopenClosed" => available.closed,
         "file.saveAll" => available.dirty,
-        "view.settings" | "view.settingsFile" => available.settings,
+        "view.settings" | "view.settingsFile" | "view.toggleWordWrap" | "view.toggleWhitespace" => available.settings,
         "navigation.goToLine" => true,
         "view.commandPalette" | "view.fileFinder" | "theme.select" => available.palette,
         "view.zoomIn" => available.zoom_in,
@@ -190,6 +230,27 @@ pub(super) fn enabled(available: &Available, command: &str) -> bool {
         command if command.starts_with("edit.") || command.starts_with("navigation.") => available.editor,
         _ => true,
     }
+}
+
+/// On/off state of an item that toggles something; None for plain actions.
+pub(super) fn checked(available: &Available, command: &str) -> Option<bool> {
+    let mode = |mode| available.markdown && available.markdown_mode == Some(mode);
+    Some(match command {
+        "view.toggleWordWrap" => available.wrap,
+        "view.toggleWhitespace" => available.whitespace,
+        "view.toggleHex" => available.hex,
+        "view.markdownText" => mode(markdown_ui::Mode::Text),
+        "view.markdownPreview" => mode(markdown_ui::Mode::Preview),
+        "view.markdownSplit" => mode(markdown_ui::Mode::Split),
+        "log.toggleFollow" => available.following,
+        _ => return None,
+    })
+}
+
+/// Room for the check marks, reserved for every row of a menu that has one.
+fn check_width(menu: usize, m: &Metrics) -> usize {
+    let toggles = |entry: &Entry| matches!(entry, Item(_, id) if checked(&Available::default(), id).is_some());
+    if MENUS[menu].entries.iter().any(toggles) { m.dip(tok::XL) } else { 0 }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -384,7 +445,7 @@ pub(super) struct MenuBar {
     pub reveal: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Tool {
     pub rect: Rect,
     pub icon: icons::Icon,
@@ -650,7 +711,7 @@ pub(super) fn dropdown(
         }
     }
     let keys = if key_w > 0 { m.xxl + key_w } else { 0 };
-    let content = m.md + label_w + keys + m.md;
+    let content = m.md + check_width(menu, m) + label_w + keys + m.md;
     let width = (content + 2 * m.xs).max(m.menu_min).min(window.0);
     let x = title.x.min(window.0.saturating_sub(width));
     layout_rows(menu, (x, title.y + title.height), width, window.1, m, scroll)
@@ -816,7 +877,12 @@ pub(super) fn draw_dropdown(
         let color = if usable { c.fg } else { c.disabled };
         let baseline = font.baseline(row.y, row.h);
         let name = text(label);
-        let x = row.x + m.md;
+        let check = check_width(menu, m);
+        if checked(available, command) == Some(true) {
+            let center = ((row.x + m.md + check / 3) as f32, (row.y + row.h / 2) as f32);
+            icons::draw(pixels, stride, icons::Icon::Check, center, m.dip(tok::LG), color);
+        }
+        let x = row.x + m.md + check;
         font.draw(pixels, stride, inner, x, baseline, &name, color);
         if keyboard || bar.cues {
             underline(pixels, stride, font, inner, x, baseline, label, color, m);
@@ -872,6 +938,15 @@ impl App {
             zoom_in: self.zoom.would_change("view.zoomIn"),
             zoom_out: self.zoom.would_change("view.zoomOut"),
             zoom_reset: self.zoom.would_change("view.zoomReset"),
+            path: self.view.tab_path(self.view.active_id()).is_some(),
+            compressed: editor.is_some_and(|editor| editor.document().compression.badge().is_some()),
+            wrap: self.settings.editor.word_wrap,
+            whitespace: self.settings.editor.show_whitespace,
+            hex: self.view.hex_active(),
+            following: self.logs.is_following(),
+            undo: editor.is_some_and(|editor| editor.document().buffer().can_undo()),
+            redo: editor.is_some_and(|editor| editor.document().buffer().can_redo()),
+            markdown_mode: Some(self.markdown_mode()),
         }
     }
 
@@ -1241,13 +1316,14 @@ mod tests {
             }
         }
         let names: Vec<_> = MENUS.iter().map(|menu| text(menu.title)).collect();
-        assert_eq!(names, ["File", "Edit", "Selection", "View", "Search", "Help"]);
+        assert_eq!(names, ["File", "Edit", "Search", "View", "Format", "Tools", "Help"]);
     }
 
     #[test]
     fn keyboard_navigation_skips_separators_and_disabled_items_and_activates_with_enter() {
         // Edit: Undo, Redo, |, Cut, Copy, Paste ... with no selection.
-        let available = Available { editor: true, palette: true, settings: true, ..Default::default() };
+        let available =
+            Available { editor: true, palette: true, settings: true, undo: true, redo: true, ..Default::default() };
         let usable = |command: &str| enabled(&available, command);
         let edit = title_for('e').unwrap();
         let open = State::open(edit, &usable);
@@ -1416,15 +1492,95 @@ mod tests {
     }
 
     #[test]
-    fn no_item_runs_a_command_this_build_does_not_host() {
-        // Theme switching is not hosted; Find follows the fixed worker gate.
+    fn search_items_wait_for_the_search_worker() {
+        let available = Available { editor: true, palette: true, ..Default::default() };
         for entry in MENUS.iter().flat_map(|menu| menu.entries) {
-            if let Item(label, command) = entry {
-                assert!(!command.starts_with("theme."), "{label}");
-                if command.starts_with("search.") {
-                    assert!(!enabled(&Available { editor: true, palette: true, ..Default::default() }, command));
-                }
+            if let Item(label, command) = entry
+                && command.starts_with("search.")
+            {
+                assert!(!enabled(&available, command), "{label}");
+                assert!(enabled(&Available { search: true, ..available }, command), "{label}");
             }
+        }
+    }
+
+    /// The menu bar is where people look first; a feature that is missing here
+    /// does not exist for them.
+    #[test]
+    fn everyday_features_are_in_the_menu_bar_once() {
+        let listed: Vec<&str> = MENUS
+            .iter()
+            .filter(|menu| menu.title != "&Help")
+            .flat_map(|menu| menu.entries)
+            .filter_map(|entry| match entry {
+                Item(_, command) => Some(*command),
+                Separator => None,
+            })
+            .collect();
+        for command in [
+            "file.openFolder",
+            "file.reload",
+            "search.findNext",
+            "search.findPrevious",
+            "search.findInFiles",
+            "search.replaceInFiles",
+            "view.toggleWordWrap",
+            "view.toggleWhitespace",
+            "theme.select",
+            "edit.formatDocument",
+            "file.setType",
+            "file.setEncoding",
+            "file.setLineEnding",
+            "compare.files",
+            "compare.saved",
+            "log.toggleFollow",
+            "log.filter",
+        ] {
+            assert_eq!(listed.iter().filter(|id| **id == command).count(), 1, "{command}");
+        }
+    }
+
+    #[test]
+    fn toggles_show_their_state_and_actions_never_do() {
+        let on = Available { wrap: true, markdown: true, ..Default::default() };
+        assert_eq!(checked(&on, "view.toggleWordWrap"), Some(true));
+        assert_eq!(checked(&on, "view.toggleWhitespace"), Some(false));
+        assert_eq!(checked(&on, "file.save"), None);
+        let split = Available { markdown_mode: Some(markdown_ui::Mode::Split), ..on };
+        assert_eq!(checked(&split, "view.markdownSplit"), Some(true));
+        assert_eq!(checked(&split, "view.markdownText"), Some(false));
+        let other = Available { markdown: false, ..split };
+        assert_eq!(checked(&other, "view.markdownSplit"), Some(false), "no mode is on outside Markdown files");
+        let m = Metrics::new(1.0);
+        assert!(check_width(title_for('v').unwrap(), &m) > 0);
+        assert_eq!(check_width(title_for('f').unwrap(), &m), 0, "menus without toggles stay flush left");
+    }
+
+    #[test]
+    fn undo_and_redo_follow_the_document_history() {
+        let (mut app, _events) = crate::search_ui::host_dispatch_tests::host("");
+        let state = |app: &App| {
+            let available = app.menu_available();
+            (enabled(&available, "edit.undo"), enabled(&available, "edit.redo"))
+        };
+        assert_eq!(state(&app), (false, false), "an untouched document has nothing to undo");
+        app.edit(input::Action::Text("text".into()));
+        assert_eq!(state(&app), (true, false));
+        app.edit(input::Action::Command("edit.undo"));
+        assert_eq!(state(&app), (false, true));
+        app.edit(input::Action::Command("edit.redo"));
+        assert_eq!(state(&app), (true, false));
+    }
+
+    #[test]
+    fn items_that_need_a_file_or_a_selection_wait_for_one() {
+        let editor = Available { editor: true, ..Default::default() };
+        assert!(!enabled(&editor, "compare.saved") && !enabled(&editor, "file.reload"));
+        assert!(!enabled(&editor, "edit.formatSelection") && enabled(&editor, "edit.formatDocument"));
+        assert!(!enabled(&editor, "file.saveUncompressedAs"));
+        let saved = Available { path: true, selection: true, compressed: true, ..editor };
+        for command in ["compare.saved", "file.reload", "edit.formatSelection", "file.saveUncompressedAs"] {
+            assert!(enabled(&saved, command), "{command}");
         }
     }
 
@@ -1432,6 +1588,9 @@ mod tests {
     fn availability_reflects_real_gui_capabilities() {
         let none = Available::default();
         assert!(!enabled(&none, "edit.undo"), "editing commands need an editor");
+        let clean = Available { editor: true, ..none };
+        assert!(!enabled(&clean, "edit.undo") && !enabled(&clean, "edit.redo"), "nothing to undo yet");
+        assert!(enabled(&Available { undo: true, ..clean }, "edit.undo"));
         assert!(!enabled(&none, "view.commandPalette"), "palette commands wait for the palette worker");
         assert!(!enabled(&none, "search.find"), "find is disabled until the GUI hosts the search card");
         assert!(enabled(&none, "navigation.goToLine"), "line mode does not need catalogue readiness");

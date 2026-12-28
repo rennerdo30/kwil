@@ -157,6 +157,16 @@ impl Engine {
         }
     }
 
+    /// Whether a document of this language and length is parsed as a whole.
+    /// Larger documents and languages without a grammar use the lexer on a
+    /// window; a window alone is not enough for a grammar, because a line such
+    /// as `fn main() {` is an error without the lines after it.
+    pub fn parses_document(&self, language: Language, len: usize) -> bool {
+        !matches!(language, Language::PlainText | Language::Generic | Language::Log)
+            && len <= self.config.parse_limit
+            && len < u32::MAX as usize
+    }
+
     /// A caller-admitted window with an explicit context allowance. Unlike the
     /// document parser, this path never reads outside `queried`, including for
     /// predicates or edit coordinates. Grammar queries parse a local fragment
@@ -267,10 +277,18 @@ impl Engine {
             true,
             cancelled,
         );
-        if result.is_err() {
+        // A cancelled query leaves a finished tree of this revision intact.
+        // Parsing a large document again for every scroll would take seconds.
+        let keeps_tree = matches!(result, Err(Error::Cancelled)) && self.holds_document(revision);
+        if result.is_err() && !keeps_tree {
             self.reset_document();
         }
         result
+    }
+
+    /// Whether the tree of exactly this revision is complete and reusable.
+    pub fn holds_document(&self, revision: u64) -> bool {
+        self.tree.is_some() && self.revision == Some(revision)
     }
 
     #[expect(clippy::too_many_arguments, reason = "Worker-owned borrowed request")]
@@ -304,10 +322,7 @@ impl Engine {
         let mut incremental = false;
         let mut mode = Mode::Lexical;
         // Tree-sitter offsets are u32. Huge sources never enter its parser.
-        let parse = allow_parse
-            && !matches!(language, Language::PlainText | Language::Generic | Language::Log)
-            && source.len() <= self.config.parse_limit
-            && source.len() < u32::MAX as usize;
+        let parse = allow_parse && self.parses_document(language, source.len());
         if parse && self.language != Some(language) {
             self.reset_document();
             self.language = None;
@@ -651,6 +666,32 @@ mod transaction_tests {
             fresh.tree.as_ref().unwrap().root_node().to_sexp()
         );
         assert_eq!(result.spans, vec![Span { range: 0..after.len(), class: Class::Comment }]);
+    }
+
+    #[test]
+    fn a_cancelled_query_keeps_the_finished_tree_and_a_cancelled_parse_does_not() {
+        let source = b"fn main() { let n = 1; }\n".repeat(200);
+        let mut engine = Engine::new(Config::default()).unwrap();
+        let run = |engine: &mut Engine, revision, cancelled: &dyn Fn() -> bool| {
+            engine.highlight(&source, Language::Rust, revision, None, None, 0..source.len(), cancelled)
+        };
+        let expected = run(&mut engine, 1, &|| false).unwrap().spans;
+        let polls = std::cell::Cell::new(0);
+        let in_query = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 2
+        };
+        assert!(matches!(run(&mut engine, 1, &in_query), Err(Error::Cancelled)));
+        assert!(engine.holds_document(1), "the next window needs no new parse");
+        assert!(
+            engine.stage_edits(Language::Rust, 1, 2, |_| Ok(())).unwrap(),
+            "and the next edit is still incremental"
+        );
+        let again = run(&mut engine, 2, &|| false).unwrap();
+        assert!(again.incremental);
+        assert_eq!(again.spans, expected);
+        assert!(matches!(run(&mut engine, 3, &|| true), Err(Error::Cancelled)));
+        assert!(!engine.holds_document(3), "an unparsed revision is never reported as finished");
     }
 
     #[test]

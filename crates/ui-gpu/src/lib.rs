@@ -889,6 +889,8 @@ struct App {
     settings_panel: Option<kwil_view_model::settings_session::SettingsSession>,
     settings_epoch: u64,
     settings_file_pending: bool,
+    /// A command changed a setting and its save has not been confirmed yet.
+    settings_toggle_pending: bool,
     settings_view: settings_ui::View,
     palette_view: palette_view::View,
     prompt_view: prompt_ui::View,
@@ -1109,6 +1111,7 @@ pub fn run_workspace_with_external_open(
                 settings_panel: None,
                 settings_epoch: 0,
                 settings_file_pending: false,
+                settings_toggle_pending: false,
                 settings_view: Default::default(),
                 palette_view: Default::default(),
                 prompt_view: Default::default(),
@@ -2290,6 +2293,7 @@ impl App {
                 return;
             }
             self.open_context();
+            self.context_select_first();
             return;
         }
         if self.context_key(ev) {
@@ -2814,7 +2818,7 @@ impl App {
         let frame = self.tab_frame();
         let lay = frame.layout;
         let geometry = frame.geometry.clone();
-        let chrome_changed = self.chrome_dirty || self.chrome_frame.as_ref() != Some(&frame);
+        let mut chrome_changed = self.chrome_dirty || self.chrome_frame.as_ref() != Some(&frame);
         self.chrome_frame = Some(frame);
         self.chrome_dirty = false;
         self.menu.titles = menu::title_areas(lay.menu, &self.ui, self.ui_font.as_mut());
@@ -2835,6 +2839,7 @@ impl App {
             self.menu.scroll = dropdown.scroll;
         }
         let available = self.menu_available();
+        let painted_tools = std::mem::take(&mut self.menu.toolbar);
         self.menu.toolbar = menu::toolbar(lay.menu, &self.menu.titles, &self.ui, &available);
         if self.view.editor().is_some_and(|editor| editor.is_markdown())
             || self.markdown_mode() != markdown_ui::Mode::Text
@@ -2842,6 +2847,8 @@ impl App {
             let mode = self.markdown_mode();
             menu::markdown_tools(&mut self.menu.toolbar, lay.menu, &self.menu.titles, &self.ui, mode);
         }
+        // An edit or undo can enable a button without touching the tabs.
+        chrome_changed |= painted_tools != self.menu.toolbar;
         self.menu.toolbar_surface = Some((self.size.0, self.size.1, self.ui.scale.to_bits()));
         if let Some(native) = self.gfx.as_mut().and_then(|gfx| gfx.native.as_mut()) {
             native.toolbar_tooltips(&self.menu.toolbar, &self.menu.labels);
@@ -2852,7 +2859,7 @@ impl App {
         let (notice, mut segments) = if hex_active {
             (
                 self.hex_status(),
-                vec![chrome::Segment { text: "Physical bytes".into(), command: Some("view.toggleHex"), warn: false }],
+                vec![chrome::Segment { text: "Hex".into(), command: Some("view.toggleHex"), warn: false }],
             )
         } else if self.wrap_owns_text() || self.view.wrap_input_blocked() {
             self.wrap_status()
@@ -3456,7 +3463,8 @@ impl App {
             if let Some(area) = language_ui::draw(&mut self.language_picker, pixels, (w, h), anchor, font, &self.ui) {
                 damage.push(area);
             }
-            self.context_area = context_menu::draw(&mut self.context, pixels, (w, h), font, &self.ui, theme);
+            let labels = &self.menu.labels;
+            self.context_area = context_menu::draw(&mut self.context, labels, pixels, (w, h), font, &self.ui, theme);
             if let Some(area) = self.context_area {
                 damage.push(area);
             }
@@ -4999,6 +5007,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.settings_open() {
                     self.palette_redraw();
                 }
+                self.setting_toggle_saved();
                 if theme_error {
                     self.view.set_notice(self.themes.status.clone());
                     self.theme_redraw();

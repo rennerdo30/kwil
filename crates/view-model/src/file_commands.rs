@@ -66,10 +66,10 @@ impl FilePromptKind {
     }
     pub fn choices(self) -> &'static [&'static str] {
         match self {
-            Self::Encoding => &["Reopen with encoding (clean document)", "Save with encoding (next save)"],
+            Self::Encoding => &["Read the file again with another encoding", "Save the file with another encoding"],
             Self::ReopenEncoding | Self::SaveEncoding => ENCODINGS,
-            Self::LineEnding => &["LF", "CRLF", "CR"],
-            Self::Reload => &["Reload from Disk (discard local edits)"],
+            Self::LineEnding => &["LF (Linux, macOS)", "CRLF (Windows)", "CR (old Mac files)"],
+            Self::Reload => &["Reload from disk (discard my changes)"],
             Self::SaveConflict => &["Overwrite the file with my version", "Reload from disk (discard my changes)"],
             _ => &[],
         }
@@ -459,6 +459,7 @@ mod tests {
             Encoding::for_label(label).unwrap();
         }
         assert!(ENCODINGS.iter().any(|label| label.eq_ignore_ascii_case("ISO-2022-JP")));
-        assert_eq!(FilePromptKind::LineEnding.choices(), &["LF", "CRLF", "CR"]);
+        let endings = FilePromptKind::LineEnding.choices();
+        assert!(endings[0].starts_with("LF ") && endings[1].starts_with("CRLF ") && endings[2].starts_with("CR "));
     }
 }
