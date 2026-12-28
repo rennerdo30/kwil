@@ -708,6 +708,31 @@ mod input_dispatch_tests {
     }
 
     #[test]
+    fn matching_bracket_search_passes_empty_lines_in_both_directions() {
+        let mut view = View::new(None);
+        view.set_rows(8);
+        let text = "\nfn f() {\n\n    g();\n\n}\n";
+        let damage = view.editor_mut().unwrap().insert_text(text, std::time::Duration::ZERO).unwrap();
+        view.refresh_after_edit(damage);
+        let mut pair = |offset: usize| {
+            let caret = vec![kwil_view_model::Cursor::caret(offset as u64)];
+            let damage = view.editor_mut().unwrap().set_cursors(caret, 0).unwrap();
+            view.refresh_after_cursor(damage);
+            find_matching_bracket(&view, view.editor().unwrap(), 4)
+        };
+        let close = text.find('}').unwrap();
+        assert_eq!(pair(close), Some([(5, 0), (1, 7)]));
+        assert_eq!(pair(close + 1), Some([(5, 0), (1, 7)]));
+        assert_eq!(pair(text.find('{').unwrap()), Some([(1, 7), (5, 0)]));
+        // An unmatched bracket walks past the empty first line and ends there.
+        let damage = view.editor_mut().unwrap().set_cursors(vec![kwil_view_model::Cursor::caret(0)], 0).unwrap();
+        view.refresh_after_cursor(damage);
+        let damage = view.editor_mut().unwrap().insert_text("\n)", std::time::Duration::ZERO).unwrap();
+        view.refresh_after_edit(damage);
+        assert_eq!(find_matching_bracket(&view, view.editor().unwrap(), 4), None);
+    }
+
+    #[test]
     fn highlight_renders_behind_glyphs_keeping_crisp_foreground_contrast() {
         let Some(mut font) = Font::load(14.0) else { return };
         let mut view = View::new(None);
@@ -993,6 +1018,7 @@ struct App {
     menu_area: Option<Rect>,
     menu_dirty: bool,
     hover: chrome::Hover,
+    tab_drag: Option<tabs::Drag>,
     /// Clickable status fields as drawn: area, segment index, command.
     status_hits: Vec<(Rect, usize, &'static str)>,
     /// Header above the compare panes; painted only when its content changes.
@@ -1215,6 +1241,7 @@ pub fn run_workspace_with_external_open(
                 menu_area: None,
                 menu_dirty: false,
                 hover: chrome::Hover::None,
+                tab_drag: None,
                 status_hits: Vec::new(),
                 compare_header: compare_ui::Header::default(),
                 window_title: String::new(),
@@ -1724,6 +1751,7 @@ impl App {
             title,
         );
         frame.layout = self.layout();
+        frame.drag = self.tab_drag.filter(|drag| drag.drop.is_some());
         let body = self.body_area();
         frame.geometry.body = body;
         frame.geometry.text = kwil_view_model::TabArea {
@@ -1814,6 +1842,9 @@ impl App {
         }
         if self.search_view.dock.drag.is_some() {
             return CursorIcon::NsResize;
+        }
+        if self.tab_drag.is_some_and(|drag| drag.drop.is_some()) {
+            return CursorIcon::Grabbing;
         }
         if self.context.is_open() {
             return if self.context.interactive_at(pointer) { CursorIcon::Pointer } else { CursorIcon::Default };
@@ -3971,9 +4002,9 @@ fn find_matching_bracket(view: &View, editor: &kwil_view_model::Editor, tab_size
     } else {
         'outer: for r in (0..=rel_row).rev() {
             let Some(bytes) = view.line(r) else { break };
-            let to = if r == rel_row { start_byte } else { bytes.len().saturating_sub(1) };
-            for i in (0..=to.min(bytes.len().saturating_sub(1))).rev() {
-                let b = bytes[i];
+            // An empty line has no last byte: count bytes, not an inclusive index.
+            let count = if r == rel_row { start_byte + 1 } else { bytes.len() };
+            for (i, &b) in bytes.iter().enumerate().take(count).rev() {
                 scanned += 1;
                 if scanned > MAX_SCAN_BYTES {
                     break 'outer;
@@ -5370,6 +5401,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             return;
         }
+        if self.tab_drag.is_some() && self.tab_drag_event(&ev) {
+            return;
+        }
         #[cfg(target_os = "macos")]
         if self.title_event(_id, &ev) {
             return;
@@ -5682,6 +5716,9 @@ impl ApplicationHandler<UserEvent> for App {
                     let frame = self.tab_frame();
                     if let Some(action) = frame.geometry.hit(self.pointer.0, self.pointer.1) {
                         self.click_count.clear();
+                        if let kwil_view_model::TabAction::Activate(document) = action {
+                            self.tab_drag = Some(tabs::Drag::new(document, self.pointer));
+                        }
                         let ids = tabs::ids(&self.view);
                         if let Some(action) = chrome::resolve_page(&frame.geometry, action, &ids)
                             && let Err(error) = self.view.tab_action(action, &frame.geometry)
@@ -6145,6 +6182,62 @@ impl App {
             }
         }
     }
+    /// Pointer and window events while a tab is pressed; true when the event
+    /// belonged to the drag. A press that never moved stays an ordinary click.
+    fn tab_drag_event(&mut self, ev: &WindowEvent) -> bool {
+        match ev {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.pointer = (position.x.max(0.0) as usize, position.y.max(0.0) as usize);
+                let Some(mut drag) = self.tab_drag else { return false };
+                let frame = self.tab_frame();
+                if drag.follow(self.pointer, &frame, self.ui.xs) {
+                    self.tab_drag = Some(drag);
+                    self.hover = chrome::Hover::None;
+                    self.chrome_dirty = true;
+                    self.request_frame();
+                }
+                self.update_pointer_cursor();
+                drag.drop.is_some()
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                let Some(tabs::Drag { document, drop: Some(drop), .. }) = self.tab_drag.take() else { return false };
+                if let Some(from) = tabs::ids(&self.view).iter().position(|id| *id == document) {
+                    let geometry = self.tab_frame().geometry;
+                    let action = kwil_view_model::TabAction::Move(document, tabs::landing(from, drop));
+                    if let Err(error) = self.view.tab_action(action, &geometry) {
+                        self.view.set_notice(error.to_string());
+                    }
+                }
+                self.accessibility_dirty = true;
+                self.chrome_dirty = true;
+                self.update_hover();
+                self.update_pointer_cursor();
+                self.request_frame();
+                true
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => self.cancel_tab_drag(),
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && event.logical_key == Key::Named(NamedKey::Escape) =>
+            {
+                self.cancel_tab_drag()
+            }
+            WindowEvent::Focused(false) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.cancel_tab_drag();
+                false
+            }
+            _ => false,
+        }
+    }
+    /// Leaves every tab where it was; true when a drag was under way.
+    fn cancel_tab_drag(&mut self) -> bool {
+        let dragging = self.tab_drag.take().is_some_and(|drag| drag.drop.is_some());
+        if dragging {
+            self.chrome_dirty = true;
+            self.update_pointer_cursor();
+            self.request_frame();
+        }
+        dragging
+    }
     #[cfg(target_os = "macos")]
     fn sync_caption(&mut self) {
         if let Some(gfx) = &self.gfx {
@@ -6463,6 +6556,54 @@ mod input_ux_tests {
         app.set_caption(chrome::Caption { lead: 78, ..full_screen });
         assert!(app.chrome_dirty && !app.pending.full, "only the title row repaints");
         assert_eq!(app.tab_frame().geometry.slots[0].area.x, before + 78, "tabs make room for the window buttons");
+        document_ui::fixtures::settle_app(app);
+    }
+
+    #[test]
+    fn dragging_a_tab_reorders_on_release_and_a_cancelled_drag_or_click_does_not() {
+        use winit::{dpi::PhysicalPosition, event::DeviceId, window::CursorIcon};
+        let (mut app, _rx) = search_ui::host_dispatch_tests::host("one");
+        app.size = (1200, 800);
+        for _ in 0..2 {
+            app.view.file_command("file.new").unwrap();
+        }
+        // The App repaints everything once for the tabs opened above.
+        app.apply(Damage::default());
+        app.pending = Damage::default();
+        app.chrome_dirty = false;
+        let ids = tabs::ids(&app.view);
+        let slots: Vec<_> = app.tab_frame().geometry.slots.iter().map(|slot| slot.area).collect();
+        let point = |area: kwil_view_model::TabArea, dx: usize| (area.x + dx, area.y + area.height / 2);
+        let moved = |app: &mut App, to: (usize, usize)| {
+            let position = PhysicalPosition::new(to.0 as f64, to.1 as f64);
+            app.tab_drag_event(&WindowEvent::CursorMoved { device_id: DeviceId::dummy(), position })
+        };
+        let button = |state, button| WindowEvent::MouseInput { device_id: DeviceId::dummy(), state, button };
+        let release = button(ElementState::Released, MouseButton::Left);
+        let press = |app: &mut App| {
+            app.pointer = point(slots[0], 12);
+            app.tab_drag = Some(tabs::Drag::new(ids[0], app.pointer));
+        };
+        // Below the threshold the press stays a click.
+        press(&mut app);
+        assert!(!moved(&mut app, point(slots[0], 14)));
+        assert!(!app.tab_drag_event(&release) && app.tab_drag.is_none());
+        assert_eq!(tabs::ids(&app.view), ids);
+        // Another mouse button and losing the window both cancel.
+        for cancel in [button(ElementState::Pressed, MouseButton::Right), WindowEvent::Focused(false)] {
+            press(&mut app);
+            assert!(moved(&mut app, point(slots[2], slots[2].width - 2)));
+            assert_eq!(app.pointer_cursor(), CursorIcon::Grabbing);
+            assert_eq!(app.tab_frame().drag.unwrap().drop, Some(3), "the strip shows the gap after the last tab");
+            app.tab_drag_event(&cancel);
+            assert!(app.tab_drag.is_none() && app.tab_frame().drag.is_none());
+            assert_eq!(tabs::ids(&app.view), ids);
+        }
+        press(&mut app);
+        assert!(moved(&mut app, point(slots[2], slots[2].width - 2)));
+        assert!(app.tab_drag_event(&release), "the drop belongs to the drag");
+        assert_eq!(tabs::ids(&app.view), [ids[1], ids[2], ids[0]]);
+        assert!(app.chrome_dirty && !app.pending.full && app.pending.rows.is_empty(), "the text is not repainted");
         document_ui::fixtures::settle_app(app);
     }
 
