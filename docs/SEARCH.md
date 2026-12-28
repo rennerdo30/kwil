@@ -14,7 +14,9 @@ chevron, or **Replace** (**Ctrl+H**), adds the replacement row.
   Alt+W), regular expressions (`.*`, Alt+R) and search in the selection (Alt+S).
 - The counter shows **2 of 3,481** while a match is selected, only the number of
   matches otherwise, and **≈** while a large file is still being counted. The
-  selected match has a frame.
+  selected match has a frame. Selecting a match by hand shows its position for
+  the first 256 matches, the ones that are highlighted.
+- **Replace** replaces the selected match, or else the next one.
 - Clicking the text keeps the card open. Esc closes it.
 
 The search worker counts matches in file order, so the position needs neither a
@@ -47,7 +49,8 @@ choose **Apply**.
 ## Regular expressions
 
 A pattern without an upper length, such as `a.*b`, is matched line by line, and
-lines longer than 64 KiB are skipped. Kwil says so when that happened. Use a
+lines longer than 64 KiB are skipped. Kwil says so when that happened, and it
+replaces nothing then, because the result would be incomplete. Use a
 bounded repetition such as `a.{0,4096}b` to search such lines too. A pattern
 that has no upper length and also matches line breaks works only in files up to
 64 KiB.

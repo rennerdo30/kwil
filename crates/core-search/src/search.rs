@@ -475,7 +475,9 @@ impl<F: FnMut(Match)> LineSearch<'_, F> {
         let next = self.start + self.len + delimiter.len() as u64;
         if self.start <= self.range.end && (next > self.range.start || final_line && next == self.range.start) {
             if self.len > self.result.line_limit as u64 {
-                self.result.skipped_long_lines = true;
+                // A range that only touches the line's edge misses nothing.
+                self.result.skipped_long_lines |=
+                    self.range.is_empty() || self.start < self.range.end && self.range.start < self.start + self.len;
             } else {
                 self.bytes.extend_from_slice(delimiter);
                 let base = self.start - self.prefix as u64;

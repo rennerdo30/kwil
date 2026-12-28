@@ -3,10 +3,14 @@ use super::*;
 
 /// Shown only when the engine really skipped lines (see `docs/SEARCH.md`).
 pub(super) const LINE_LIMIT_NOTICE: &str = "Some very long lines were skipped, so there may be more matches.";
+/// Replacing only the lines that were searched would look complete.
+pub(super) const REPLACE_REFUSED: &str = "Nothing was replaced: some very long lines could not be searched.";
 
 /// A finished scan of the current file. It stays valid while a rescan of the
 /// same text and query runs, because the selection has not moved yet.
 pub(super) struct Settled {
+    /// The document and revision that were scanned.
+    pub source: Option<(SessionDocumentId, u64)>,
     pub total: u64,
     /// The match the scan was asked about and its zero-based index.
     pub current: Option<(Match, u64)>,
@@ -29,6 +33,7 @@ impl Counter {
     pub fn label(self) -> String {
         match self {
             Self::Empty => String::new(),
+            Self::Counting(0) => "Searching…".into(),
             Self::Counting(count) => format!("≈ {}", counted(count, "match", "matches")),
             Self::Total(0) => "No results".into(),
             Self::Total(total) => counted(total, "match", "matches"),
@@ -69,16 +74,32 @@ impl SearchPanel {
                 .first()
                 .is_some_and(|hit| hit.offset == selection.start && hit.offset + hit.len == selection.end)
     }
+    /// Another query, option, document or revision has other numbers.
+    pub(super) fn forget_count(&mut self) {
+        self.settled = None;
+        self.counting = 0;
+        self.limited = false;
+        self.marked = None;
+    }
+    fn settled(&self, view: &Workspace) -> Option<&Settled> {
+        self.settled.as_ref().filter(|settled| settled.source == Self::active(view))
+    }
     fn position(&self, view: &Workspace) -> Option<(Match, u64)> {
-        let (hit, index) = self.settled.as_ref()?.current?;
-        let (document, revision) = Self::active(view)?;
-        let key = self.paint_key.filter(|_| self.mode != SearchMode::Files)?;
+        let settled = self.settled(view).filter(|_| self.mode != SearchMode::Files)?;
         let selection = view.editor()?.primary_cursor().selection();
-        (key.document_id == document.0 && key.revision == revision && selection == (hit.offset..hit.offset + hit.len))
-            .then_some((hit, index))
+        let selected = |hit: &Match| selection == (hit.offset..hit.offset + hit.len);
+        if let Some(current) = settled.current.filter(|(hit, _)| selected(hit)) {
+            return Some(current);
+        }
+        // Another match, selected by hand: the first page knows its place.
+        let (document, revision) = Self::active(view)?;
+        let hits = self.visible_hits(document, revision);
+        let page = &hits[..self.page_hits.min(hits.len())];
+        let at = page.partition_point(|hit| hit.offset < selection.start);
+        page.get(at).filter(|hit| !selection.is_empty() && selected(hit)).map(|hit| (*hit, at as u64))
     }
     pub fn counter(&self, view: &Workspace) -> Counter {
-        match &self.settled {
+        match self.settled(view) {
             _ if self.query.text.is_empty() => Counter::Empty,
             Some(settled) => match self.position(view) {
                 Some((_, index)) => Counter::Position { index: index + 1, total: settled.total },
@@ -102,17 +123,19 @@ impl SearchPanel {
             _ => self.limited.then_some((LINE_LIMIT_NOTICE, false)),
         }
     }
-    /// The one-line form for a status bar or a terminal card.
+    /// The one-line form for a status bar or a terminal card. The count comes
+    /// first, so that a narrow line cuts the explanation.
     pub(super) fn describe(&self, view: &Workspace) -> String {
         let label = self.counter(view).label();
         match self.message() {
-            Some((message, false)) => format!("{message} {label}").trim_end().to_owned(),
+            Some((message, false)) if label.is_empty() => message.to_owned(),
+            Some((message, false)) => format!("{label} · {message}"),
             _ => label,
         }
     }
     /// The caret moved onto or off the match that the counter names.
     pub(super) fn sync_position(&mut self, view: &Workspace) -> SearchOutcome {
-        let marked = self.current_match(view).is_some();
+        let marked = self.current_match(view);
         if std::mem::replace(&mut self.marked, marked) == marked || self.replacement_pending.is_some() {
             return SearchOutcome::default();
         }
@@ -121,7 +144,7 @@ impl SearchPanel {
         SearchOutcome {
             damage: SearchDamage {
                 panel: self.open,
-                status: self.open || marked,
+                status: self.open || marked.is_some(),
                 hit_rows: self.hit_rows(view),
                 ..Default::default()
             },

@@ -1,7 +1,7 @@
 //! Shared search interaction model. No matching, parsing, filesystem access or
 //! snapshot byte reads happen here. SearchSession owns the worker protocol.
 use crate::{SessionDocumentId, Workspace, search_results::ResultRow, search_session::*};
-use kwil_core_commands::settings::SearchSettings;
+use kwil_core_commands::{Mode, settings::SearchSettings};
 use kwil_core_search::{FileEvent, FileSearch, Match};
 use std::{ops::Range, path::PathBuf};
 use unicode_segmentation::UnicodeSegmentation;
@@ -217,6 +217,15 @@ enum HitOrder {
     Unsorted,
 }
 
+/// The state Replace Next left behind. The new text may match again, so the
+/// next one starts behind it as long as nothing moved.
+struct Replaced {
+    source: (SessionDocumentId, u64),
+    selection: Range<u64>,
+    end: u64,
+    empty: bool,
+}
+
 fn classify_hits(hits: &[Match]) -> HitOrder {
     let mut non_overlapping = true;
     for w in hits.windows(2) {
@@ -283,8 +292,15 @@ pub struct SearchPanel {
     rescan: bool,
     /// The engine skipped lines above the regex limit.
     limited: bool,
-    /// The primary selection is the match `settled` names.
-    marked: bool,
+    /// The selected match the counter named last.
+    marked: Option<Match>,
+    /// Leading `paint_hits` that are the first matches of the document.
+    page_hits: usize,
+    /// The match Replace Next is replacing and the document length before.
+    replacing_hit: Option<(Match, u64)>,
+    replaced: Option<Replaced>,
+    /// The caret stands on a character (Vim) instead of between two.
+    block_caret: bool,
     /// The folder panel shows its replacement field.
     replacing: bool,
     list_focus: bool,
@@ -342,7 +358,11 @@ impl Default for SearchPanel {
             counting: 0,
             rescan: false,
             limited: false,
-            marked: false,
+            marked: None,
+            page_hits: 0,
+            replacing_hit: None,
+            replaced: None,
+            block_caret: false,
             replacing: false,
             list_focus: false,
             page_rows: 1,
@@ -371,7 +391,8 @@ impl SearchPanel {
     pub fn count(&self) -> (u64, bool) {
         (self.count, self.exact)
     }
-    pub fn enter_context(&self, keys: &mut kwil_core_commands::keymap::KeymapEngine) {
+    pub fn enter_context(&mut self, keys: &mut kwil_core_commands::keymap::KeymapEngine) {
+        self.block_caret = keys.mode() != Mode::Insert;
         if self.open {
             keys.cancel_pending();
             keys.set_context(kwil_core_commands::Context::Palette);
@@ -559,9 +580,7 @@ impl SearchPanel {
         self.result_rows.clear();
         self.signal = [0; SIGNAL_BINS];
         self.refresh_needed = false;
-        self.settled = None;
-        self.limited = false;
-        self.marked = false;
+        self.forget_count();
         self.list_focus = false;
         SearchOutcome {
             damage: SearchDamage { panel: true, status: true, hit_rows: rows, signal: true, restore_editor: true },
@@ -718,17 +737,18 @@ impl SearchPanel {
                 if self.query.text.is_empty() {
                     return Err("Enter a search query before navigating matches".into());
                 }
-                let previous = matches!(input, SearchInput::Previous);
-                let from = view.editor().map_or(0, |editor| {
-                    if previous { editor.primary_cursor().selection().start } else { editor.primary_cursor().head }
-                });
-                // A plain caret in front of a match has not visited it yet.
-                let caret = view.editor().is_some_and(|editor| editor.primary_cursor().selection().is_empty())
-                    && self.current_match(view).is_none();
-                let navigation = if previous {
-                    Navigation::Previous { from, include_current: false }
-                } else {
-                    Navigation::Next { from, include_current: caret || matches!(input, SearchInput::ReplaceNext) }
+                let selection = view.editor().map_or(0..0, |editor| editor.primary_cursor().selection());
+                self.replacing_hit = None;
+                let navigation = match input {
+                    SearchInput::Previous => Navigation::Previous { from: selection.start, include_current: false },
+                    SearchInput::ReplaceNext => self.replace_from(view, selection),
+                    // The next match may touch the selected one, and a bar caret
+                    // in front of a match has not visited it yet.
+                    _ => Navigation::Next {
+                        from: selection.end,
+                        include_current: !selection.is_empty()
+                            || !self.block_caret && self.current_match(view).is_none(),
+                    },
                 };
                 let follow = if matches!(input, SearchInput::ReplaceNext) {
                     Followup::ReplaceSelected
@@ -747,6 +767,7 @@ impl SearchPanel {
                 if self.mode == SearchMode::Files {
                     return Err("Folder replacement awaits the atomic folder executor".into());
                 }
+                self.replacing_hit = None;
                 self.refresh(session, view, None, Some(ReplaceTarget::All))?;
                 self.plan_followup(Followup::ReplaceRecipe);
                 return Ok(out);
@@ -833,6 +854,15 @@ impl SearchPanel {
             out.damage.signal = true;
         }
         Ok(out)
+    }
+    /// The selected match, or else the next one.
+    fn replace_from(&self, view: &Workspace, selection: Range<u64>) -> Navigation {
+        match &self.replaced {
+            Some(done) if Self::active(view) == Some(done.source) && done.selection == selection => {
+                Navigation::Next { from: done.end, include_current: !done.empty }
+            }
+            _ => Navigation::Selected { start: selection.start, end: selection.end },
+        }
     }
     fn retain_rejected(&mut self, error: SubmitError) {
         assert!(self.retry.is_none(), "one bounded frontend search retry slot");
@@ -994,6 +1024,15 @@ impl SearchPanel {
             return Ok(SearchOutcome::panel());
         }
         let current = acknowledgement.epoch == self.epoch && view.active_id().0 == key.document_id;
+        self.replaced = self.replacing_hit.take().filter(|_| current && result.is_ok()).and_then(|(hit, before)| {
+            let editor = view.editor()?;
+            Some(Replaced {
+                source: Self::active(view)?,
+                selection: editor.primary_cursor().selection(),
+                end: (hit.offset + hit.len + editor.document().snapshot().len()).checked_sub(before)?,
+                empty: hit.len == 0,
+            })
+        });
         let mut out = self.sync_document(session, view)?;
         out.damage.panel = self.open;
         if current {
@@ -1019,6 +1058,9 @@ impl SearchPanel {
         self.request_key = None;
         self.ready = false;
         self.rescan = !self.refresh_needed && (navigation.is_some() || replacement.is_some());
+        if !self.rescan {
+            self.forget_count();
+        }
         self.followup = None;
         self.retry_followup = None;
         if !self.active && !self.open && navigation.is_none() && replacement.is_none() {
@@ -1041,8 +1083,7 @@ impl SearchPanel {
             self.result_rows.clear();
             self.signal = [0; SIGNAL_BINS];
             self.count = 0;
-            self.settled = None;
-            self.limited = false;
+            self.forget_count();
             self.status = "Enter a search query".into();
             return Ok(());
         }
@@ -1133,6 +1174,9 @@ impl SearchPanel {
         self.identity = next;
         self.identity_epoch = view.input_epoch();
         session.cancel();
+        // The refresh below fails while the new tab has no editor.
+        self.pending = false;
+        self.forget_count();
         self.paint_hits.clear();
         self.paint_hits_order = Some(HitOrder::NonOverlapping);
         self.paint_key = None;
@@ -1226,6 +1270,7 @@ impl SearchPanel {
                 Followup::Select(mode) => out.action = session.navigation_action(mode),
                 Followup::ReplaceSelected => {
                     if let Some(hit) = session.state().navigation {
+                        self.replacing_hit = view.editor().map(|editor| (hit, editor.document().snapshot().len()));
                         if let Err(error) = self.refresh(session, view, None, Some(ReplaceTarget::Matches(vec![hit]))) {
                             self.error = Some(error);
                         } else {
@@ -1236,6 +1281,8 @@ impl SearchPanel {
                 Followup::ReplaceRecipe => {
                     if let Some(editor) = view.editor() {
                         match session.replacement_action(document, editor) {
+                            // The engine plans no edit when it skipped lines.
+                            Ok(None) if self.limited => self.error = Some(counter::REPLACE_REFUSED.into()),
                             Ok(action) => out.action = action,
                             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                                 self.followup = Some((key, follow));
@@ -1267,7 +1314,7 @@ impl SearchPanel {
         match state.status {
             SearchStatus::Complete => {
                 let current = state.navigation.zip(state.position);
-                self.settled = Some(counter::Settled { total: state.count, current });
+                self.settled = Some(counter::Settled { source: Self::active(view), total: state.count, current });
             }
             SearchStatus::Searching if self.rescan => {}
             SearchStatus::Pending => {}
@@ -1277,6 +1324,7 @@ impl SearchPanel {
         if state.status == SearchStatus::Complete || !state.hits.is_empty() || !state.files.is_empty() || grouped {
             self.paint_key = state.key;
             self.paint_hits = state.hits.clone();
+            self.page_hits = state.hits.len();
             // Navigation can lie outside the first bounded hit page. Keep its
             // exact match visible too; the cache remains at most PAGE_HITS + 1.
             if let Some(hit) = state.navigation
@@ -1297,9 +1345,10 @@ impl SearchPanel {
                 .map(|row| match row {
                     FileEvent::Hit(hit) => SearchResultRow {
                         label: format!(
-                            "{}:{}  {}",
+                            "{}:{}  {}{}",
                             bounded_label(&self.result_path(&hit.path).to_string_lossy(), 512),
                             hit.line_number,
+                            if hit.preview_offset == 0 { "" } else { "…" },
                             bounded_label(&String::from_utf8_lossy(&hit.line), 512)
                         ),
                         is_hit: true,
@@ -1320,7 +1369,7 @@ impl SearchPanel {
         }
         self.error = state.error.clone().filter(|_| !self.limited);
         self.status = if self.mode == SearchMode::Files { counter::folder_label(state) } else { self.describe(view) };
-        self.marked = self.current_match(view).is_some();
+        self.marked = self.current_match(view);
         rows.extend(self.hit_rows(view));
         rows.sort_unstable();
         rows.dedup();
@@ -1559,6 +1608,7 @@ fn bounded_label(text: &str, limit: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kwil_core_commands::{Preset, keymap::KeymapEngine};
     use std::{
         sync::mpsc,
         time::{Duration, Instant},
@@ -1664,6 +1714,15 @@ mod tests {
         assert!(changed.damage.panel, "leaving the match repaints the card too");
         assert_eq!(panel.counter(&view).label(), "3 matches");
         assert!(!panel.match_selected(&view));
+        // Selecting matches by hand names them without another scan.
+        for (range, label) in [(8..11, "2 of 3"), (16..19, "3 of 3")] {
+            select(&mut view, range);
+            let changed = panel.sync_document(&mut session, &view).unwrap();
+            assert!(changed.damage.panel && !panel.is_pending());
+            assert_eq!((panel.counter(&view).label().as_str(), panel.status()), (label, label));
+        }
+        select(&mut view, 5..5);
+        panel.sync_document(&mut session, &view).unwrap();
         // From the caret backwards, then around the start of the file.
         go(&mut panel, &mut session, &mut view, &rx, SearchInput::Previous);
         assert_eq!(panel.counter(&view).label(), "1 of 3");
@@ -1711,8 +1770,155 @@ mod tests {
             finish(&mut panel, &mut session, &view, &rx);
             assert_eq!(panel.count(), (1, !limited));
             assert_eq!(panel.message(), limited.then_some((counter::LINE_LIMIT_NOTICE, false)));
-            assert!(panel.status().ends_with("1 match"), "{}", panel.status());
+            assert!(panel.status().starts_with("1 match"), "a narrow terminal shows the count: {}", panel.status());
         }
+    }
+    fn open_with(
+        view: &Workspace,
+        command: &str,
+        query: &str,
+        settings: &SearchSettings,
+    ) -> (SearchPanel, SearchSession, mpsc::Receiver<()>) {
+        let (mut session, rx) = session();
+        let mut panel = SearchPanel::default();
+        panel.command(&mut session, view, command, settings).unwrap();
+        panel.input(&mut session, view, SearchInput::Text(query)).unwrap();
+        finish(&mut panel, &mut session, view, &rx);
+        (panel, session, rx)
+    }
+    #[test]
+    fn a_replacement_refused_for_a_skipped_line_says_so() {
+        let view = workspace(&format!("ax\n{}\nax", "a".repeat(70_000)));
+        let settings = SearchSettings { regex: true, ..Default::default() };
+        for request in [SearchInput::ReplaceAll, SearchInput::ReplaceNext] {
+            let (mut panel, mut session, rx) = open_with(&view, "search.replace", "a.*x", &settings);
+            assert!(panel.can_replace());
+            panel.input(&mut session, &view, request).unwrap();
+            let out = finish(&mut panel, &mut session, &view, &rx);
+            assert!(out.action.is_none() && out.damage.panel && out.damage.status);
+            assert_eq!(panel.message(), Some((counter::REPLACE_REFUSED, true)));
+            assert_eq!(panel.status(), counter::REPLACE_REFUSED, "a terminal or status bar says it too");
+        }
+    }
+    #[test]
+    fn next_visits_every_match_from_the_caret_on() {
+        let mut view = workspace("aaaa");
+        select(&mut view, 0..0);
+        let (mut panel, mut session, rx) = open_with(&view, "search.find", "a", &SearchSettings::default());
+        for label in ["1 of 4", "2 of 4", "3 of 4", "4 of 4", "1 of 4"] {
+            go(&mut panel, &mut session, &mut view, &rx, SearchInput::Next);
+            assert_eq!(panel.counter(&view).label(), label, "matches that touch are not skipped");
+        }
+        for label in ["4 of 4", "3 of 4"] {
+            go(&mut panel, &mut session, &mut view, &rx, SearchInput::Previous);
+            assert_eq!(panel.counter(&view).label(), label);
+        }
+        // A bar caret in front of a match goes to it; Vim's caret is on it.
+        for (preset, label) in [(Preset::VsCode, "2 of 3"), (Preset::Vim, "3 of 3")] {
+            let mut view = workspace("one two one two one");
+            select(&mut view, 8..8);
+            let (mut panel, mut session, rx) = open_with(&view, "search.find", "one", &SearchSettings::default());
+            panel.enter_context(&mut KeymapEngine::new(preset, &[]).unwrap());
+            go(&mut panel, &mut session, &mut view, &rx, SearchInput::Next);
+            assert_eq!(panel.counter(&view).label(), label);
+        }
+        let mut view = workspace("a\nb\nc");
+        select(&mut view, 0..0);
+        let settings = SearchSettings { regex: true, ..Default::default() };
+        let (mut panel, mut session, rx) = open_with(&view, "search.find", "(?m)^", &settings);
+        for label in ["1 of 3", "2 of 3", "3 of 3", "1 of 3"] {
+            go(&mut panel, &mut session, &mut view, &rx, SearchInput::Next);
+            assert_eq!(panel.counter(&view).label(), label, "an empty match is visited once");
+        }
+    }
+    #[test]
+    fn replace_next_takes_the_selected_match() {
+        let mut view = workspace("one one one");
+        for (selection, offset) in [(0..0, 0), (4..7, 4), (4..6, 8), (1..1, 4)] {
+            select(&mut view, selection.clone());
+            let (mut panel, mut session, rx) = open_with(&view, "search.replace", "one", &SearchSettings::default());
+            panel.input(&mut session, &view, SearchInput::ReplaceNext).unwrap();
+            let Some(SearchAction::Replace(recipe)) = finish(&mut panel, &mut session, &view, &rx).action else {
+                panic!("a replacement for {selection:?}")
+            };
+            assert_eq!(recipe.edits.iter().next().unwrap().unwrap().offset, offset, "{selection:?}");
+        }
+    }
+    #[test]
+    fn counter_never_shows_the_numbers_of_another_search() {
+        let settings = SearchSettings::default();
+        let mut view = workspace("one two one two one");
+        let (mut panel, mut session, rx) = open_with(&view, "search.find", "one", &settings);
+        let unknown = Counter::Counting(0);
+        assert_eq!((panel.counter(&view).label().as_str(), unknown.label().as_str()), ("3 matches", "Searching…"));
+        panel.input(&mut session, &view, SearchInput::Text("zzz")).unwrap();
+        assert_eq!(panel.counter(&view), unknown, "another query");
+        // Next before the answer keeps asking for the new query's number.
+        panel.input(&mut session, &view, SearchInput::Next).unwrap();
+        assert_eq!(panel.counter(&view), unknown);
+        panel.input(&mut session, &view, SearchInput::SelectAll).unwrap();
+        panel.input(&mut session, &view, SearchInput::Text("one")).unwrap();
+        for option in [SearchInput::ToggleCase, SearchInput::ToggleWord, SearchInput::ToggleRegex] {
+            finish(&mut panel, &mut session, &view, &rx);
+            assert_eq!(panel.counter(&view), Counter::Total(3));
+            panel.input(&mut session, &view, option).unwrap();
+            assert_eq!(panel.counter(&view), unknown, "another option");
+        }
+        finish(&mut panel, &mut session, &view, &rx);
+        view.execute("edit.insert", &crate::CommandArgs { text: Some(" one".into()), ..Default::default() }, 1)
+            .unwrap();
+        assert_eq!(panel.counter(&view), Counter::Empty, "another text, before the panel heard of it");
+        panel.sync_document(&mut session, &view).unwrap();
+        assert_eq!(panel.counter(&view), unknown, "another text");
+        finish(&mut panel, &mut session, &view, &rx);
+        assert_eq!(panel.counter(&view), Counter::Total(4));
+        view.file_command("file.new").unwrap();
+        view.editor = None;
+        assert!(panel.sync_document(&mut session, &view).is_err());
+        assert_eq!((panel.counter(&view), panel.is_pending()), (Counter::Empty, false), "a tab that is still opening");
+    }
+    #[test]
+    fn a_click_on_a_row_of_the_previous_list_does_nothing() {
+        let root = std::env::temp_dir().join(format!("kwil-stale-row-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "hit\n").unwrap();
+        std::fs::write(root.join("b.txt"), "hit\nzed\n").unwrap();
+        let view = workspace("");
+        let (mut session, rx) = session();
+        session.group_results();
+        let mut panel = SearchPanel::default();
+        panel.set_root(root.clone()).unwrap();
+        panel.command(&mut session, &view, "search.findInFiles", &SearchSettings::default()).unwrap();
+        for (query, files) in [("hit", 2), ("zed", 1)] {
+            panel.input(&mut session, &view, SearchInput::SelectAll).unwrap();
+            panel.input(&mut session, &view, SearchInput::Text(query)).unwrap();
+            finish(&mut panel, &mut session, &view, &rx);
+            assert_eq!(panel.tree(&session).unwrap().files().len(), files);
+        }
+        for row in [ResultRow::File(1), ResultRow::Line { file: 1, line: 0 }, ResultRow::Line { file: 0, line: 1 }] {
+            let out = panel.input(&mut session, &view, SearchInput::Result(row)).unwrap();
+            assert!(out.action.is_none() && !panel.list_focused(), "{row:?}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn a_hidden_replacement_text_is_shown_before_it_is_used() {
+        let view = workspace("");
+        let (mut session, _rx) = session();
+        let mut panel = SearchPanel::default();
+        panel.set_root(std::env::temp_dir().join("kwil-no-such-folder")).unwrap();
+        panel.command(&mut session, &view, "search.replaceInFiles", &SearchSettings::default()).unwrap();
+        panel.input(&mut session, &view, SearchInput::Text("LEFTOVER")).unwrap();
+        panel.close(&mut session, &view);
+        panel.command(&mut session, &view, "search.findInFiles", &SearchSettings::default()).unwrap();
+        panel.input(&mut session, &view, SearchInput::Text("hit")).unwrap();
+        assert!(!panel.visible_fields().contains(&SearchField::Replacement));
+        panel.input(&mut session, &view, SearchInput::ReplaceNext).unwrap();
+        assert!(!panel.folder.previewing, "nothing is prepared with a text nobody sees");
+        assert_eq!(panel.field(), SearchField::Replacement);
+        assert!(panel.visible_fields().contains(&SearchField::Replacement));
+        panel.input(&mut session, &view, SearchInput::ReplaceNext).unwrap();
+        assert!(panel.folder.previewing);
     }
     #[test]
     fn grouped_folder_results_are_walked_folded_and_opened_from_the_keyboard() {
@@ -1828,7 +2034,7 @@ mod tests {
     }
     #[test]
     fn escape_restores_editor_context_and_cancels_pending_prefix_without_changing_vim_mode() {
-        use kwil_core_commands::{Binding, Context, Preset, keymap::KeymapEngine, vim::VimResult};
+        use kwil_core_commands::{Binding, Context, vim::VimResult};
         let view = workspace("");
         let (mut session, _) = session();
         let mut panel = SearchPanel::default();

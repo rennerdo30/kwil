@@ -391,6 +391,7 @@ fn match_page(
                     if edit.new_bytes.len() > 120 { "…" } else { "" }
                 )
                 .into_bytes(),
+                preview_offset: 0,
                 line_truncated: edit.len > 120 || edit.new_bytes.len() > 120,
                 match_ranges: vec![],
                 ranges_truncated: false,
@@ -503,6 +504,7 @@ pub(super) fn run(
                             line_number: n,
                             line_offset: count,
                             line: stamp,
+                            preview_offset: 0,
                             line_truncated: false,
                             match_ranges: vec![],
                             ranges_truncated: false,

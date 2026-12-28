@@ -106,6 +106,13 @@ impl SearchPanel {
                 if self.query.text.is_empty() {
                     return Some(Err("Enter a search query before previewing replacement".into()));
                 }
+                // Never prepare a replacement with a text nobody sees.
+                if !std::mem::replace(&mut self.replacing, true) {
+                    self.field = SearchField::Replacement;
+                    self.list_focus = false;
+                    self.advance_epoch();
+                    return Some(Ok(SearchOutcome::panel()));
+                }
                 self.folder.reset();
                 self.folder.previewing = true;
                 self.advance_epoch();

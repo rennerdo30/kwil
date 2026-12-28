@@ -2424,6 +2424,21 @@ mod tests {
     }
 
     #[test]
+    fn replace_next_goes_on_behind_a_replacement_that_matches_again() {
+        let mut h = Harness::new("one one one");
+        h.view.editor_mut().unwrap().set_cursors(vec![kwil_view_model::Cursor::caret(0)], 0).unwrap();
+        replacement(&mut h, "one", "one1");
+        h.settle();
+        for expected in ["one1 one one", "one1 one1 one", "one1 one1 one1"] {
+            h.command("search.replaceNext");
+            h.settle();
+            h.receipts();
+            assert_eq!(h.bytes(), expected.as_bytes());
+        }
+        h.finish();
+    }
+
+    #[test]
     fn old_navigation_cannot_move_a_new_cursor_or_new_document() {
         let mut h = Harness::new("one two one");
         h.ctrl('f');

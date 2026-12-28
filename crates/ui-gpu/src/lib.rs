@@ -2042,6 +2042,7 @@ impl App {
                 Ok(outcome) => {
                     self.search_dirty |= outcome.damage.panel || outcome.damage.signal;
                     d.status |= outcome.damage.status;
+                    // The open card shows its own state (see search_outcome).
                     if outcome.damage.status && !self.search_panel.is_open() {
                         self.view.set_notice(self.search_panel.status().to_owned());
                     }

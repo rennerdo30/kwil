@@ -87,6 +87,12 @@ pub enum Navigation {
         start: u64,
         end: u64,
     },
+    /// The match that covers exactly these bytes, or else the first one at or
+    /// after `end`. Wraps.
+    Selected {
+        start: u64,
+        end: u64,
+    },
 }
 pub enum ReplaceTarget {
     All,
@@ -1649,6 +1655,12 @@ fn run_document(
                                 navigation = Some((hit, count));
                             }
                         }
+                        Navigation::Selected { start, end } => {
+                            let exact = hit.offset == start && hit.offset + hit.len == end;
+                            if navigation.is_none() && (exact || hit.offset >= end) {
+                                navigation = Some((hit, count));
+                            }
+                        }
                     }
                 }
                 let bin = ((hit.offset as u128 * SIGNAL_BINS as u128) / request.snapshot.len().max(1) as u128)
@@ -1708,7 +1720,7 @@ fn run_document(
         return scan_error.or(plan_error).map_or(Ok(()), Err);
     }
     let navigation = navigation.or(match request.navigation {
-        Some(Navigation::Next { .. }) => first.map(|hit| (hit, 0)),
+        Some(Navigation::Next { .. } | Navigation::Selected { .. }) => first.map(|hit| (hit, 0)),
         Some(Navigation::Previous { .. }) => last.map(|hit| (hit, count - 1)),
         Some(Navigation::At { .. }) | None => None,
     });
@@ -1925,6 +1937,14 @@ mod tests {
         assert_eq!(find(whole(), previous(0)), (Some(9998), Some(4999), 5000), "around the start");
         assert_eq!(find(whole(), Navigation::At { start: 6000, end: 6001 }), (Some(6000), Some(3000), 5000));
         assert_eq!(find(whole(), Navigation::At { start: 6000, end: 6002 }), (None, None, 5000), "not a match");
+        let selected = |start, end| Navigation::Selected { start, end };
+        assert_eq!(find(whole(), selected(6000, 6001)), (Some(6000), Some(3000), 5000), "the selected match itself");
+        assert_eq!(
+            find(whole(), selected(6000, 6002)),
+            (Some(6002), Some(3001), 5000),
+            "else the next one, inclusively"
+        );
+        assert_eq!(find(whole(), selected(9999, 10_000)), (Some(0), Some(0), 5000), "around the end");
         assert_eq!(find(vec![0..10, 100..200], next(100)), (Some(102), Some(6), 55), "only selected matches count");
         assert_eq!(find(vec![], previous(7)), (None, None, 0));
     }
@@ -2471,6 +2491,7 @@ mod tests {
                 line_number: ordinal + 1,
                 line_offset: ordinal * 4,
                 line: b"hit".to_vec(),
+                preview_offset: 0,
                 line_truncated: false,
                 match_ranges: std::iter::once(0..3).collect(),
                 ranges_truncated: false,
