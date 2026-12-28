@@ -73,6 +73,7 @@ FOLDER_PROBE_TEXT = "first\nkwil-native-folder-needle\n"
 
 SETTINGS_DEFAULT ="[files]\nrestore_session = false\n"
 SETTINGS_NO_WRAP = SETTINGS_DEFAULT + "[editor]\nword_wrap = false\n"
+SETTINGS_LIGHT = SETTINGS_DEFAULT + '[theme]\nname = "light"\n'
 
 
 def sample_code(output):
@@ -111,8 +112,26 @@ def sample_smoke(output):
     return workspace / "README.md"
 
 
+def sample_folder(output):
+    # A small project: a few files that share words, one level of folders.
+    workspace = output / "workspace"
+    source = workspace / "src"
+    source.mkdir(parents=True)
+    (workspace / "logs").mkdir()
+    path = source / "count.rs"
+    path.write_bytes(SAMPLE_TEXT.encode("utf-8"))
+    (source / "main.rs").write_bytes(b"mod count;\n\nfn main() {\n    // Splits the words again.\n    let words = count::count(TEXT);\n}\n")
+    (source / "split.rs").write_bytes(b"/// Splits text into words.\npub fn split(text: &str) -> Vec<&str> {\n    text.split(' ').collect()\n}\n")
+    (workspace / "README.md").write_bytes(b"# word-tools\n\nCounts words. All words.\n")
+    (workspace / "Cargo.toml").write_bytes(b'[package]\nname = "word-tools"\n')
+    (workspace / "logs" / "today.log").write_bytes(b"2026-12-28 10:00:00 INFO counted 9 words\n")
+    return path
+
+
 # name: (environment, fixture, settings, what it captures)
 PROBES = {
+    "search": ({"KWIL_SEARCH_PROBE": "1"}, sample_folder, SETTINGS_DEFAULT, "find card, replace, docked folder search, preview, narrow and 100%"),
+    "search-light": ({"KWIL_SEARCH_PROBE": "1"}, sample_folder, SETTINGS_LIGHT, "the search probe in the light theme"),
     "usability": ({"KWIL_UI_USABILITY_CAPTURE": "1"}, sample_code, SETTINGS_DEFAULT, "menu, zoom, settings, keymap, palette"),
     "desktop": ({"KWIL_DESKTOP_WINDOW_PROBE": "1"}, sample_code, SETTINGS_DEFAULT, "welcome, file types, settings dark/light, editor"),
     "welcome": ({"KWIL_WELCOME_PROBE": "dismiss"}, sample_code, SETTINGS_DEFAULT, "welcome page and dismissal"),

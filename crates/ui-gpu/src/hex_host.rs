@@ -589,7 +589,7 @@ impl App {
             || self.view.file_prompt().is_some()
             || self.settings_open()
             || self.palette_open()
-            || self.search_panel.is_open()
+            || self.search_focused()
             || self.menu.state.is_open()
             || self.context.is_open()
             || self.language_owns_input()

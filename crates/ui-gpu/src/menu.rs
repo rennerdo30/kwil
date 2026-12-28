@@ -880,7 +880,6 @@ impl App {
         !self.language_owns_input()
             && !self.settings_open()
             && !self.palette_open()
-            && !self.search_panel.is_open()
             && self.save_path.is_none()
             && !self.composing
     }

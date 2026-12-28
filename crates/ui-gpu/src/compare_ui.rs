@@ -87,7 +87,7 @@ impl App {
     pub(super) fn compare_key(&mut self, key: &HostKey<'_>) -> bool {
         if !self.view.compare.open
             || self.palette_open()
-            || self.search_panel.is_open()
+            || self.search_focused()
             || self.settings_open()
             || self.menu.state.is_open()
         {

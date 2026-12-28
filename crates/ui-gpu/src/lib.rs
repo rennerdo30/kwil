@@ -63,6 +63,7 @@ pub fn command_line_registration(add: bool) -> Result<String, String> {
     cl::run(request, cl::gate(false, cfg!(test))).map(|report| report.message)
 }
 mod scrollbar;
+mod search_dock;
 mod search_ui;
 mod search_view;
 mod settings_ui;
@@ -144,6 +145,8 @@ fn status_fg() -> u32 {
 const GUTTER_COLS: usize = 9;
 const SELECTION_BLEND: u8 = 180;
 const SEARCH_BLEND: u8 = 140;
+/// The selected match: nearly the full match colour, plus an accent frame.
+const CURRENT_BLEND: u8 = 230;
 
 fn gutter_cols_for_lines(line_count: Option<u64>) -> usize {
     let lines = line_count.unwrap_or(1).max(1);
@@ -1570,7 +1573,7 @@ impl App {
     }
 
     fn reserved_body_area(&self) -> kwil_view_model::TabArea {
-        let mut area = chrome::layout(self.size, &self.ui, self.settings.tabs.layout).body;
+        let mut area = self.layout().body;
         if !self.view.hex_active() && self.markdown_mode() == markdown_ui::Mode::Split {
             area.width /= 2;
         }
@@ -1691,6 +1694,7 @@ impl App {
             self.ui_font.as_mut(),
             self.hover,
         );
+        frame.layout = self.layout();
         let body = self.body_area();
         frame.geometry.body = body;
         frame.geometry.text = kwil_view_model::TabArea {
@@ -1779,6 +1783,9 @@ impl App {
         if let Some(drag) = self.drag {
             return if drag.vertical { CursorIcon::NsResize } else { CursorIcon::EwResize };
         }
+        if self.search_view.dock.drag.is_some() {
+            return CursorIcon::NsResize;
+        }
         if self.context.is_open() {
             return if self.context.interactive_at(pointer) { CursorIcon::Pointer } else { CursorIcon::Default };
         }
@@ -1795,6 +1802,9 @@ impl App {
             return if over_menu_control { CursorIcon::Pointer } else { CursorIcon::Default };
         }
         if self.search_panel.is_open() && self.search_view.area.is_some_and(|a| a.contains(pointer)) {
+            if self.search_view.hover == Some(search_view::Target::Resize) {
+                return CursorIcon::NsResize;
+            }
             if self.search_view.is_text_field(pointer) {
                 return CursorIcon::Text;
             }
@@ -2233,7 +2243,7 @@ impl App {
         }
         if self.markdown_mode() == markdown_ui::Mode::Preview
             && !self.palette_open()
-            && !self.search_panel.is_open()
+            && !self.search_focused()
             && !self.menu.state.is_open()
             && !self.mods.control_key()
             && !self.mods.alt_key()
@@ -2798,6 +2808,14 @@ impl App {
         // repaint in place and damage only their own rectangles.
         let projection_body_dirty = self.logs.body_paint.pending();
         self.take_overlay_paint();
+        // The docked panel shares the body with the text: when its rectangle
+        // changes, both sides of the edge do.
+        let dock = self.search_dock_area();
+        if self.search_view.dock.painted != dock {
+            self.search_view.dock.painted = dock;
+            self.search_area = None;
+            self.pending.full = true;
+        }
         let rows = self.text_rows();
         let view_rows = self.content_rows();
         if view_rows != self.view.rows() {
@@ -2847,7 +2865,12 @@ impl App {
         }
         self.menu.toolbar_surface = Some((self.size.0, self.size.1, self.ui.scale.to_bits()));
         if let Some(native) = self.gfx.as_mut().and_then(|gfx| gfx.native.as_mut()) {
-            native.toolbar_tooltips(&self.menu.toolbar, &self.menu.labels);
+            if self.search_panel.is_open() {
+                let tools: Vec<_> = self.menu.toolbar.iter().copied().chain(self.search_view.tooltips()).collect();
+                native.toolbar_tooltips(&tools, &self.menu.labels);
+            } else {
+                native.toolbar_tooltips(&self.menu.toolbar, &self.menu.labels);
+            }
         }
         let hex_active = self.view.hex_active();
         let binary_pending = self.binary_pending();
@@ -2895,9 +2918,10 @@ impl App {
             || self.language_open()
             || self.palette_open()
             || self.settings_open()
-            || self.search_panel.is_open()
+            || self.search_covers_text()
             || self.logs.is_open()
             || self.save_path.is_some();
+        let search_card = self.search_covers_text().then(|| self.search_panel.counter(&self.view).label());
         let menu_list = self.menu.dropdown.is_some() || self.menu_area.is_some();
         let gpu_active = self.gpu_active();
         let projection_owns_body = !binary_pending && !hex_active && self.logs.owns_body();
@@ -2984,7 +3008,7 @@ impl App {
         let language_dirty = std::mem::take(&mut self.language_picker.dirty);
         let language_restore = language_dirty && !self.language_picker.is_open();
         if (palette_ui::palette_blocks_copy(palette_open, self.palette_area.is_some())
-            || search_ui::blocks_copy(self.search_panel.is_open(), self.search_area.is_some())
+            || search_ui::blocks_copy(search_card.is_some(), dock.is_none() && self.search_area.is_some())
             || self.context.is_open()
             || self.context_area.is_some()
             || self.language_picker.area.is_some()
@@ -3175,7 +3199,7 @@ impl App {
             (palette_dirty, &mut self.palette_area),
             (menu_dirty, &mut self.menu_area),
             (menu_dirty, &mut self.context_area),
-            (search_dirty, &mut self.search_area),
+            (search_dirty && dock.is_none(), &mut self.search_area),
             (language_restore, &mut self.language_picker.area),
             (logs_restore_area.is_some(), &mut logs_restore_area),
         ] {
@@ -3316,6 +3340,25 @@ impl App {
                 winit::dpi::PhysicalSize::new(caret.w as u32, caret.h as u32),
             );
         }
+        // Search surfaces come before the menus, which open above them.
+        if let Some(ui_font) = self.ui_font.as_mut() {
+            self.search_view.unfocused = self.search_unfocused;
+            let session = self.search.as_ref();
+            if let Some(area) = dock {
+                if p.full || search_dirty || content_restored {
+                    let view = &mut self.search_view;
+                    search_dock::draw(&self.search_panel, session, pixels, w, ui_font, theme, &self.ui, area, view);
+                    self.search_panel.set_page_rows(self.search_view.dock.visible);
+                    self.search_area = Some(area);
+                    damage.push(area);
+                }
+            } else if let Some(counter) = &search_card {
+                let (panel, view) = (&self.search_panel, &mut self.search_view);
+                self.search_area =
+                    search_view::draw(panel, counter, pixels, w, ui_font, theme, &self.ui, geometry.body, view);
+                damage.extend(self.search_area);
+            }
+        }
         if let (Some(dropdown), Some(ui_font)) = (self.menu.dropdown.as_ref(), self.ui_font.as_mut()) {
             menu::draw_dropdown(&self.menu, dropdown, &available, pixels, w, ui_font, theme, &self.ui);
             self.menu_area = Some(dropdown.area);
@@ -3422,24 +3465,6 @@ impl App {
                 &mut self.palette_view,
             );
             if let Some(area) = self.palette_area {
-                damage.push(area);
-            }
-        }
-        if self.search_panel.is_open() {
-            if let Some(ui_font) = self.ui_font.as_mut() {
-                self.search_view.unfocused = self.search_unfocused;
-                self.search_area = search_view::draw(
-                    &self.search_panel,
-                    pixels,
-                    (w, h),
-                    ui_font,
-                    theme,
-                    &self.ui,
-                    geometry.body.y,
-                    &mut self.search_view,
-                );
-            }
-            if let Some(area) = self.search_area {
                 damage.push(area);
             }
         }
@@ -4179,11 +4204,17 @@ fn draw_row_polished(
         }
     }
     let horizontal = view.line_offset(r);
+    let mut current_match = None;
     if let Some(editor) = view.editor()
         && let (Ok(range), Ok(selections)) = (editor.line_range(abs_row), editor.selection_ranges(abs_row))
         && !selections.is_empty()
     {
-        let sel_col = crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::Selection), SELECTION_BLEND);
+        let selected_match = rp.search_panel.zip(rp.workspace).is_some_and(|(panel, ws)| panel.match_selected(ws));
+        let sel_col = if selected_match {
+            crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::SearchMatch), CURRENT_BLEND)
+        } else {
+            crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::Selection), SELECTION_BLEND)
+        };
         let max_cols = columns.min(4096);
         let limit = text.len().min(max_cols.saturating_mul(256).min(64 * 1024));
         let slice = &text[..kwil_view_model::grid::boundary(text, limit)];
@@ -4209,6 +4240,7 @@ fn draw_row_polished(
             }
             cell_col + cell_width < max_cols
         });
+        current_match = bg_spans.last().copied().filter(|span| selected_match && span.color == sel_col);
     }
     for span in &bg_spans {
         let x0 = (text_x + span.start * cw).min(w);
@@ -4320,6 +4352,9 @@ fn draw_row_polished(
         }
     }
 
+    if let Some(span) = current_match {
+        frame_match(buf, w, Rect { x: text_x + span.start * cw, y, w: (span.end - span.start) * cw, h: ch }, theme);
+    }
     // Subtle bracket-match highlight ring around matched `()[]{}` cells.
     if let Some(pair) = rp.bracket_pair {
         let ring = chrome::mix(base_bg, theme_ui::rgb(theme, UiRole::Accent), 0x90);
@@ -4363,6 +4398,14 @@ fn draw_row_polished(
             }
         }
     }
+}
+
+/// Accent frame around the selected search match, over the glyphs' cells.
+fn frame_match(buf: &mut [u32], stride: usize, rect: Rect, theme: &kwil_core_commands::theme::Theme) {
+    let rect = Rect { w: rect.w.min(stride.saturating_sub(rect.x)), ..rect };
+    let color = theme_ui::rgb(theme, kwil_core_commands::theme::UiRole::Accent);
+    // Scales with the cell, so it stays visible at high DPI and zoom.
+    Canvas::new(buf, stride).ring(rect, 0, (rect.h / 16).max(1), color);
 }
 
 fn copy_rect_slice(dst: &mut [u32], src: &[u32], stride: usize, area: Rect) {
@@ -5396,6 +5439,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = (position.x.max(0.0) as usize, position.y.max(0.0) as usize);
+                if self.search_dock_drag() {
+                    self.update_pointer_cursor();
+                    return;
+                }
                 if self.language_owns_input() {
                     self.language_track();
                     self.update_pointer_cursor();
@@ -5407,7 +5454,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.menu.state.is_open() {
                     self.menu_track();
                 }
-                if self.search_panel.is_open() {
+                if self.search_panel.is_open() && !self.menu.state.is_open() {
                     let hover = search_view::hover(&self.search_view, self.pointer);
                     if hover != self.search_view.hover {
                         self.search_view.hover = hover;
@@ -5494,6 +5541,9 @@ impl ApplicationHandler<UserEvent> for App {
                 if state == ElementState::Pressed && self.menu.state.is_open() && self.menu_mouse(el) {
                     return;
                 }
+                if state == ElementState::Released && self.search_dock_release() {
+                    return;
+                }
                 if self.logs.owns_body() && !self.logs_blocked() {
                     if state == ElementState::Pressed {
                         self.pointer_down();
@@ -5509,14 +5559,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 if self.save_path.is_none() && self.search_panel.is_open() && state == ElementState::Pressed {
                     if self.search_mouse() {
-                        self.click_count.clear();
                         return;
                     }
-                    self.search_unfocused = true;
-                    self.search_dirty = true;
-                    if let Some(keys) = &mut self.keys {
-                        keys.cancel_pending();
-                        keys.set_context(kwil_core_commands::Context::Editor);
+                    // A menu opens above the panel and returns the keyboard to it.
+                    if !self.layout().menu.contains(self.pointer.0, self.pointer.1) {
+                        self.search_unfocus();
                     }
                 }
                 if self.settings_open() {
@@ -5786,6 +5833,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.cancel_logs_composition();
                 self.close_context();
                 self.drag = None;
+                self.search_dock_release();
                 self.selecting = false;
                 self.click_count.clear();
                 self.composing = false;
@@ -5867,16 +5915,7 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                     if search_hit {
-                        if self.search_panel.mode() == kwil_view_model::search_panel::SearchMode::Files && steps != 0 {
-                            let input = if steps < 0 {
-                                kwil_view_model::search_panel::SearchInput::RowPrevious
-                            } else {
-                                kwil_view_model::search_panel::SearchInput::RowNext
-                            };
-                            for _ in 0..steps.unsigned_abs().min(8) {
-                                self.search_input(input);
-                            }
-                        }
+                        self.search_wheel(steps);
                         return;
                     }
                     if self.palette_open() {

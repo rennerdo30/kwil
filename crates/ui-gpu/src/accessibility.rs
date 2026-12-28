@@ -12,9 +12,12 @@ const EDITOR: NodeId = NodeId(4);
 const STATUS: NodeId = NodeId(5);
 const OVERLAY: NodeId = NodeId(6);
 const QUERY: NodeId = NodeId(7);
+const SEARCH: NodeId = NodeId(8);
+const SEARCH_STATUS: NodeId = NodeId(9);
 const ROW: u64 = 1 << 32;
 const TAB: u64 = 2 << 32;
 const ITEM: u64 = 3 << 32;
+const FIND: u64 = 4 << 32;
 
 struct Handler {
     window: WindowId,
@@ -463,6 +466,7 @@ enum Target {
     Welcome(welcome_ui::Action),
     Prompt(String),
     Query,
+    Search(search_view::Target),
 }
 
 fn push_mapped_span(text: &mut String, positions: &mut Vec<u64>, span: &str, start: u64, end: u64, exact: bool) {
@@ -891,7 +895,12 @@ impl App {
                 .collect::<Vec<_>>()
                 .join("; ");
             tree.insert(STATUS, Role::Status, status, None).set_live(accesskit::Live::Polite);
-            root.extend([MENU, TABS, EDITOR, STATUS]);
+            root.extend([MENU, TABS, EDITOR]);
+            if self.search_panel.is_open() {
+                self.search_nodes(&mut tree);
+                root.push(SEARCH);
+            }
+            root.push(STATUS);
         }
         if dialog {
             if let Some(panel) = self.settings_panel.as_ref().filter(|panel| panel.is_open()) {
@@ -1107,6 +1116,79 @@ impl App {
         tree.focus.get_or_insert(if dialog { ROOT } else { EDITOR });
         tree
     }
+    /// The Find card or the docked folder search, from its painted controls.
+    fn search_nodes(&self, tree: &mut Snapshot) {
+        use kwil_view_model::search_panel::{SearchField, SearchMode};
+        use search_view::Target as Find;
+        let panel = &self.search_panel;
+        let files = panel.mode() == SearchMode::Files;
+        let title = match panel.mode() {
+            SearchMode::Find => "Find",
+            SearchMode::Replace => "Find and replace",
+            SearchMode::Files => "Find in files",
+        };
+        tree.insert(SEARCH, Role::Group, title, None);
+        let results = self.search.as_ref().and_then(|session| panel.tree(session));
+        let options = panel.options();
+        let mut children = Vec::new();
+        for (index, (_, target)) in self.search_view.hits.iter().enumerate() {
+            let target = *target;
+            let (role, name) = match target {
+                Find::Resize => continue,
+                Find::Field(_) => (Role::TextInput, target.name().into()),
+                Find::Result(row) => {
+                    let Some(name) = results.and_then(|tree| tree.describe(row, |path| panel.result_path(path))) else {
+                        continue;
+                    };
+                    (Role::ListBoxOption, name)
+                }
+                Find::Preview(row) => {
+                    let Some(row) = panel.results().get(row) else { continue };
+                    (Role::CheckBox, row.text().to_owned())
+                }
+                Find::ReplaceNext if files => (Role::Button, "Preview replacement".into()),
+                Find::ReplaceAll if files => (Role::Button, "Apply replacement".into()),
+                _ => (Role::Button, target.name().to_owned()),
+            };
+            let id = NodeId(FIND + index as u64);
+            let node = tree.insert(id, role, name, Some(Target::Search(target)));
+            let toggled = match target {
+                Find::Regex => Some(options.regex),
+                Find::Case => Some(options.case_sensitive),
+                Find::Word => Some(options.whole_word),
+                Find::Selection => Some(options.in_selection),
+                Find::ToggleReplace => Some(panel.visible_fields().contains(&SearchField::Replacement)),
+                Find::Preview(row) => panel.results().get(row).and_then(|row| row.included),
+                _ => None,
+            };
+            if let Some(on) = toggled {
+                node.set_toggled(if on { accesskit::Toggled::True } else { accesskit::Toggled::False });
+            }
+            let focused = match target {
+                Find::Field(field) => {
+                    node.set_value(panel.text(field).0);
+                    !panel.list_focused() && field == panel.field()
+                }
+                Find::Result(row) => {
+                    let selected = results.and_then(|tree| tree.selected()) == Some(row);
+                    node.set_selected(selected);
+                    selected && panel.list_focused()
+                }
+                _ => false,
+            };
+            if focused && self.search_focused() && !self.menu.state.is_open() {
+                tree.focus = Some(id);
+            }
+            children.push(id);
+        }
+        let mut status = if files { panel.status().to_owned() } else { panel.counter(&self.view).label() };
+        if let Some((message, _)) = panel.message().filter(|_| !files) {
+            status = format!("{message} {status}");
+        }
+        tree.insert(SEARCH_STATUS, Role::Status, status.trim_end(), None).set_live(accesskit::Live::Polite);
+        children.push(SEARCH_STATUS);
+        tree.children(SEARCH, children);
+    }
     pub(super) fn accessibility_event(&mut self, el: &ActiveEventLoop, event: accesskit_winit::Event) {
         let dialog = self.desktop_window.as_ref().is_some_and(|d| d.gfx.window.id() == event.window_id);
         let host = if dialog {
@@ -1187,6 +1269,12 @@ impl App {
                                     .position(|entry| matches!(entry, menu::Entry::Item(_, command) if *command == id))
                             {
                                 self.menu_set(menu::State::Open { menu, item: Some(item), keyboard: true }, true);
+                            }
+                        }
+                        Target::Search(target) => {
+                            // Focusing a button must not press it.
+                            if request.action == Action::Click || matches!(target, search_view::Target::Field(_)) {
+                                self.search_press(target);
                             }
                         }
                         Target::Tab(id) => {

@@ -15,6 +15,8 @@ pub(super) struct Placement {
     pub height: u32,
     pub scale: f64,
     pub maximized: bool,
+    /// Height of the docked search panel in DIPs, 0 while nobody resized it.
+    pub dock: u32,
 }
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Work {
@@ -48,6 +50,7 @@ impl Placement {
             height: work.height,
             scale: work.scale,
             maximized: false,
+            dock: 0,
         });
         Self {
             x: (i64::from(anchor.x) + (i64::from(anchor.width) - i64::from(width)) / 2) as i32,
@@ -56,6 +59,7 @@ impl Placement {
             height,
             scale: work.scale,
             maximized: false,
+            dock: 0,
         }
         .clamp(work)
     }
@@ -94,6 +98,7 @@ pub(super) fn capture(window: &Window) -> Option<Placement> {
         height: s.height,
         scale: window.scale_factor(),
         maximized: window.is_maximized(),
+        dock: 0,
     })
 }
 pub(super) fn fit_window(window: &Window, placement: Placement) {
@@ -106,13 +111,19 @@ pub(super) fn fit_window(window: &Window, placement: Placement) {
     window.set_maximized(placement.maximized);
 }
 fn encode(p: Placement) -> String {
-    format!("kwil-window-v1 {} {} {} {} {} {}\n", p.x, p.y, p.width, p.height, p.scale, u8::from(p.maximized))
+    let mut text =
+        format!("kwil-window-v1 {} {} {} {} {} {}", p.x, p.y, p.width, p.height, p.scale, u8::from(p.maximized));
+    // Absent until it is used, so an older Kwil still reads the file.
+    if p.dock != 0 {
+        text.push_str(&format!(" {}", p.dock));
+    }
+    text + "\n"
 }
 fn decode(bytes: &[u8]) -> io::Result<Placement> {
     let fail = || io::Error::new(io::ErrorKind::InvalidData, "Invalid saved window placement");
     let text = std::str::from_utf8(bytes).map_err(|_| fail())?;
     let f: Vec<_> = text.split_ascii_whitespace().collect();
-    if f.len() != 7 || f[0] != "kwil-window-v1" {
+    if !(7..=8).contains(&f.len()) || f[0] != "kwil-window-v1" {
         return Err(fail());
     }
     let p = Placement {
@@ -126,11 +137,13 @@ fn decode(bytes: &[u8]) -> io::Result<Placement> {
             "1" => true,
             _ => return Err(fail()),
         },
+        dock: f.get(7).map_or(Ok(0), |dock| dock.parse()).map_err(|_| fail())?,
     };
     if p.width == 0
         || p.height == 0
         || p.width > 100_000
         || p.height > 100_000
+        || p.dock > 100_000
         || !p.scale.is_finite()
         || !(0.25..=8.0).contains(&p.scale)
     {
@@ -266,6 +279,7 @@ impl App {
         } else {
             self.window_normal = Some(value);
         }
+        value.dock = self.search_view.dock.height.map_or(0, |height| height.round() as u32);
         self.window_latest = Some(value);
         if self.window_placement_loaded {
             self.flush_placement();
@@ -280,6 +294,11 @@ impl App {
     }
     pub(super) fn placement_loaded(&mut self, result: Result<Option<Placement>, String>) {
         self.window_placement_loaded = true;
+        if let Ok(Some(saved)) = &result
+            && saved.dock != 0
+        {
+            self.search_view.dock.height.get_or_insert(f64::from(saved.dock));
+        }
         let untouched =
             !self.window_touched && self.gfx.as_ref().and_then(|g| g.native.as_ref()).is_none_or(|n| !n.user_placed());
         match result {
@@ -319,12 +338,14 @@ mod tests {
     #[test]
     fn clamp_handles_removed_monitor_negative_origin_and_dpi_change() {
         let work = Work { x: -1920, y: 40, width: 1920, height: 1040, scale: 1.5 };
-        let p = Placement { x: 5000, y: -4000, width: 1400, height: 900, scale: 1.0, maximized: true }.clamp(work);
+        let p =
+            Placement { x: 5000, y: -4000, width: 1400, height: 900, scale: 1.0, maximized: true, dock: 9 }.clamp(work);
+        assert_eq!(p.dock, 9, "a panel height in DIPs does not follow the monitor");
         assert_eq!((p.x, p.y, p.width, p.height), (-1920, 40, 1920, 1040));
         assert!(p.maximized);
         let centered = Placement::centered(
             work,
-            Some(Placement { x: 0, y: 0, width: 800, height: 600, scale: 1.5, maximized: false }),
+            Some(Placement { x: 0, y: 0, width: 800, height: 600, scale: 1.5, maximized: false, dock: 0 }),
             (1080., 780.),
         );
         assert!(
@@ -336,9 +357,14 @@ mod tests {
     }
     #[test]
     fn corrupt_unbounded_and_nonfinite_geometry_is_rejected() {
-        let p = Placement { x: -1500, y: 200, width: 1200, height: 800, scale: 1.5, maximized: true };
+        let p = Placement { x: -1500, y: 200, width: 1200, height: 800, scale: 1.5, maximized: true, dock: 0 };
+        assert_eq!(decode(encode(p).as_bytes()).unwrap(), p);
+        assert_eq!(encode(p).split_whitespace().count(), 7, "an unused panel height keeps the old format");
+        let p = Placement { dock: 310, ..p };
         assert_eq!(decode(encode(p).as_bytes()).unwrap(), p);
         for text in [
+            "kwil-window-v1 0 0 800 800 1 0 -4",
+            "kwil-window-v1 0 0 800 800 1 0 310 1",
             "kwil-window-v1 0 0 0 800 1 0",
             "kwil-window-v1 0 0 800 800 NaN 0",
             "kwil-window-v1 0 0 800 800 1 3",
@@ -356,7 +382,7 @@ mod tests {
         ));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("state");
-        let a = Placement { x: -1800, y: 70, width: 1200, height: 900, scale: 1.25, maximized: false };
+        let a = Placement { x: -1800, y: 70, width: 1200, height: 900, scale: 1.25, maximized: false, dock: 0 };
         store(&path, a).unwrap();
         assert_eq!(load(&path).unwrap(), Some(a));
         let b = Placement { maximized: true, width: 1300, ..a };

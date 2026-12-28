@@ -1022,7 +1022,8 @@ impl App {
     /// Render admission for card-only repaints (LIB-HOOKS-R1 hunk 2). True
     /// while any overlay asked for a frame through its `Paint`.
     pub(super) fn overlay_paint_pending(&self) -> bool {
-        self.logs.body_paint.pending()
+        self.search_dirty
+            || self.logs.body_paint.pending()
             || self.logs.paint.pending()
             || self.settings_view.paint.pending()
             || self.palette_view.paint.pending()

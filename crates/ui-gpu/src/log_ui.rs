@@ -873,7 +873,7 @@ impl App {
             || self.view.file_prompt().is_some()
             || self.settings_open()
             || self.palette_open()
-            || self.search_panel.is_open()
+            || self.search_focused()
             || self.menu.state.is_open()
             || self.settings_choice_open()
     }
@@ -1050,7 +1050,7 @@ impl App {
         }
         // body_area() may already reserve this bar. Derive its unreserved top
         // from chrome, while ROOT's source-body width still owns split layout.
-        let mut source_area = chrome::layout(self.size, &self.ui, self.settings.tabs.layout).body;
+        let mut source_area = App::layout(self).body;
         source_area.width = self.body_area().width;
         let areas = layout(source_area, &self.ui, self.logs.open);
         self.logs.body_top = source_area.y;

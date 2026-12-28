@@ -96,7 +96,7 @@ impl App {
             || self.save_path.is_some()
             || self.settings_open()
             || self.palette_open()
-            || self.search_panel.is_open()
+            || self.search_area.is_some_and(|area| area.contains(self.pointer))
             || self.logs.is_open()
             || self.welcome.visible()
         {
