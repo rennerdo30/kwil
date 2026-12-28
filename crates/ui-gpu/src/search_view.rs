@@ -168,7 +168,7 @@ impl View {
             }
         })
     }
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(super) fn painted(&self, target: Target) -> Option<Rect> {
         self.hits.iter().find_map(|(rect, painted)| (*painted == target).then_some(*rect))
     }
