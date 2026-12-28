@@ -29,6 +29,10 @@ cargo +nightly fuzz run line_index -- -max_total_time=60 -max_len=4099
 cargo +nightly fuzz run encodings -- -max_total_time=60 -max_len=513
 ```
 
+On Linux add `--target x86_64-unknown-linux-gnu` when cargo-fuzz is a prebuilt
+musl binary: it builds for its own target by default, and the address sanitizer
+does not work with a static libc (KW-107).
+
 Run these on CI or a dedicated machine with cargo-fuzz installed, not as long
 local runs on the owner's PC. Each invocation is bounded internally as well.
 The scheduled workflow runs each target for 60 seconds and increases proptest
