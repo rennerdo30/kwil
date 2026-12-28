@@ -137,6 +137,10 @@ fn main() {
         ("Keyboard", "keyboard"),
         ("Sliders", "sliders"),
         ("SelectAll", "select-all"),
+        ("Plus", "plus"),
+        ("Minimize", "minimize"),
+        ("Maximize", "maximize"),
+        ("Restore", "restore"),
     ] {
         let path = dir.join(format!("{file}.svg"));
         println!("cargo:rerun-if-changed={}", path.display());

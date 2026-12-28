@@ -996,7 +996,7 @@ impl Flow<'_> {
                 self.y(),
                 self.right - self.left + 2 * self.unit,
                 self.height * self.step,
-                self.role(kwil_core_commands::theme::UiRole::TabBackground),
+                self.role(kwil_core_commands::theme::UiRole::GutterBackground),
             );
         }
         for depth in 0..self.quote {
@@ -1105,7 +1105,7 @@ impl Flow<'_> {
                     self.y(),
                     width,
                     self.height,
-                    self.role(kwil_core_commands::theme::UiRole::TabBackground),
+                    self.role(kwil_core_commands::theme::UiRole::GutterBackground),
                 );
             }
             let y = self.y();
@@ -1326,7 +1326,7 @@ impl Flow<'_> {
                     available,
                     row_height,
                     self.role(if row_index % 2 == 0 {
-                        kwil_core_commands::theme::UiRole::TabBackground
+                        kwil_core_commands::theme::UiRole::GutterBackground
                     } else {
                         kwil_core_commands::theme::UiRole::PanelBackground
                     }),

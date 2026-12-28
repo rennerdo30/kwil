@@ -29,6 +29,10 @@ pub(super) enum Icon {
     Keyboard,
     Sliders,
     SelectAll,
+    Plus,
+    Minimize,
+    Maximize,
+    Restore,
 }
 const ALL: &[Icon] = &[
     Icon::Close,
@@ -57,6 +61,10 @@ const ALL: &[Icon] = &[
     Icon::Keyboard,
     Icon::Sliders,
     Icon::SelectAll,
+    Icon::Plus,
+    Icon::Minimize,
+    Icon::Maximize,
+    Icon::Restore,
 ];
 #[derive(Clone, Copy)]
 enum Primitive {
@@ -176,6 +184,10 @@ mod tests {
             Icon::Keyboard,
             Icon::Sliders,
             Icon::SelectAll,
+            Icon::Plus,
+            Icon::Minimize,
+            Icon::Maximize,
+            Icon::Restore,
         ] {
             let mask = cache.get(icon, 24);
             assert!(mask.alpha.iter().any(|a| *a > 0));

@@ -1,7 +1,11 @@
-//! Native caption controls stay owned by winit/OS. All deferred Windows work
-//! lives in one UI-thread guard, which unregisters before the window dies.
+//! The native window frame. On Windows the title row replaces the caption while
+//! the system keeps the frame; elsewhere the caption controls stay with the OS.
+//! All Windows hooks live in one UI-thread guard, which unregisters before the
+//! window dies.
 #[cfg(windows)]
 pub(crate) mod file_dialog_windows;
+#[cfg(windows)]
+mod frame_windows;
 #[cfg(windows)]
 mod tooltips_windows;
 #[cfg(windows)]
@@ -12,6 +16,32 @@ pub(crate) use windows::*;
 #[cfg(not(windows))]
 pub(crate) fn decorate_window(_hwnd: isize, _dark: bool, _remote: bool, _dialog: bool) {}
 
+/// What the system leaves to the title row of the main window. In full screen
+/// macOS hides its window buttons and they slide in over the content.
+#[cfg(target_os = "macos")]
+pub(crate) fn caption(m: &super::chrome::Metrics, fullscreen: bool) -> super::chrome::Caption {
+    let lead = if fullscreen { 0 } else { m.dip(super::chrome::tok::TRAFFIC_LIGHTS) };
+    super::chrome::Caption { client: true, lead, button: 0 }
+}
+/// Linux keeps the title bar of its window manager or compositor.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn caption(_m: &super::chrome::Metrics, _fullscreen: bool) -> super::chrome::Caption {
+    Default::default()
+}
+#[cfg(windows)]
+pub(crate) fn caption(m: &super::chrome::Metrics, _fullscreen: bool) -> super::chrome::Caption {
+    frame_windows::caption(m)
+}
+
+/// The Win32 handle of `window`; 0 on other systems.
+pub(crate) fn hwnd(window: &winit::window::Window) -> isize {
+    match raw_window_handle::HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+        #[cfg(windows)]
+        Ok(raw_window_handle::RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+        _ => 0,
+    }
+}
+
 #[cfg(not(windows))]
 pub(crate) struct Native;
 #[cfg(not(windows))]
@@ -20,12 +50,18 @@ impl Native {
     pub fn in_size_move(&self) -> bool {
         false
     }
-    pub fn register(_hwnd: isize, _send: impl Fn(super::UserEvent) + Send + Sync + 'static) -> Self {
+    pub fn attach(_hwnd: isize, _send: impl Fn(super::UserEvent) + Send + Sync + 'static) -> Self {
         Self
     }
+    pub fn connect(&mut self) {}
+    pub fn title_state(&self) -> super::titlebar::State {
+        Default::default()
+    }
+    pub fn set_title_map(&self, _map: super::titlebar::Map) {}
     pub fn toolbar_tooltips(
         &mut self,
         _tools: &[super::menu::Tool],
+        _plus: Option<&super::menu::Tool>,
         _labels: &std::collections::HashMap<&'static str, String>,
     ) {
     }

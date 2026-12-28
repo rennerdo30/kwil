@@ -427,6 +427,19 @@ pub(super) fn toolbar(area: TabArea, titles: &[TabArea], m: &Metrics, available:
     tools
 }
 
+/// The + button after the last tab, described like a toolbar button so it gets
+/// the same tooltip with its shortcut.
+pub(super) fn new_tab_tool(area: TabArea) -> Option<Tool> {
+    (area.width > 0).then(|| Tool {
+        rect: tabs::rect(area),
+        icon: icons::Icon::Plus,
+        command: "file.new",
+        enabled: true,
+        selected: false,
+        label: None,
+    })
+}
+
 /// Markdown mode buttons: room needed for text labels, and one labelled button.
 const LABELLED_TOOLS_DIP: f64 = 260.0;
 const LABELLED_TOOL_DIP: f64 = 84.0;
@@ -666,14 +679,13 @@ pub(super) fn draw_bar(
     theme: &kwil_core_commands::theme::Theme,
     m: &Metrics,
     hover: Hover,
+    (bg, fg): (u32, u32),
 ) {
     use kwil_core_commands::theme::UiRole;
-    let bg = theme_ui::rgb(theme, UiRole::TabBackground);
-    let fg = theme_ui::rgb(theme, UiRole::TabForeground);
     let border = theme_ui::rgb(theme, UiRole::Border);
     let rect = tabs::rect(area);
     Canvas::new(pixels, stride).fill(rect, bg);
-    // Crisp 1px hairline separating the menu bar from the tab strip below.
+    // Crisp 1px hairline separating the menu row from the text below.
     Canvas::new(pixels, stride).fill(
         Rect { x: rect.x, y: (rect.y + rect.h).saturating_sub(m.line), w: rect.w, h: m.line.min(rect.h) },
         chrome::mix(bg, border, 0x80),

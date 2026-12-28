@@ -94,12 +94,16 @@ presentation and treating the worker/backing work as partial completion, rather 
 adding a native DXGI implementation in this package. `onscreen_takeover=false` is
 explicit in the trace. No GPU `PrintWindow` capture or switchover time is claimed.
 
-Native caption buttons, snap behavior and resizing remain OS-owned. Windows dark/light
-caption mode follows the configured theme/OS-follow setting; Mica is requested only
-locally, after settings resolve. Remote mode requests `DWMSBT_NONE`. DPI events rerasterize
-glyphs on a bounded worker (one load in flight). macOS keeps traffic lights/native
-fullscreen; Linux keeps winit's offered server-side or client-side decorations. Native
-menu-bar work and owner side-by-side acceptance stay with KW-32/KW-39.
+The title row (tabs, + and the window buttons) is client-drawn (KW-103). On Windows only
+the caption is removed (`platform/frame_windows.rs`): borders, shadow, corners, snapping,
+resizing and size animations remain OS-owned, and `WM_NCHITTEST` answers from the last drawn
+`titlebar::Map`. The frame is attached before the window is shown; session notifications,
+file drops and tooltips still wait for the first frame. Mica is requested only locally, after
+settings resolve. Remote mode requests `DWMSBT_NONE`. DPI events rerasterize glyphs on a
+bounded worker (one load in flight). macOS uses a full-size content view under a transparent
+title bar with native traffic lights and fullscreen; Linux keeps winit's offered server-side
+or client-side decorations above the same tab and menu rows. Dialogs keep native title bars.
+Owner side-by-side acceptance stays with KW-39.
 
 ## Dependency evidence
 

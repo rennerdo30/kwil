@@ -70,6 +70,7 @@ mod tabs;
 #[cfg(test)]
 mod test_support;
 mod theme_ui;
+mod titlebar;
 mod welcome;
 mod welcome_ui;
 mod wheel;
@@ -114,7 +115,6 @@ use softbuffer::{Context, Surface};
 use std::num::NonZeroU32;
 use std::sync::Arc as Rc;
 use winit::application::ApplicationHandler;
-use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
@@ -216,6 +216,12 @@ enum UserEvent {
     ResizeReady,
     #[cfg(windows)]
     WindowPlacementTouched,
+    /// A window button is hovered or pressed, or the window became (in)active.
+    #[cfg(windows)]
+    TitleChanged,
+    /// The title bar was pressed outside Kwil's own controls.
+    #[cfg(windows)]
+    TitlePressed,
     PaletteRoot(Result<std::path::PathBuf, String>),
     PaletteReady,
     ThemeReady,
@@ -266,7 +272,7 @@ impl UserEvent {
             | Self::DocumentReady
             | Self::LogReady => Policy::Wake,
             #[cfg(windows)]
-            Self::ResizeReady => Policy::Wake,
+            Self::ResizeReady | Self::TitleChanged | Self::TitlePressed => Policy::Wake,
             Self::Accessibility(_)
             | Self::PaletteRoot(_)
             | Self::SettingsPath(_)
@@ -311,6 +317,10 @@ impl UserEvent {
             Self::ResizeReady => "ResizeReady",
             #[cfg(windows)]
             Self::WindowPlacementTouched => "WindowPlacementTouched",
+            #[cfg(windows)]
+            Self::TitleChanged => "TitleChanged",
+            #[cfg(windows)]
+            Self::TitlePressed => "TitlePressed",
             Self::PaletteRoot(_) => "PaletteRoot",
             Self::PaletteReady => "PaletteReady",
             Self::ThemeReady => "ThemeReady",
@@ -1355,6 +1365,7 @@ impl App {
                 zoom::start_font_rasterization(font_size, self.settings.font.size, window.scale_factor(), self.zoom);
         }
         self.ui = chrome::Metrics::new(window.scale_factor());
+        self.ui.caption = platform::caption(&self.ui, window.fullscreen().is_some());
         if let Some(ui_font_size) = self.ui_font_size.take() {
             let _ = ui_font_size.try_send(self.ui.text_px());
         }
@@ -1490,11 +1501,8 @@ impl App {
             None
         };
         self.start_document_at(root);
-        let proxy = self.proxy.clone();
-        if let Some(gfx) = self.gfx.as_mut() {
-            gfx.native = Some(platform::Native::register(gfx.hwnd, move |e| {
-                let _ = proxy.send_event(e);
-            }));
+        if let Some(native) = self.gfx.as_mut().and_then(|gfx| gfx.native.as_mut()) {
+            native.connect();
         }
         self.apply_native_theme();
         (self.on_event)(GuiEvent::RenderPolicyChanged(self.policy.clone()));
@@ -1680,8 +1688,25 @@ impl App {
         )
     }
 
+    /// Hover, press, focus and maximised state of the client-drawn title row.
+    fn title_state(&self) -> titlebar::State {
+        self.gfx.as_ref().and_then(|gfx| gfx.native.as_ref()).map_or_else(Default::default, |n| n.title_state())
+    }
+
+    /// Runs a window button for assistive technology; pointer clicks on it
+    /// arrive as native system commands instead.
+    fn window_button(&mut self, el: &ActiveEventLoop, button: titlebar::Button) {
+        let Some(gfx) = &self.gfx else { return };
+        match button {
+            titlebar::Button::Minimize => gfx.window.set_minimized(true),
+            titlebar::Button::Maximize => gfx.window.set_maximized(!gfx.window.is_maximized()),
+            titlebar::Button::Close => self.request_close(el, false),
+        }
+    }
+
     /// Current tab strip, built exactly as it is drawn.
     fn tab_frame(&mut self) -> tabs::Frame {
+        let title = self.title_state();
         let mut frame = tabs::frame(
             &self.view,
             self.size,
@@ -1690,6 +1715,7 @@ impl App {
             self.settings.tabs.layout,
             self.ui_font.as_mut(),
             self.hover,
+            title,
         );
         let body = self.body_area();
         frame.geometry.body = body;
@@ -1847,6 +1873,7 @@ impl App {
                 | chrome::Hover::Close(_)
                 | chrome::Hover::Previous
                 | chrome::Hover::Next
+                | chrome::Hover::NewTab
                 | chrome::Hover::Status(_)
                 | chrome::Hover::CompareToggle(_)
                 | chrome::Hover::VerticalThumb
@@ -1989,7 +2016,9 @@ impl App {
         self.close_language();
         self.drag = None;
         self.selecting = false;
+        let fullscreen = self.gfx.as_ref().is_some_and(|gfx| gfx.window.fullscreen().is_some());
         self.ui = chrome::Metrics::new(scale_factor);
+        self.ui.caption = platform::caption(&self.ui, fullscreen);
         self.reload_ui_font();
         self.chrome_dirty = true;
         let rows = self.content_rows();
@@ -2844,7 +2873,8 @@ impl App {
         }
         self.menu.toolbar_surface = Some((self.size.0, self.size.1, self.ui.scale.to_bits()));
         if let Some(native) = self.gfx.as_mut().and_then(|gfx| gfx.native.as_mut()) {
-            native.toolbar_tooltips(&self.menu.toolbar, &self.menu.labels);
+            let plus = self.chrome_frame.as_ref().and_then(|frame| menu::new_tab_tool(frame.plus));
+            native.toolbar_tooltips(&self.menu.toolbar, plus.as_ref(), &self.menu.labels);
         }
         let hex_active = self.view.hex_active();
         let binary_pending = self.binary_pending();
@@ -3161,8 +3191,7 @@ impl App {
         if p.full || chrome_changed {
             draw_chrome(chrome_frame, &self.menu, pixels, w, self.ui_font.as_mut(), theme, &self.ui, hover);
             if !p.full {
-                damage.push(tabs::rect(lay.menu));
-                damage.push(tabs::rect(geometry.chrome));
+                damage.extend([lay.title, lay.menu, geometry.chrome].map(tabs::rect));
             }
         }
         // Overlays leave by restoring body and chrome pixels underneath them.
@@ -3475,6 +3504,13 @@ impl App {
         {
             damage.push(area);
         }
+        if let Some(native) = &gfx.native {
+            // The native frame hit-tests what is on screen, cards included.
+            let cards = [self.palette_area, self.menu_area, self.context_area, self.search_area];
+            let cards = cards.into_iter().chain([self.language_picker.area]).flatten();
+            let tools: Vec<Rect> = self.menu.toolbar.iter().map(|tool| tool.rect).chain(cards).collect();
+            native.set_title_map(chrome_frame.title_map(&self.menu.titles, &tools));
+        }
         let mut rects: Vec<_> = damage.iter().filter_map(|area| area.to_softbuffer()).collect();
         #[cfg(feature = "gpu")]
         if !rects.is_empty()
@@ -3704,7 +3740,8 @@ fn spawn_ui_fallback(proxy: &HostProxy, id: u64, include_symbols: bool) {
     });
 }
 
-/// Menu bar and tab strip; both depend only on chrome metrics and UI text.
+/// Title row, tab strip and menu bar; all depend only on chrome metrics, the
+/// window state and UI text.
 #[allow(clippy::too_many_arguments)]
 fn draw_chrome(
     frame: &tabs::Frame,
@@ -3716,8 +3753,9 @@ fn draw_chrome(
     ui: &chrome::Metrics,
     hover: chrome::Hover,
 ) {
-    menu::draw_bar(bar, frame.layout.menu, pixels, stride, font.as_deref_mut(), theme, ui, hover);
-    tabs::draw(frame, pixels, stride, font, theme, ui);
+    tabs::draw(frame, pixels, stride, font.as_deref_mut(), theme, ui);
+    let surface = tabs::menu_surface(theme, frame.kind);
+    menu::draw_bar(bar, frame.layout.menu, pixels, stride, font, theme, ui, hover, surface);
 }
 
 fn horizontal_extent(view: &View, columns: usize, tab_size: usize) -> (u64, u64) {
@@ -4636,6 +4674,13 @@ impl ApplicationHandler<UserEvent> for App {
                 attrs = attrs.with_active(false).with_skip_taskbar(true);
             }
         }
+        #[cfg(target_os = "macos")]
+        {
+            use winit::platform::macos::WindowAttributesExtMacOS;
+            // The content reaches under a transparent title bar; the system keeps
+            // drawing the window buttons over it.
+            attrs = attrs.with_titlebar_transparent(true).with_title_hidden(true).with_fullsize_content_view(true);
+        }
 
         #[cfg(all(target_os = "macos", feature = "frame-harness"))]
         trace::mark("window creation entered");
@@ -4650,6 +4695,11 @@ impl ApplicationHandler<UserEvent> for App {
 
         #[cfg(all(target_os = "macos", feature = "frame-harness"))]
         trace::mark("window created");
+        let hwnd = platform::hwnd(&window);
+        let proxy = self.proxy.clone();
+        let native = platform::Native::attach(hwnd, move |event| {
+            let _ = proxy.send_event(event);
+        });
         // Start font rasterization right after window creation on all platforms
         // so workers overlap with placement, accessibility, and surface setup.
         self.start_startup_fonts(&window);
@@ -4682,11 +4732,6 @@ impl ApplicationHandler<UserEvent> for App {
                 return;
             }
         };
-        let hwnd = match raw_window_handle::HasWindowHandle::window_handle(&*window).map(|h| h.as_raw()) {
-            #[cfg(windows)]
-            Ok(raw_window_handle::RawWindowHandle::Win32(h)) => h.hwnd.get(),
-            _ => 0,
-        };
         #[cfg(windows)]
         if self.opts.hidden {
             cloak_and_show(hwnd);
@@ -4698,7 +4743,7 @@ impl ApplicationHandler<UserEvent> for App {
             macos_presenter: Default::default(),
             #[cfg(all(windows, feature = "gpu"))]
             gpu_canvas: None,
-            native: None,
+            native: Some(native),
             window,
             surface,
             hwnd,
@@ -4741,6 +4786,25 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::WindowPlacementTouched => {
                 self.window_touched = true;
                 Damage::default()
+            }
+            #[cfg(windows)]
+            UserEvent::TitleChanged => {
+                // The next frame compares the title state and repaints that row.
+                // Ask the main window itself: behind an open dialog, which takes
+                // `request_frame`, its title row turns inactive.
+                self.chrome_dirty = true;
+                self.accessibility_dirty = true;
+                if let Some(gfx) = &self.gfx {
+                    self.redraw_requested = true;
+                    gfx.window.request_redraw();
+                }
+                return;
+            }
+            #[cfg(windows)]
+            UserEvent::TitlePressed => {
+                self.close_context();
+                self.menu_set(menu::State::Closed, false);
+                return;
             }
             UserEvent::SearchReady => {
                 self.search_ready();
@@ -5350,6 +5414,11 @@ impl ApplicationHandler<UserEvent> for App {
                 self.remember_placement();
             }
             WindowEvent::Resized(sz) => {
+                // macOS enters and leaves full screen with a resize.
+                #[cfg(target_os = "macos")]
+                if let Some(gfx) = &self.gfx {
+                    self.ui.caption = platform::caption(&self.ui, gfx.window.fullscreen().is_some());
+                }
                 self.theme_hits.clear();
                 self.remember_placement();
                 self.close_context();
@@ -5551,6 +5620,15 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         self.sync_file_ui();
                         self.apply(Damage { full: true, status: true, ..Default::default() });
+                        return;
+                    }
+                    if frame.plus.contains(self.pointer.0, self.pointer.1) {
+                        self.click_count.clear();
+                        self.run_menu_command(Some(el), "file.new");
+                        return;
+                    }
+                    #[cfg(target_os = "macos")]
+                    if self.title_pressed(&frame) {
                         return;
                     }
                     if let Some(&(_, _, command)) =
@@ -5988,6 +6066,25 @@ fn glyph_damage(font: &mut Font, tile: shaping::Tile, rows: usize) -> Damage {
 }
 
 impl App {
+    /// Free space in the title row moves the window; a double click zooms it.
+    /// Windows gets the same from hit codes, so this is for macOS only.
+    #[cfg(target_os = "macos")]
+    fn title_pressed(&mut self, frame: &tabs::Frame) -> bool {
+        let tools: Vec<Rect> = self.menu.toolbar.iter().map(|tool| tool.rect).collect();
+        if !frame.title_map(&self.menu.titles, &tools).free(self.pointer) {
+            return false;
+        }
+        const DOUBLE_CLICK: u8 = 2;
+        let clicks = self.click_count.register(std::time::Instant::now(), self.pointer, self.ui.xs);
+        if let Some(gfx) = &self.gfx {
+            if clicks == DOUBLE_CLICK {
+                gfx.window.set_maximized(!gfx.window.is_maximized());
+            } else {
+                let _ = gfx.window.drag_window();
+            }
+        }
+        true
+    }
     fn resize_surface(&mut self) {
         let (w, h) = self.size;
         if let (Some(g), Some(w), Some(h)) = (&mut self.gfx, NonZeroU32::new(w as u32), NonZeroU32::new(h as u32)) {

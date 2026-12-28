@@ -12,6 +12,8 @@ const EDITOR: NodeId = NodeId(4);
 const STATUS: NodeId = NodeId(5);
 const OVERLAY: NodeId = NodeId(6);
 const QUERY: NodeId = NodeId(7);
+const NEW_TAB: NodeId = NodeId(8);
+const WINDOW_BUTTONS: [NodeId; 3] = [NodeId(9), NodeId(10), NodeId(11)];
 const ROW: u64 = 1 << 32;
 const TAB: u64 = 2 << 32;
 const ITEM: u64 = 3 << 32;
@@ -453,6 +455,7 @@ enum Target {
     Editor,
     Menu(usize),
     Command(&'static str),
+    Window(titlebar::Button),
     Tab(kwil_view_model::SessionDocumentId),
     Palette(kwil_core_commands::palette::PaletteAction),
     Setting(usize),
@@ -736,6 +739,7 @@ impl App {
                 tabs.push(id);
             }
             tree.children(TABS, tabs);
+            tree.insert(NEW_TAB, Role::Button, "New file", Some(Target::Command("file.new")));
             let hex_active = self.view.hex_active();
             tree.insert(
                 EDITOR,
@@ -891,7 +895,17 @@ impl App {
                 .collect::<Vec<_>>()
                 .join("; ");
             tree.insert(STATUS, Role::Status, status, None).set_live(accesskit::Live::Polite);
-            root.extend([MENU, TABS, EDITOR, STATUS]);
+            root.extend([MENU, TABS, NEW_TAB, EDITOR, STATUS]);
+            // Buttons the system draws are announced by the system.
+            if self.ui.caption.button > 0 {
+                let maximize = if self.title_state().maximized { "Restore" } else { "Maximize" };
+                for ((id, button), name) in
+                    WINDOW_BUTTONS.into_iter().zip(titlebar::BUTTONS).zip(["Minimize", maximize, "Close"])
+                {
+                    tree.insert(id, Role::Button, name, Some(Target::Window(button)));
+                    root.push(id);
+                }
+            }
         }
         if dialog {
             if let Some(panel) = self.settings_panel.as_ref().filter(|panel| panel.is_open()) {
@@ -1187,6 +1201,11 @@ impl App {
                                     .position(|entry| matches!(entry, menu::Entry::Item(_, command) if *command == id))
                             {
                                 self.menu_set(menu::State::Open { menu, item: Some(item), keyboard: true }, true);
+                            }
+                        }
+                        Target::Window(button) => {
+                            if request.action == Action::Click {
+                                self.window_button(el, button);
                             }
                         }
                         Target::Tab(id) => {
