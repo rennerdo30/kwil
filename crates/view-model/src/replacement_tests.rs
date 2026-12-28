@@ -371,6 +371,38 @@ fn formatting_document_worker_returns_exact_editor_and_one_undo_edit() {
 }
 
 #[test]
+fn large_text_commands_run_on_the_worker_and_small_ones_do_not() {
+    let root = Scratch::new();
+    let (mut workspace, receiver) = real_workspace(&root);
+    let id = workspace.active_id();
+    let lines: Vec<String> = (0..20_000).rev().map(|n| format!("word {n:05}")).collect();
+    let original = lines.join("\n");
+    workspace
+        .execute("edit.insert", &crate::CommandArgs { text: Some(original.clone()), ..Default::default() }, 1)
+        .unwrap();
+    assert!(!workspace.start_text_command("edit.selectWord").unwrap(), "other commands are not its business");
+    assert!(!workspace.start_text_command("edit.upperCase").unwrap(), "one word is done at once");
+    assert!(workspace.start_text_command("edit.sortLinesAscending").unwrap());
+    assert!(workspace.editor().is_none(), "the worker owns the editor meanwhile");
+    drive(&mut workspace, &receiver, |workspace| !workspace.search_replacement_pending());
+    assert_eq!(workspace.view(id).unwrap().notice(), "Lines sorted");
+    let mut sorted = lines;
+    sorted.sort();
+    assert_eq!(bytes(&workspace, id), sorted.join("\n").as_bytes());
+    workspace.execute("edit.undo", &crate::CommandArgs::default(), 1).unwrap();
+    assert_eq!(bytes(&workspace, id), original.as_bytes(), "one undo step, also after the worker");
+    workspace.execute("edit.redo", &crate::CommandArgs::default(), 1).unwrap();
+
+    // A refusal comes back with the editor and says why.
+    workspace.execute("edit.selectAll", &crate::CommandArgs::default(), 1).unwrap();
+    assert!(workspace.start_text_command("edit.upperCase").unwrap());
+    drive(&mut workspace, &receiver, |workspace| !workspace.search_replacement_pending());
+    assert!(bytes(&workspace, id).starts_with(b"WORD 00000\n"));
+    assert_eq!(workspace.view(id).unwrap().notice(), "Case changed");
+    stop(workspace, &receiver);
+}
+
+#[test]
 fn formatting_full_queue_preserves_editor_and_undo_history_until_automatic_admission() {
     let (mut workspace, receiver) = channel_workspace(1);
     let id = workspace.active_id();

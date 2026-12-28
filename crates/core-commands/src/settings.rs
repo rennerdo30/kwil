@@ -105,6 +105,7 @@ group!(EditorSettings {
     show_whitespace: bool = false,
     indent_guides: bool = true,
     highlight_occurrences: bool = true,
+    auto_close_brackets: bool = true,
     trim_trailing_whitespace_on_save: bool = false
 });
 group!(FilesSettings {
@@ -463,6 +464,7 @@ fn known(path: &str) -> &'static [&'static str] {
             "show_whitespace",
             "indent_guides",
             "highlight_occurrences",
+            "auto_close_brackets",
             "trim_trailing_whitespace_on_save",
         ],
         "files" => &["small_file_threshold_bytes", "backup", "restore_session", "journal_interval_seconds"],

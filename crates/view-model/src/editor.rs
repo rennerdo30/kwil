@@ -23,9 +23,13 @@ mod formatting;
 mod hex;
 mod replacement;
 mod saved_lines;
+mod text_commands;
+mod typing;
 use compound::CompoundEdit;
 use saved_lines::{EditLines, SavedLines};
 pub use saved_lines::{LineChange, LineRun};
+pub use text_commands::{MATCH_SCAN_BYTES, TEXT_COMMAND_BYTES, TextCommand};
+use typing::FreshPair;
 #[cfg(test)]
 mod receipt_delivery_tests;
 pub(crate) mod receipts;
@@ -380,6 +384,8 @@ pub enum Motion {
 #[derive(Clone, Debug, Default)]
 pub struct CommandArgs {
     pub text: Option<String>,
+    /// `text` is one key press. Pasted and composed text stays exact.
+    pub typed: bool,
     /// One-based line and column (palette/CLI convention).
     pub line: Option<u64>,
     pub column: Option<u64>,
@@ -511,6 +517,7 @@ pub struct Editor {
     box_column: Option<u64>,
     receipts: ReceiptState,
     compound: Option<CompoundEdit>,
+    fresh_pairs: Vec<FreshPair>,
     saved_lines: SavedLines,
     // Edits made while a save is in flight, for the text that save writes.
     lines_after_request: Option<SavedLines>,
@@ -544,6 +551,7 @@ impl Editor {
             box_column: None,
             receipts: ReceiptState::default(),
             compound: None,
+            fresh_pairs: Vec::new(),
             saved_lines,
             lines_after_request: None,
         }
@@ -587,6 +595,7 @@ impl Editor {
             metadata_add(&mut bytes, compound.document_metadata_bytes()?)?;
         }
         metadata_add(&mut bytes, self.receipts.document_metadata_bytes()?)?;
+        metadata_add(&mut bytes, metadata_capacity::<FreshPair>(self.fresh_pairs.capacity())?)?;
         for lines in std::iter::once(&self.saved_lines).chain(&self.lines_after_request) {
             metadata_add(&mut bytes, metadata_capacity::<LineRun>(lines.capacity())?)?;
         }
@@ -667,6 +676,7 @@ impl Editor {
         self.cursors = vec![Cursor::caret(0)];
         self.primary = 0;
         self.top = 0;
+        self.fresh_pairs.clear();
         self.saved_lines = SavedLines::default();
         self.lines_after_request = None;
         self.document = document;
@@ -781,6 +791,7 @@ impl Editor {
         self.primary = state.primary;
         self.document.revision = state.revision;
         self.box_column = state.box_column;
+        self.fresh_pairs.clear();
     }
     fn end_burst(&mut self) {
         self.burst = None;
@@ -807,6 +818,7 @@ impl Editor {
     fn normalize(&mut self) {
         self.note_external_cursor_change();
         normalize_cursor_set(&mut self.cursors, &mut self.primary);
+        self.forget_left_pairs();
     }
 
     fn cursor_rows(&self) -> io::Result<Vec<u64>> {
@@ -925,6 +937,7 @@ impl Editor {
             }
             c.desired_column = None;
         }
+        self.follow_fresh_pairs(&plan);
         self.normalize();
         if !compound {
             self.document.changed();
@@ -1063,6 +1076,7 @@ impl Editor {
         }
         self.document.buffer.commit();
         self.cursors = cursors;
+        self.fresh_pairs.clear();
         self.normalize();
         self.document.changed();
         self.box_column = None;
@@ -1102,11 +1116,7 @@ impl Editor {
         kwil_core_text::with_checked_read_batch(|| self.insert_bytes(text.as_bytes(), Some(at)))
     }
     fn insert_bytes(&mut self, bytes: &[u8], at: Option<Duration>) -> io::Result<Damage> {
-        let continuing = at.is_some_and(|at| {
-            self.burst.as_ref().is_some_and(|(previous, cursors)| {
-                *cursors == self.cursors && at.checked_sub(*previous).is_some_and(|gap| gap <= BURST_GAP)
-            })
-        });
+        let continuing = at.is_some_and(|at| self.continues_burst(at));
         let data: Arc<[u8]> = Arc::from(bytes);
         let snapshot = self.document.snapshot();
         let edits = self
@@ -1129,6 +1139,12 @@ impl Editor {
             })
             .collect::<io::Result<Vec<_>>>()?;
         let d = self.apply(edits, at, true)?;
+        self.note_typed(bytes, at, continuing);
+        Ok(d)
+    }
+
+    /// Keep what `edit.repeat` inserts again.
+    fn note_typed(&mut self, bytes: &[u8], at: Option<Duration>, continuing: bool) {
         if !bytes.is_empty() {
             if self.mode == Mode::Insert {
                 if self.inserted.len() + bytes.len() <= 8 << 20 {
@@ -1149,32 +1165,87 @@ impl Editor {
                 }
             }
         }
-        Ok(d)
     }
 
     pub fn newline(&mut self) -> io::Result<Damage> {
         let s = self.document.snapshot();
         let mut edits = Vec::new();
+        let mut back = Vec::new();
         for c in &self.cursors {
             let mut bytes = self.document.line_ending.bytes().to_vec();
-            if self.settings.editor.auto_indent {
-                let bounds = text::line(&s, text::row(&s, c.selection().start)?)?;
-                let sample = text::read(&s, bounds.start..bounds.end.min(bounds.start + text::WINDOW), text::WINDOW)?;
-                let mut columns = 0;
-                let tab = usize::from(self.settings.editor.tab_size.max(1));
-                for b in sample.iter().take_while(|&&b| b == b' ' || b == b'\t') {
-                    columns += if *b == b'\t' { tab - columns % tab } else { 1 };
+            bytes.extend(self.indentation(&s, text::row(&s, c.selection().start)?)?);
+            let mut after = 0;
+            if c.is_caret() && self.fresh_braces_at(&s, c.head)? {
+                let closing = bytes.clone();
+                if self.settings.editor.auto_indent {
+                    bytes.extend(self.indent_unit());
                 }
-                if self.settings.editor.insert_spaces {
-                    bytes.extend(std::iter::repeat_n(b' ', columns));
-                } else {
-                    bytes.extend(std::iter::repeat_n(b'\t', columns / tab));
-                    bytes.extend(std::iter::repeat_n(b' ', columns % tab));
-                }
+                bytes.extend_from_slice(&closing);
+                after = closing.len() as u64;
             }
             edits.push(Edit::bytes(c.selection(), &bytes));
+            back.push(after);
         }
-        self.apply(edits, None, true)
+        let damage = self.apply(edits, None, true)?;
+        if back.iter().any(|back| *back > 0) {
+            self.place_carets(&back);
+        }
+        Ok(damage)
+    }
+
+    /// The blanks a new line below `row` starts with.
+    fn indentation(&self, s: &Snapshot, row: u64) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        if self.settings.editor.auto_indent {
+            let bounds = text::line(s, row)?;
+            let sample = text::read(s, bounds.start..bounds.end.min(bounds.start + text::WINDOW), text::WINDOW)?;
+            let mut columns = 0;
+            let tab = usize::from(self.settings.editor.tab_size.max(1));
+            for b in sample.iter().take_while(|&&b| b == b' ' || b == b'\t') {
+                columns += if *b == b'\t' { tab - columns % tab } else { 1 };
+            }
+            if self.settings.editor.insert_spaces {
+                bytes.extend(std::iter::repeat_n(b' ', columns));
+            } else {
+                bytes.extend(std::iter::repeat_n(b'\t', columns / tab));
+                bytes.extend(std::iter::repeat_n(b' ', columns % tab));
+            }
+        }
+        Ok(bytes)
+    }
+    fn indent_unit(&self) -> Vec<u8> {
+        if self.settings.editor.insert_spaces {
+            vec![b' '; usize::from(self.settings.editor.tab_size.max(1))]
+        } else {
+            vec![b'\t']
+        }
+    }
+
+    /// An empty, indented line above or below every line with a cursor.
+    pub fn insert_line(&mut self, above: bool) -> io::Result<Damage> {
+        let s = self.document.snapshot();
+        let ending = self.document.line_ending.bytes();
+        let mut rows = self.cursors.iter().map(|c| text::row(&s, c.head)).collect::<io::Result<Vec<_>>>()?;
+        let primary = rows[self.primary];
+        rows.sort_unstable();
+        rows.dedup();
+        let mut edits = Vec::new();
+        let mut cursors = Vec::new();
+        let mut shift = 0;
+        for &row in &rows {
+            let indent = self.indentation(&s, row)?;
+            let line = text::line(&s, row)?;
+            let (at, bytes) =
+                if above { (line.start, [&indent, ending].concat()) } else { (line.end, [ending, &indent].concat()) };
+            shift += bytes.len() as u64;
+            cursors.push(Cursor::caret(at + shift - if above { ending.len() as u64 } else { 0 }));
+            edits.push(Edit::bytes(at..at, &bytes));
+        }
+        self.apply_and_place(edits, |editor| {
+            editor.primary = rows.partition_point(|row| *row < primary);
+            editor.cursors = cursors;
+            Ok(())
+        })
     }
 
     pub fn delete(&mut self, backwards: bool, word: bool) -> io::Result<Damage> {
@@ -1185,6 +1256,8 @@ impl Editor {
             .map(|c| {
                 let range = if !c.is_caret() {
                     c.selection()
+                } else if backwards && !word && self.empty_pair_at(&s, c.head)? {
+                    c.head - 1..c.head + 1
                 } else if backwards {
                     (if word { text::word_backward(&s, c.head)? } else { text::previous(&s, c.head)? })..c.head
                 } else {

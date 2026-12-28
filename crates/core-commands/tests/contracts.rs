@@ -249,6 +249,11 @@ fn reviewed_presets_match_windows_shortcuts() {
         ("f1", "view.commandPalette"),
         ("ctrl+alt+up", "edit.addCursorAbove"),
         ("ctrl+alt+down", "edit.addCursorBelow"),
+        ("ctrl+l", "edit.selectLine"),
+        ("ctrl+shift+l", "edit.selectAllMatches"),
+        ("ctrl+shift+z", "edit.redo"),
+        ("ctrl+enter", "edit.insertLineBelow"),
+        ("ctrl+shift+enter", "edit.insertLineAbove"),
     ];
     let notepad = [
         ("ctrl+shift+s", "file.saveAll"),
@@ -269,6 +274,8 @@ fn reviewed_presets_match_windows_shortcuts() {
         ("shift+tab", "edit.outdent"),
         ("ctrl+shift+up", "edit.moveLineUp"),
         ("ctrl+shift+down", "edit.moveLineDown"),
+        ("ctrl+u", "edit.lowerCase"),
+        ("ctrl+shift+u", "edit.upperCase"),
     ];
     for (preset, extra) in [(Preset::VsCode, vscode.as_slice()), (Preset::NotepadPlusPlus, notepad.as_slice())] {
         let map = Keymap::preset(preset).unwrap();

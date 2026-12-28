@@ -592,6 +592,7 @@ impl Editor {
         }
         if prepared.changed {
             std::mem::swap(&mut self.cursors, &mut prepared.cursors);
+            self.fresh_pairs.clear();
             self.primary = prepared.primary;
             self.box_column = None;
             std::mem::swap(&mut self.redo, &mut prepared.retired_redo);

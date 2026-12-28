@@ -2495,9 +2495,29 @@ impl App {
         input::translate(key, text, mods, false).map_or(UnboundKey::Ignore, UnboundKey::Edit)
     }
 
+    /// Large sorts, case changes and match searches go to the worker.
+    fn dispatch_text_command(&mut self, id: &str) -> bool {
+        let other_body = self.view.hex_active() || self.view.compare.open || self.logs.owns_body();
+        if other_body || kwil_view_model::TextCommand::from_id(id).is_none() {
+            return false;
+        }
+        if self.preview_blocks_command(id) || self.wrap_command(id, 1, false) {
+            return true;
+        }
+        match self.view.start_text_command(id) {
+            Ok(false) => return false,
+            Ok(true) => self.apply(Damage { status: true, ..Default::default() }),
+            Err(error) => {
+                let damage = self.view.set_notice(error.to_string());
+                self.apply(damage);
+            }
+        }
+        true
+    }
+
     fn dispatch_format(&mut self, id: &str) -> bool {
         if !matches!(id, "edit.formatDocument" | "edit.formatSelection") {
-            return false;
+            return self.dispatch_text_command(id);
         }
         if self.preview_blocks_command(id) || self.wrap_command(id, 1, false) {
             return true;
@@ -2527,6 +2547,7 @@ impl App {
         if self.hex_edit(&action) {
             return;
         }
+        let typed = matches!(action, input::Action::Text(_));
         let (id, text) = match action {
             input::Action::Command(id) => (id, None),
             input::Action::Text(text) => ("edit.insert", Some(text)),
@@ -2557,8 +2578,13 @@ impl App {
         if self.wrap_command(id, 1, self.mods.shift_key()) {
             return;
         }
-        let args =
-            CommandArgs { text, at: self.started.elapsed(), extend: self.mods.shift_key(), ..Default::default() };
+        let args = CommandArgs {
+            text,
+            typed,
+            at: self.started.elapsed(),
+            extend: self.mods.shift_key(),
+            ..Default::default()
+        };
         let result = if matches!(id, "edit.copy" | "edit.cut" | "edit.paste") {
             let hwnd = self.gfx.as_ref().map_or(0, |gfx| gfx.hwnd);
             self.view
