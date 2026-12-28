@@ -1,6 +1,7 @@
 //! Multiple cursors with the mouse. Alt+click adds or removes a cursor,
 //! Alt+drag selects a rectangle and Shift+Alt+drag starts it at the caret.
 use super::*;
+use kwil_view_model::visual_rows::CaretAffinity;
 
 const EDGE_SCROLL: std::time::Duration = std::time::Duration::from_millis(50);
 const EDGE_SCROLL_MAX_ROWS: usize = 8;
@@ -40,7 +41,7 @@ impl App {
         }
         let Some(editor) = self.view.editor() else { return };
         let head = editor.primary_cursor().head;
-        let caret = editor.position_at(head);
+        let caret = self.box_position(head, Default::default());
         let revision = editor.document().revision();
         let point = match self.box_point(self.pointer).transpose() {
             Ok(Some(point)) => point,
@@ -166,24 +167,37 @@ impl App {
         self.font.as_ref().map_or((8, 16), |font| (font.cw.max(1), font.ch.max(1)))
     }
 
+    /// Zero-based line and column. The wrapped page knows them for its rows. So
+    /// far into a line that nobody counts its columns, bytes take their place.
+    fn box_position(&self, byte: u64, affinity: CaretAffinity) -> std::io::Result<(u64, u64)> {
+        let on_page = self.wrap_page().filter(|_| self.wrap_owns_text()).and_then(|page| {
+            let point = page.source_to_screen(byte, affinity)?;
+            Some((page.rows().get(point.row)?.logical_line, page.logical_column(point)?))
+        });
+        let editor = self.view.editor().expect("a point needs an editor");
+        match on_page {
+            Some(position) => Ok(position),
+            None => editor.position_at(byte).or_else(|_| editor.byte_position(byte)),
+        }
+    }
+
     fn box_point(&self, pointer: (usize, usize)) -> Option<std::io::Result<BoxPoint>> {
-        let editor = self.view.editor()?;
+        self.view.editor()?;
         let body = self.body_area();
         let (cw, ch) = self.grid();
         let row = pointer.1.saturating_sub(body.y) / ch;
         let cell = pointer.0.saturating_sub(body.x + self.text_start_px(cw)) / cw;
         // The nearest grid position at or before the pointer, the byte a click
         // means there, and the cells between them.
-        let (row, byte, past) = if self.wrap_owns_text() {
+        let (row, byte, affinity, past) = if self.wrap_owns_text() {
             let page = self.wrap_page()?;
             let row = row.min(page.rows().len().checked_sub(1)?);
-            let byte = page.hit_test(row, cell)?.byte;
-            match page.atoms(row).iter().find(|atom| cell < usize::from(atom.cells.end)) {
-                Some(atom) => (row, byte, cell - usize::from(atom.cells.start).min(cell)),
-                None => {
-                    (row, byte, cell - page.atoms(row).last().map_or(0, |atom| usize::from(atom.cells.end)).min(cell))
-                }
-            }
+            let hit = page.hit_test(row, cell)?;
+            let before = match page.atoms(row).iter().find(|atom| cell < usize::from(atom.cells.end)) {
+                Some(atom) => atom.cells.start,
+                None => page.atoms(row).last().map_or(0, |atom| atom.cells.end),
+            };
+            (row, hit.byte, hit.affinity, cell.saturating_sub(usize::from(before)))
         } else {
             let last = self.view.line_count()?.saturating_sub(self.view.top() + 1);
             let row = row.min(self.view.rows().saturating_sub(1)).min(usize::try_from(last).unwrap_or(usize::MAX));
@@ -202,9 +216,9 @@ impl App {
                         + self.horizontal.saturating_sub(self.view.line_offset(row)) as usize
                 }
             };
-            (row, byte, past)
+            (row, byte, Default::default(), past)
         };
-        Some(editor.position_at(byte).map(|(line, column)| {
+        Some(self.box_position(byte, affinity).map(|(line, column)| {
             let column = column + past as u64;
             BoxPoint { line, column, byte, row, cell }
         }))
@@ -375,6 +389,16 @@ mod tests {
             app.view.editor().unwrap().cursors().iter().map(|cursor| (cursor.anchor, cursor.head)).collect();
         assert_eq!(columns, [(53, 57), (126, 126), (180, 184)]);
         assert_eq!(app.horizontal, 50, "a short line under the pointer does not move the view");
+    }
+
+    #[test]
+    fn alt_click_works_far_into_a_very_long_line() {
+        let far = 80_000;
+        let mut app = app(&format!("{}\nend", "x".repeat(2 * far)), 3);
+        app.scroll_bar(false, far as u64);
+        at(&mut app, 0, 5);
+        app.box_press();
+        assert_eq!(heads(&app), [0, far as u64 + 5], "{}", app.view.notice());
     }
 
     #[test]
