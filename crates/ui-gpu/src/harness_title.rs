@@ -18,6 +18,10 @@ pub(crate) enum Title {
     /// Activates the tab with this index.
     Activate(usize),
     HoverTab(usize),
+    /// Presses the tab with the first index and drags it to the gap before the second.
+    Drag(usize, usize),
+    /// Releases a dragged tab and expects it at this index.
+    Drop(usize),
     /// Asks the native window for hit codes at sample points of every part.
     HitCodes,
     /// Opens a tab's menu over the title row, which takes the clicks there, and
@@ -65,6 +69,10 @@ const FEW: &[(u64, Step)] = &[
     (100, Step::UsabilityCapture("tabs-04-dark.bmp")),
     (100, Step::Title(Title::Card(true))),
     (200, Step::Title(Title::Card(false))),
+    (100, Step::Title(Title::Drag(1, 4))),
+    (200, Step::UsabilityCapture("drag-dark.bmp")),
+    (100, Step::Title(Title::Drop(3))),
+    (200, Step::UsabilityCapture("drag-dropped.bmp")),
     (100, Step::Title(Title::Hover(Button::Close, false, "close-hover.bmp"))),
     (100, Step::Title(Title::Hover(Button::Maximize, false, "maximize-hover.bmp"))),
     (100, Step::Title(Title::Hover(Button::Maximize, true, "maximize-pressed.bmp"))),
@@ -77,6 +85,9 @@ const FEW: &[(u64, Step)] = &[
     (100, Step::Title(Title::Layout(TabLayout::Vertical))),
     (200, Step::Title(Title::HitCodes)),
     (100, Step::UsabilityCapture("vertical-light.bmp")),
+    (100, Step::Title(Title::Drag(3, 1))),
+    (200, Step::UsabilityCapture("drag-vertical-light.bmp")),
+    (100, Step::Title(Title::Drop(1))),
     (100, Step::Title(Title::Theme(Scheme::Dark))),
     (200, Step::UsabilityCapture("vertical-dark.bmp")),
     (100, Step::Title(Title::Layout(TabLayout::Horizontal))),
@@ -150,6 +161,36 @@ pub(super) fn step(app: &mut App, el: &ActiveEventLoop, output: Option<&Path>, a
             app.pointer = (area.x + area.width / 3, area.y + area.height / 2);
             app.update_hover();
             assert_eq!(app.hover, chrome::Hover::Tab(index));
+        }
+        Title::Drag(from, gap) => {
+            use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+            let id = app.gfx.as_ref().unwrap().window.id();
+            let slots: Vec<_> = app.tab_frame().geometry.slots.iter().map(|slot| slot.area).collect();
+            let vertical = app.settings.tabs.layout == TabLayout::Vertical;
+            let (start, target) = (slots[from], slots[gap.min(slots.len() - 1)]);
+            let mut end = (target.x + 8, target.y + target.height / 4);
+            if gap == slots.len() {
+                end = (target.x + target.width - 4, target.y + target.height - 4);
+            }
+            let start = (start.x + 40, start.y + start.height / 2);
+            let moved = |at: (usize, usize)| WindowEvent::CursorMoved {
+                device_id: DeviceId::dummy(),
+                position: winit::dpi::PhysicalPosition::new(at.0 as f64, at.1 as f64),
+            };
+            app.window_event(el, id, moved(start));
+            let press = ElementState::Pressed;
+            let button = MouseButton::Left;
+            app.window_event(el, id, WindowEvent::MouseInput { device_id: DeviceId::dummy(), state: press, button });
+            app.window_event(el, id, moved(end));
+            assert_eq!(app.tab_drag.and_then(|drag| drag.drop), Some(gap), "vertical={vertical}");
+        }
+        Title::Drop(index) => {
+            use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+            let id = app.gfx.as_ref().unwrap().window.id();
+            let document = app.tab_drag.expect("a drag is under way").document;
+            let (state, button) = (ElementState::Released, MouseButton::Left);
+            app.window_event(el, id, WindowEvent::MouseInput { device_id: DeviceId::dummy(), state, button });
+            assert_eq!(app.view.session().tabs()[index].id, document);
         }
         Title::Theme(scheme) => {
             crate::theme_ui::select(std::sync::Arc::new(Theme::builtin(scheme)));

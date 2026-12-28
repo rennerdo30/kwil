@@ -28,7 +28,8 @@ commands! {
         "file.setLineEnding" => "Change Line Endings", "file.openHex" => "Open as Hex",
         "file.setType" => "Change Language Mode", "file.quit" => "Quit",
         "file.saveAndQuit" => "Save and Quit", "file.nextTab" => "Next Tab",
-        "file.previousTab" => "Previous Tab"
+        "file.previousTab" => "Previous Tab", "file.moveTabLeft" => "Move Tab Left",
+        "file.moveTabRight" => "Move Tab Right"
     },
     "Edit" => {
         "edit.undo" => "Undo", "edit.redo" => "Redo", "edit.cut" => "Cut",

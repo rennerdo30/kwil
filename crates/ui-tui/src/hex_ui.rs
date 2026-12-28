@@ -43,6 +43,8 @@ pub(super) fn chrome_command(id: &str) -> bool {
             | "file.recent"
             | "file.nextTab"
             | "file.previousTab"
+            | "file.moveTabLeft"
+            | "file.moveTabRight"
             | "file.restoreSession"
             | "file.quit"
             | "file.saveAndQuit"

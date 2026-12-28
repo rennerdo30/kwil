@@ -83,6 +83,8 @@ pub struct TabMetrics {
 pub enum TabAction {
     Activate(DocumentId),
     Close(DocumentId),
+    /// Drag and drop: this tab goes to this index of the strip.
+    Move(DocumentId, usize),
     /// Tab context menu: every tab except this one.
     CloseOthers(DocumentId),
     /// Tab context menu: the tabs after this one.
@@ -911,6 +913,9 @@ impl Workspace {
                 self.cancel_file_prompt();
                 self.files.close = [id].into();
                 self.advance_close(false)?;
+            }
+            TabAction::Move(id, index) => {
+                self.session.move_tab(id, index);
             }
             TabAction::CloseOthers(_) | TabAction::CloseToRight(_) | TabAction::CloseSaved | TabAction::CloseAll => {
                 let tabs: Vec<DocumentId> = self.session.tabs().iter().map(|tab| tab.id).collect();
@@ -2127,6 +2132,13 @@ impl Workspace {
             }
             "file.previousTab" => {
                 self.cycle(true);
+            }
+            // Unlike cycling, moving stops at both ends of the strip.
+            "file.moveTabLeft" | "file.moveTabRight" => {
+                let id = self.active_id();
+                let at = self.session.tabs().iter().position(|tab| tab.id == id).unwrap_or(0);
+                let to = if command == "file.moveTabLeft" { at.saturating_sub(1) } else { at + 1 };
+                self.session.move_tab(id, to);
             }
             "file.close" => {
                 self.files.quit = false;
@@ -5359,6 +5371,45 @@ mod tests {
         assert!(workspace.editor().unwrap().document().snapshot().is_empty());
         assert!(workspace.close(first, false).unwrap());
         assert_eq!(workspace.active_id(), second);
+    }
+
+    #[test]
+    fn moved_tabs_stop_at_the_ends_keep_focus_and_reach_the_stored_session() {
+        let ids = |workspace: &Workspace| workspace.session().tabs().iter().map(|tab| tab.id).collect::<Vec<_>>();
+        let mut workspace = Workspace::new(View::new(None)).unwrap();
+        let a = workspace.active_id();
+        let b = workspace.open(View::new(None)).unwrap();
+        let c = workspace.open(View::new(None)).unwrap();
+        let epoch = workspace.input_epoch();
+        for expected in [[a, c, b], [c, a, b], [c, a, b]] {
+            assert!(workspace.file_command("file.moveTabLeft").unwrap());
+            assert_eq!(ids(&workspace), expected);
+        }
+        for expected in [[a, c, b], [a, b, c], [a, b, c]] {
+            assert!(workspace.file_command("file.moveTabRight").unwrap());
+            assert_eq!(ids(&workspace), expected);
+        }
+        assert_eq!((workspace.active_id(), workspace.input_epoch()), (c, epoch), "typing goes on undisturbed");
+        // A drop writes the new order with the next session checkpoint.
+        workspace.files.storage_ready = true;
+        workspace.checkpoint_session();
+        workspace.files.persist_timer = false;
+        workspace.files.persist_pending = false;
+        workspace.files.metadata_durable = true;
+        workspace.files.queue.clear();
+        let geometry = workspace.tab_geometry(
+            TabMetrics { width: 800, height: 400, cell_width: 8, cell_height: 16, scrollbar: 14 },
+            kwil_core_commands::settings::TabLayout::Horizontal,
+        );
+        workspace.tab_action(TabAction::Move(c, 0), &geometry).unwrap();
+        assert!(workspace.files.persist_pending, "the order alone makes the session worth saving");
+        workspace.persist_snapshot();
+        let stored = workspace.files.queue.iter().find_map(|request| match request {
+            DocumentRequest::Persist(session) | DocumentRequest::PersistTransient(session) => Some(session),
+            _ => None,
+        });
+        let stored: Vec<_> = stored.unwrap().tabs().iter().map(|tab| tab.id).collect();
+        assert_eq!(stored, [c, a, b]);
     }
 
     #[test]

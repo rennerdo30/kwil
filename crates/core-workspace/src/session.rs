@@ -87,6 +87,18 @@ impl Session {
             false
         }
     }
+    /// Moves a tab to `index` of the strip, clamped to its end. The order of
+    /// `tabs` is the order on screen and is stored with the session.
+    pub fn move_tab(&mut self, id: DocumentId, index: usize) -> bool {
+        let Some(from) = self.tabs.iter().position(|tab| tab.id == id) else { return false };
+        let to = index.min(self.tabs.len() - 1);
+        if from == to {
+            return false;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        true
+    }
     pub fn open(&mut self, path: Option<PathBuf>) -> io::Result<DocumentId> {
         if let Some(path) = &path {
             validate_path(path)?;
@@ -619,6 +631,51 @@ mod cancelled_open_tests {
         session.tab_mut(remaining).unwrap().revision = 1;
         assert!(!session.cancel_open(remaining), "dirty metadata cannot be cancelled as an unopened placeholder");
         assert!(session.tabs().iter().any(|tab| tab.id == remaining));
+    }
+}
+
+#[cfg(test)]
+mod tab_order_tests {
+    use super::*;
+
+    fn order(session: &Session) -> Vec<u64> {
+        session.tabs().iter().map(|tab| tab.id.0).collect()
+    }
+
+    #[test]
+    fn move_tab_keeps_every_tab_the_active_one_and_the_history() {
+        let mut session = Session::default();
+        let ids: Vec<_> = (0..4).map(|_| session.open(None).unwrap()).collect();
+        let closed = session.open(None).unwrap();
+        assert!(session.close(closed));
+        session.activate(ids[1]);
+        assert!(session.move_tab(ids[0], 2));
+        assert_eq!(order(&session), [2, 3, 1, 4]);
+        assert!(session.move_tab(ids[3], 0));
+        assert_eq!(order(&session), [4, 2, 3, 1]);
+        assert!(session.move_tab(ids[3], usize::MAX), "past the end means last");
+        assert_eq!(order(&session), [2, 3, 1, 4]);
+        assert!(!session.move_tab(ids[3], 3), "already there");
+        assert!(!session.move_tab(closed, 0), "closed tabs have no place in the strip");
+        assert_eq!(session.active(), Some(ids[1]));
+        assert_eq!(session.closed().len(), 1);
+        session.validate().unwrap();
+        assert!(!Session::default().move_tab(ids[0], 0));
+    }
+
+    #[test]
+    fn tab_order_survives_a_stored_session() {
+        let root = std::env::temp_dir().join(format!("kwil-tab-order-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("session");
+        let mut session = Session::default();
+        let ids: Vec<_> = (0..3).map(|_| session.open(None).unwrap()).collect();
+        session.move_tab(ids[2], 0);
+        store_session(&path, &session).unwrap();
+        let loaded = load_session(&path).unwrap();
+        assert_eq!(order(&loaded), [3, 1, 2]);
+        assert_eq!(loaded, session);
+        fs::remove_dir_all(&root).unwrap();
     }
 }
 
