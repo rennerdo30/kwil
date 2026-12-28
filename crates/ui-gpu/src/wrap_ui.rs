@@ -1175,15 +1175,13 @@ fn paint_row(
 
     // Collect highlight backgrounds BEFORE drawing glyphs so glyphs keep full contrast.
     let mut bg_spans: Vec<BgSpan> = Vec::new();
-    for hit in aid.row.iter().flat_map(|aids| &aids.occurrences) {
-        let start = visual.source_coverage.start;
-        let color = theme_ui::rgb(theme, UiRole::Occurrence);
-        bg_spans.extend(page.selection_cells(row, start + hit.start..start + hit.end).map(|cells| BgSpan {
-            start: usize::from(cells.start).min(columns),
-            end: usize::from(cells.end).min(columns),
-            color,
-        }));
+    let mut words = aids_ui::HitSpans::new(theme, aid);
+    let row_start = visual.source_coverage.start;
+    for atom in page.atoms(row).iter().take_while(|_| !aid.row.is_none_or(|row| row.occurrences.is_empty())) {
+        let source = atom.source.start.saturating_sub(row_start)..atom.source.end.saturating_sub(row_start);
+        words.cell(source, usize::from(atom.cells.start).min(columns)..usize::from(atom.cells.end).min(columns));
     }
+    bg_spans.append(&mut words.spans);
     let search_color = crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::SearchMatch), SEARCH_BLEND);
     for hit in hits {
         for cells in page.selection_cells(row, hit) {

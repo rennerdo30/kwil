@@ -228,6 +228,14 @@ fn import_value(format: ImportFormat, base: Scheme, v: Value) -> Result<Theme, T
                 "diffEditor.insertedTextBackground" => UiRole::Added,
                 "diffEditor.removedTextBackground" => UiRole::Removed,
                 "errorForeground" => UiRole::Error,
+                "editor.selectionHighlightBackground" => UiRole::Occurrence,
+                "editorGutter.modifiedBackground" => UiRole::Changed,
+                "editorGutter.deletedBackground" => UiRole::Deleted,
+                // The names without a number are the older ones.
+                "editorIndentGuide.background" | "editorIndentGuide.background1" => UiRole::IndentGuide,
+                "editorIndentGuide.activeBackground" | "editorIndentGuide.activeBackground1" => {
+                    UiRole::ActiveIndentGuide
+                }
                 _ => return Err(error(format!("unsupported VS Code UI colour: {key}"))),
             };
             theme.ui.set(role, Rgba::parse(&string(value)?)?);

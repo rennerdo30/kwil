@@ -119,6 +119,28 @@ fn formatting_selection_boundary_ending_mid_line_preserves_whitespace_and_line_e
 }
 
 #[test]
+fn only_changed_lines_are_replaced_in_every_line_ending() {
+    let parts = |old: &str, new: &str| -> Vec<(String, String)> {
+        let text = |text: &str, range: Range<usize>| text[range].to_owned();
+        changed_lines(old.as_bytes(), new.as_bytes())
+            .into_iter()
+            .map(|(left, right)| (text(old, left), text(new, right)))
+            .collect()
+    };
+    let owned = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+        pairs.iter().map(|(old, new)| ((*old).into(), (*new).into())).collect()
+    };
+    for end in ["\n", "\r\n", "\r"] {
+        let text = |lines: &[&str]| lines.join(end);
+        let changed = parts(&text(&["a", "b", "c", "d", ""]), &text(&["a", "B", "c", "d", "e", ""]));
+        assert_eq!(changed, owned(&[(&format!("b{end}"), &format!("B{end}")), ("", &format!("e{end}"))]), "{end:?}");
+        assert_eq!(parts(&text(&["a", "b"]), &text(&["a", "b", ""])), owned(&[("b", &format!("b{end}"))]));
+    }
+    assert_eq!(parts("", "a\n"), owned(&[("", "a\n")]));
+    assert_eq!(parts("a\n", ""), owned(&[("a\n", "")]));
+}
+
+#[test]
 fn formatting_external_is_one_undoable_edit() {
     let fake = Fake::new();
     let mut editor = editor("bad bad\n");
