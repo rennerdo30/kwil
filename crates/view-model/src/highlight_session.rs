@@ -911,6 +911,27 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_code_has_the_same_colours_as_the_whole_document() {
+        let code = "fn count(text: &str) -> usize {\n    for word in text.split(' ') {\n        words += 1;\n    }\n    words\n}\n";
+        for columns in [16, 80] {
+            let (view, mut host, events, current, page) = prepared_fixture(code, columns, 40);
+            host.set_language_choice(&view, view.active_id(), LanguageChoice::Explicit(Language::Rust));
+            host.update_prepared(&view, &page, current);
+            drain_prepared(&mut host, &view, &events, current, &page);
+            let spans: Vec<_> = host.spans_prepared(&view, &page, current).cloned().collect();
+            assert!(spans.iter().all(|span| span.class != Class::Error), "valid code is never an error: {spans:?}");
+            for keyword in ["fn", "for"] {
+                let start = code.find(keyword).unwrap();
+                assert!(
+                    spans.iter().any(|span| span.class == Class::Keyword && span.range.contains(&start)),
+                    "{keyword} is a keyword at {columns} columns"
+                );
+            }
+            host.shutdown().unwrap();
+        }
+    }
+
+    #[test]
     fn prepared_visual_rows_use_exact_windows_and_cells_without_cached_logical_lines() {
         let (view, mut host, events, current, page) = prepared_fixture("1\t22 333 4444 5", 5, 8);
         assert_eq!(view.rows(), 0);

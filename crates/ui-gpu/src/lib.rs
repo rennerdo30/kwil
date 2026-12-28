@@ -2852,7 +2852,7 @@ impl App {
         let (notice, mut segments) = if hex_active {
             (
                 self.hex_status(),
-                vec![chrome::Segment { text: "Physical bytes".into(), command: Some("view.toggleHex"), warn: false }],
+                vec![chrome::Segment { text: "Hex".into(), command: Some("view.toggleHex"), warn: false }],
             )
         } else if self.wrap_owns_text() || self.view.wrap_input_blocked() {
             self.wrap_status()
@@ -3456,7 +3456,8 @@ impl App {
             if let Some(area) = language_ui::draw(&mut self.language_picker, pixels, (w, h), anchor, font, &self.ui) {
                 damage.push(area);
             }
-            self.context_area = context_menu::draw(&mut self.context, pixels, (w, h), font, &self.ui, theme);
+            let labels = &self.menu.labels;
+            self.context_area = context_menu::draw(&mut self.context, labels, pixels, (w, h), font, &self.ui, theme);
             if let Some(area) = self.context_area {
                 damage.push(area);
             }

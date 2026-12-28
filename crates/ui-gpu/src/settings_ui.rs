@@ -858,8 +858,8 @@ pub(super) fn draw(
                 }
                 Some(Category::Files) => icons::Icon::File,
                 Some(Category::Search) => icons::Icon::Search,
-                Some(Category::Updates) => icons::Icon::Down,
-                Some(Category::Remote) => icons::Icon::GoTo,
+                Some(Category::Updates) => icons::Icon::Refresh,
+                Some(Category::Remote) => icons::Icon::Monitor,
                 _ => icons::Icon::Settings,
             };
             icons::draw(
@@ -1338,6 +1338,10 @@ fn hosted_entry(
     hits.push(r, Target::OpenHosted);
 }
 
+/// Commands that flip an on/off setting: the change is saved and applies to
+/// every tab, like the same switch in Settings.
+const SETTING_TOGGLES: &[(&str, &str)] =
+    &[("view.toggleWordWrap", "editor.word_wrap"), ("view.toggleWhitespace", "editor.show_whitespace")];
 const COMMAND_LINE_KEYWORDS: &str = "command line terminal shell path win+r run use kwil";
 
 /// "Use Kwil from the command line and Win+R": a real switch over the real state.
@@ -2447,6 +2451,17 @@ impl App {
                 self.view.set_notice("Settings are starting; try again shortly".into());
             }
             self.palette_redraw();
+            return true;
+        }
+        if let Some((_, setting)) = SETTING_TOGGLES.iter().find(|(command, _)| *command == id) {
+            let result = match &mut self.settings_panel {
+                Some(panel) => panel.toggle(setting).map(drop),
+                None => Err("Settings are starting; try again shortly".into()),
+            };
+            if let Err(error) = result {
+                let damage = self.view.set_notice(error);
+                self.apply(damage);
+            }
             return true;
         }
         if !matches!(id, "view.settings" | "view.settingsFile") {

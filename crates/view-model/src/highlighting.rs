@@ -505,7 +505,15 @@ impl HighlightWorker {
                             });
                             detection
                         };
-                        if job.context_margin.is_none()
+                        // A wrapped page asks window by window, but a parsed language
+                        // still needs its document for correct colours; every window
+                        // of a page then reuses that one tree.
+                        let margin = job.context_margin.filter(|_| {
+                            request.snapshot.is_none()
+                                || request.visible.is_empty()
+                                || !engine.parses_document(detection.language, request.source.len())
+                        });
+                        if margin.is_none()
                             && let Some(snapshot) = &request.snapshot
                         {
                             match (&previous, &snapshot.edit) {
@@ -532,7 +540,7 @@ impl HighlightWorker {
                                 _ => engine.reset_document(),
                             }
                         }
-                        let highlights = if let Some(margin) = job.context_margin {
+                        let highlights = if let Some(margin) = margin {
                             engine.highlight_window(
                                 request.source.as_ref(),
                                 detection.language,

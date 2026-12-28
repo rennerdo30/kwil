@@ -48,7 +48,9 @@ pub use editor::visual::{
     ChargedDamage, CommitFailure, PrepareFailure, PrepareFault, PreparedVisualCommit, PublishedVisualCursor,
     RetiredVisualState, VisualEditorState,
 };
-pub use editor::{Clipboard, ClipboardData, CommandArgs, CommandResult, CommandStatus, Cursor, Editor, Motion};
+pub use editor::{
+    Clipboard, ClipboardData, CommandArgs, CommandResult, CommandStatus, Cursor, Editor, Motion, SelectionSize,
+};
 pub use editor::{EditObserverRefusal, EditObserverRefusalReason};
 pub use editor::{SaveCompletionRefusal, SaveCompletionRefusalReason};
 

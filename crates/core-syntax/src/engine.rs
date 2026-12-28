@@ -157,6 +157,16 @@ impl Engine {
         }
     }
 
+    /// Whether a document of this language and length is parsed as a whole.
+    /// Larger documents and languages without a grammar use the lexer on a
+    /// window; a window alone is not enough for a grammar, because a line such
+    /// as `fn main() {` is an error without the lines after it.
+    pub fn parses_document(&self, language: Language, len: usize) -> bool {
+        !matches!(language, Language::PlainText | Language::Generic | Language::Log)
+            && len <= self.config.parse_limit
+            && len < u32::MAX as usize
+    }
+
     /// A caller-admitted window with an explicit context allowance. Unlike the
     /// document parser, this path never reads outside `queried`, including for
     /// predicates or edit coordinates. Grammar queries parse a local fragment
@@ -304,10 +314,7 @@ impl Engine {
         let mut incremental = false;
         let mut mode = Mode::Lexical;
         // Tree-sitter offsets are u32. Huge sources never enter its parser.
-        let parse = allow_parse
-            && !matches!(language, Language::PlainText | Language::Generic | Language::Log)
-            && source.len() <= self.config.parse_limit
-            && source.len() < u32::MAX as usize;
+        let parse = allow_parse && self.parses_document(language, source.len());
         if parse && self.language != Some(language) {
             self.reset_document();
             self.language = None;

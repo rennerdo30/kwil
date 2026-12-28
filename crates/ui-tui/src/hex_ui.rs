@@ -391,7 +391,8 @@ pub(super) fn draw(
     true
 }
 pub(super) fn status(frame: &mut ratatui::Frame<'_>, area: Rect, session: &Session) {
-    frame.render_widget(Paragraph::new(session.status()).style(Style::default().fg(Color::Cyan)), area);
+    let text = format!("{}  |  {}", session.status(), Session::KEY_HINTS);
+    frame.render_widget(Paragraph::new(text).style(Style::default().fg(Color::Cyan)), area);
 }
 
 /// OSC 52 uses only base64 ASCII, so neither binary bytes nor terminal control

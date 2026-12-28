@@ -273,47 +273,14 @@ impl App {
     }
 
     pub(super) fn wrap_status(&self) -> (String, Vec<chrome::Segment>) {
-        let mut segments = Vec::new();
-        if let Some(recovery) = self.view.recovery_notice() {
-            segments.push(chrome::Segment { text: recovery.into(), command: None, warn: true });
-        }
-        if let Some(badge) = self.view.editor().and_then(|editor| editor.document().compression.badge()) {
-            segments.push(chrome::Segment { text: format!("{badge} · decoded text"), command: None, warn: false });
-        }
-        if self.zoom.percent() != 100 {
-            segments.push(chrome::Segment {
-                text: format!("Zoom {}%", self.zoom.percent()),
-                command: Some("view.zoomReset"),
-                warn: false,
-            });
-        }
-        if let Some(percent) = self.view.indexing_percent() {
-            segments.push(chrome::Segment { text: format!("Indexing {percent}%"), command: None, warn: false });
-        } else if let Some(lines) = self.view.line_count() {
-            segments.push(chrome::Segment {
-                text: format!("{lines} {}", if lines == 1 { "line" } else { "lines" }),
-                command: None,
-                warn: false,
-            });
-        }
-        if let Some(page) = self.wrap_page()
-            && let Some(cursor) = self.view.editor().map(|editor| editor.primary_cursor())
-            && let Some(point) = self
-                .wrap
-                .shared
-                .as_ref()
-                .and_then(|host| {
-                    host.visual_cursors().and_then(|cursors| host.primary_index().and_then(|index| cursors.get(index)))
-                })
-                .and_then(|visual| page.source_to_screen(cursor.head, visual.head_affinity))
-            && let Some(row) = page.rows().get(point.row)
-        {
-            segments.push(chrome::Segment {
-                text: format!("Ln {}, Visual Col {}", row.logical_line + 1, u32::from(point.cell) + 1),
-                command: Some("navigation.goToLine"),
-                warn: false,
-            });
-        }
+        let position = self.wrap_page().and_then(|page| {
+            let cursor = self.view.editor()?.primary_cursor();
+            let host = self.wrap.shared.as_ref()?;
+            let visual = host.visual_cursors()?.get(host.primary_index()?)?;
+            let point = page.source_to_screen(cursor.head, visual.head_affinity)?;
+            Some((page.rows().get(point.row)?.logical_line, logical_column(page, point)))
+        });
+        let (notice, mut segments) = chrome::status_at(&self.view, self.zoom.percent(), position);
         if self.view.wrap_settlement_state() == WorkspaceWrapSettlementState::Failed
             || self.wrap.shared.as_ref().is_some_and(|host| host.mutation_gate() == MutationGate::RefusedFailed)
         {
@@ -323,8 +290,7 @@ impl App {
                 warn: true,
             });
         }
-        segments.extend(chrome::line_ending_segment(&self.view));
-        (self.view.notice().into(), segments)
+        (notice, segments)
     }
     /// Refresh the shared scalar fence before dispatch. Source ownership and
     /// refusals stay in WorkspaceWrap; the GUI never retains another Arc.
@@ -593,7 +559,7 @@ impl App {
         }
         let sync = self.wrap.shared.as_mut().expect("created host").sync(self.view.editor(), context)?;
         if sync.cancelled.is_some_and(|cancelled| cancelled.records != 0) {
-            self.wrap_notice("Wrapped movement cancelled: source, body or geometry changed".into());
+            self.wrap_notice("The text changed; press the key again".into());
         }
         Ok(sync)
     }
@@ -740,7 +706,11 @@ impl App {
         if let Some(error) = update.failure {
             self.wrap_notice(format!("Wrapped movement failed; retry or Escape: {error}"));
         } else if let Some(progress) = update.progress {
-            self.wrap_notice(format!("Wrapping: {} bytes scanned (target {})", progress.scanned, progress.target));
+            if progress.scanned >= SLOW_WRAP_BYTES && self.view.notice() != WRAPPING {
+                self.wrap_notice(WRAPPING.into());
+            }
+        } else if self.view.notice() == WRAPPING {
+            self.wrap_notice(String::new());
         }
         self.wrap_lend_source();
         self.document_after_wrap_wake();
@@ -774,7 +744,7 @@ impl App {
         if let Some(host) = &mut self.wrap.shared {
             let cancelled = host.cancel(CancelReason::GeometryChanged);
             if cancelled.records != 0 {
-                self.wrap_notice("Wrapped movement cancelled: geometry changed".into());
+                self.wrap_notice("The window changed; press the key again".into());
             }
         }
         self.wrap.context = None;
@@ -788,19 +758,19 @@ impl App {
 
     pub(super) fn wrap_mutation_allowed(&mut self) -> bool {
         if self.document_input_blocked() {
-            self.wrap_notice("Document ownership failure is retained; editing is blocked".into());
+            self.wrap_notice("This file can't be edited right now. Save a copy, then reopen it".into());
             return false;
         }
         if self.wrap_delivery_blocked() {
-            self.wrap_notice("Wrapped ownership failure is retained; editing is blocked".into());
+            self.wrap_notice("This file can't be edited right now. Turn word wrap off to continue".into());
             return false;
         }
         if self.view.wrap_input_blocked() {
-            self.wrap_notice("Wrapped shutdown is settling; editing is blocked".into());
+            self.wrap_notice("Word wrap is being turned off…".into());
             return false;
         }
         if self.wrap_owns_text() && !self.wrap_live() {
-            self.wrap_notice("Wrapped layout is unavailable; wait for synchronization before editing".into());
+            self.wrap_notice("Still wrapping the text; try again in a moment".into());
             return false;
         }
         let Some(host) = self.wrap.shared.as_ref().filter(|_| self.wrap_live()) else {
@@ -809,11 +779,11 @@ impl App {
         match host.mutation_gate() {
             MutationGate::Allowed => true,
             MutationGate::RefusedPending => {
-                self.wrap_notice("Wrapped movement pending; wait or press Escape before editing".into());
+                self.wrap_notice("Still moving the cursor. Press Escape to stop".into());
                 false
             }
             MutationGate::RefusedFailed => {
-                self.wrap_notice("Wrapped movement failed; retry or press Escape before editing".into());
+                self.wrap_notice("The cursor couldn't move there. Press Escape, then try again".into());
                 false
             }
         }
@@ -832,7 +802,7 @@ impl App {
             return false;
         }
         if !self.wrap_live() {
-            self.wrap_notice("Wrapped movement awaits current layout synchronization".into());
+            self.wrap_notice("Still wrapping the text; try again in a moment".into());
             return true;
         }
         if let Err(error) = self.wrap.shared.as_mut().expect("live host").navigate(motion, count, extend) {
@@ -857,7 +827,7 @@ impl App {
             return false;
         }
         if !self.wrap_live() {
-            self.wrap_notice("Wrapped scroll awaits current layout synchronization".into());
+            self.wrap_notice("Still wrapping the text; try again in a moment".into());
             return true;
         }
         if vertical != 0
@@ -899,7 +869,7 @@ impl App {
             return false;
         }
         if !self.wrap_live() {
-            self.wrap_notice("Wrapped selection awaits current layout synchronization".into());
+            self.wrap_notice("Still wrapping the text; try again in a moment".into());
             return true;
         }
         let body = self.body_area();
@@ -915,7 +885,7 @@ impl App {
             return false;
         }
         let Some(page) = self.wrap_page() else {
-            self.wrap_notice("Wrapped layout pending; pointer has no prepared source mapping".into());
+            self.wrap_notice("Still wrapping the text; try again in a moment".into());
             return true;
         };
         let row = (self.pointer.1.saturating_sub(text.y) / ch).min(page.rows().len().saturating_sub(1));
@@ -934,7 +904,7 @@ impl App {
         let pending = host.mutation_gate() != MutationGate::Allowed;
         host.cancel(CancelReason::Escape);
         if pending {
-            self.wrap_notice("Wrapped movement cancelled".into());
+            self.wrap_notice("Stopped".into());
         }
         pending
     }
@@ -1116,6 +1086,23 @@ impl App {
 
 /// Atom colour uses absolute source overlap. Opaque/invalid atoms never index
 /// syntax using their marker text, whose bytes have no source equivalence.
+/// Shown while a very long line is still being wrapped.
+const WRAPPING: &str = "Wrapping long lines…";
+/// Wrapping less than this finishes too fast to be worth a message.
+const SLOW_WRAP_BYTES: u64 = 4 << 20;
+
+/// Zero-based column of `point` in its logical line, counted over the wrapped
+/// rows before it; None when the line starts above this page.
+fn logical_column(page: &LayoutPage, point: VisualPoint) -> Option<u64> {
+    let mut row = point.row;
+    let mut column = u64::from(point.cell);
+    while page.rows().get(row)?.continuation {
+        row = row.checked_sub(1)?;
+        column += page.atoms(row).last().map_or(0, |atom| u64::from(atom.cells.end));
+    }
+    Some(column)
+}
+
 fn atom_color(atom: &PaintAtom, spans: &[&kwil_view_model::highlighting::Span], fallback: u32) -> u32 {
     if atom.kind != AtomKind::Normal {
         return fallback;

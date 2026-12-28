@@ -68,8 +68,9 @@ pub struct Session {
     busy: bool,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
     pub notice: String,
-    /// The right side is the active tab's own saved file (Compare with Saved),
-    /// not another file the user picked.
+    /// Compare with Saved: the saved file is on the left and the editor on the
+    /// right, so new text reads as added. Compare Files keeps the active tab
+    /// on the left and the picked file on the right.
     pub against_saved: bool,
     visible_rows: Option<usize>,
 }
@@ -90,6 +91,21 @@ pub struct Row {
     pub words: [Vec<Range<usize>>; 2],
     pub hidden: usize,
 }
+impl Page {
+    /// Shows the comparison from the other side: what was removed is added.
+    fn mirror(&mut self) {
+        for row in &mut self.rows {
+            std::mem::swap(&mut row.left, &mut row.right);
+            row.text.swap(0, 1);
+            row.words.swap(0, 1);
+            row.kind = match row.kind {
+                Kind::Insert => Kind::Delete,
+                Kind::Delete => Kind::Insert,
+                kind => kind,
+            };
+        }
+    }
+}
 impl Row {
     pub fn collapsed_label(&self) -> String {
         format!(
@@ -100,7 +116,8 @@ impl Row {
     }
 }
 enum Request {
-    Start(Snapshot, PathBuf, CompareSettings, usize),
+    /// Editor text, other file, settings, visible rows, other file on the left.
+    Start(Snapshot, PathBuf, CompareSettings, usize, bool),
     Action(Action),
     Close,
 }
@@ -414,13 +431,15 @@ impl Session {
             let cancelled = cancel.clone();
             std::thread::Builder::new().name("kwil-compare".into()).spawn(move || {
                 let mut state: Option<ActiveState> = None;
+                let mut mirrored = false;
                 while let Ok(request) = requests.recv() {
                     if stopped.load(Ordering::Relaxed) {
                         break;
                     }
                     let result = match request {
-                        Request::Start(snapshot, path, settings, visible_rows) => {
+                        Request::Start(snapshot, path, settings, visible_rows, other_left) => {
                             state = None;
+                            mirrored = other_left;
                             ActiveState::open(snapshot, path, &cancelled, &stopped, &settings, visible_rows)
                                 .map(|s| state = Some(s))
                         }
@@ -432,7 +451,13 @@ impl Session {
                             Ok(())
                         }
                     }
-                    .and_then(|()| state.as_mut().map(|s| s.page(&cancelled, &stopped)).transpose());
+                    .and_then(|()| state.as_mut().map(|s| s.page(&cancelled, &stopped)).transpose())
+                    .map(|mut page| {
+                        if let Some(page) = page.as_mut().filter(|_| mirrored) {
+                            page.mirror();
+                        }
+                        page
+                    });
                     if result.is_err() {
                         state = None;
                     }
@@ -508,14 +533,21 @@ impl Session {
         }
         match &self.page {
             None => "Comparing…  Esc closes".into(),
-            Some(p) => format!(
-                "Buffer | {} | {} {} | whitespace: {} | unchanged: {} | F7 / Shift+F7  Esc closes",
-                p.right_title,
-                p.changes,
-                if p.changes == 1 { "change" } else { "changes" },
-                if p.ignore_whitespace { "ignored" } else { "exact" },
-                if p.collapsed { "collapsed" } else { "shown" }
-            ),
+            Some(p) => {
+                let sides = if self.against_saved {
+                    format!("{}: saved file | editor", p.right_title)
+                } else {
+                    format!("Editor | {}", p.right_title)
+                };
+                let count = match p.changes {
+                    0 => "no differences".into(),
+                    1 => "1 change".into(),
+                    n => format!("{n} changes"),
+                };
+                let whitespace = if p.ignore_whitespace { " | whitespace ignored" } else { "" };
+                let unchanged = if p.collapsed { " | unchanged lines hidden" } else { "" };
+                format!("{sides} | {count}{whitespace}{unchanged} | F7 next  Shift+F7 previous  Esc closes")
+            }
         }
     }
 }
@@ -528,17 +560,20 @@ impl Workspace {
         self.compare.poll(source)
     }
     pub(crate) fn compare_path(&mut self, path: PathBuf) -> io::Result<()> {
+        self.start_compare(path, false)
+    }
+    fn start_compare(&mut self, path: PathBuf, against_saved: bool) -> io::Result<()> {
         let source =
             self.compare_identity().ok_or_else(|| io::Error::other("Wait for the current tab to finish opening"))?;
         let snapshot = self.editor().unwrap().document().snapshot();
         let settings = self.editor().unwrap().settings.compare.clone();
         let visible_rows = self.compare.visible_rows.unwrap_or_else(|| self.rows()).clamp(1, PAGE_ROWS);
-        self.compare.send(Request::Start(snapshot, path, settings, visible_rows))?;
+        self.compare.send(Request::Start(snapshot, path, settings, visible_rows, against_saved))?;
         self.compare.open = true;
         self.compare.source = Some(source);
         self.compare.page = None;
         self.compare.notice.clear();
-        self.compare.against_saved = false;
+        self.compare.against_saved = against_saved;
         Ok(())
     }
     pub fn compare_command(&mut self, id: &str) -> bool {
@@ -554,8 +589,7 @@ impl Workspace {
                 .editor()
                 .and_then(|e| e.document().path().map(std::path::Path::to_path_buf))
                 .ok_or_else(|| io::Error::other("Save the current tab before comparing with disk"))
-                .and_then(|path| self.compare_path(path))
-                .map(|()| self.compare.against_saved = true),
+                .and_then(|path| self.start_compare(path, true)),
             "compare.close" => {
                 self.compare.close();
                 Ok(())
@@ -626,7 +660,7 @@ mod tests {
         buffer.insert(130_000 * 21 + 8, b"   ").unwrap();
         let mut session = Session::default();
         session
-            .send(Request::Start(buffer.snapshot(), fixture.0.clone(), CompareSettings::default(), PAGE_ROWS))
+            .send(Request::Start(buffer.snapshot(), fixture.0.clone(), CompareSettings::default(), PAGE_ROWS, false))
             .unwrap();
         let result = session.worker.as_ref().unwrap().rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         let page = result.expect("above-limit saved buffer must compare").unwrap();
@@ -691,7 +725,7 @@ mod tests {
         let original = kwil_core_text::Buffer::from_file(TextFile::open_saved_version(&fixture.0).unwrap()).unwrap();
         session.busy = false;
         session
-            .send(Request::Start(original.snapshot(), other.0.clone(), CompareSettings::default(), PAGE_ROWS))
+            .send(Request::Start(original.snapshot(), other.0.clone(), CompareSettings::default(), PAGE_ROWS, false))
             .unwrap();
         let files = session
             .worker
@@ -731,7 +765,7 @@ mod tests {
         buffer.insert(0, b"changed ").unwrap();
         let mut session = Session::default();
         session
-            .send(Request::Start(buffer.snapshot(), fixture.0.clone(), CompareSettings::default(), PAGE_ROWS))
+            .send(Request::Start(buffer.snapshot(), fixture.0.clone(), CompareSettings::default(), PAGE_ROWS, false))
             .unwrap();
         let result = session.worker.as_ref().unwrap().rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
         let page = result.expect("a long line must compare without copying it into RAM").unwrap();
@@ -758,7 +792,7 @@ mod tests {
     #[test]
     fn compare_header_pluralizes_change_count() {
         let mut session = Session::default();
-        for (changes, expected) in [(0, "0 changes"), (1, "1 change"), (2, "2 changes")] {
+        for (changes, expected) in [(0, "no differences"), (1, "1 change"), (2, "2 changes")] {
             session.page = Some(Page {
                 rows: Vec::new(),
                 top: 0,
@@ -771,7 +805,7 @@ mod tests {
             assert_eq!(
                 session.header(),
                 format!(
-                    "Buffer | saved.txt | {expected} | whitespace: exact | unchanged: collapsed | F7 / Shift+F7  Esc closes"
+                    "Editor | saved.txt | {expected} | unchanged lines hidden | F7 next  Shift+F7 previous  Esc closes"
                 )
             );
         }
@@ -927,6 +961,27 @@ mod tests {
             .unwrap()
             .contains("diff limits")
         );
+    }
+    #[test]
+    fn compare_with_saved_puts_new_text_on_the_right_as_added() {
+        let fixture = Fixture::new(b"same\nold\ngone\n");
+        let mut session = Session::default();
+        let mut page = |other_left| {
+            let editor = workspace("added\nsame\nnew\n").editor().unwrap().document().snapshot();
+            let settings = CompareSettings { collapse_unchanged: false, ..Default::default() };
+            session.send(Request::Start(editor, fixture.0.clone(), settings, PAGE_ROWS, other_left)).unwrap();
+            let result = session.worker.as_ref().unwrap().rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+            session.busy = false;
+            result.unwrap().unwrap()
+        };
+        let (files, saved) = (page(false), page(true));
+        let added = saved.rows.iter().find(|row| row.text[1] == b"added").expect("new text is on the right");
+        assert_eq!((added.kind, added.left, added.right), (Kind::Insert, None, Some(0)));
+        for (file, saved) in files.rows.iter().zip(&saved.rows) {
+            assert_eq!((file.left, file.right), (saved.right, saved.left));
+            assert_eq!((&file.text[0], &file.text[1]), (&saved.text[1], &saved.text[0]));
+            assert_eq!((&file.words[0], &file.words[1]), (&saved.words[1], &saved.words[0]));
+        }
     }
     #[test]
     fn compare_open_prompt_preserves_tab_and_discards_closed_completion() {

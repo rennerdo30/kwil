@@ -667,10 +667,9 @@ impl App {
         }
     }
     pub(super) fn hex_status(&self) -> String {
-        let mut status =
-            self.view.hex_session().map_or_else(|| "HEX · Preparing physical bytes".into(), |s| s.status());
+        let mut status = self.view.hex_session().map_or_else(|| "Preparing hex view…".into(), |s| s.status());
         if self.hex_read_only() {
-            status.push_str("  |  Read-only while worker is pending");
+            status.push_str("  |  Read-only for a moment");
         }
         let notice = self.view.notice();
         if !notice.is_empty() {

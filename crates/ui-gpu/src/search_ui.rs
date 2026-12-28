@@ -518,7 +518,8 @@ impl App {
                 self.search_view.sync_query(session, &self.search_panel);
             }
         }
-        if outcome.damage.status {
+        // A closed panel has nothing to say; settings changes reach it too.
+        if outcome.damage.status && (self.search_panel.is_open() || outcome.damage.restore_editor) {
             self.view.set_notice(if outcome.damage.restore_editor {
                 String::new()
             } else {
