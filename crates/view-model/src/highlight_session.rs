@@ -894,6 +894,22 @@ mod tests {
         }
     }
 
+    #[test]
+    fn wrapped_columns_count_like_the_unwrapped_view() {
+        let text = "abcdefghij\tx\n\t日本語 and\tmore words here\nplain\n";
+        for columns in [8, 10, 33] {
+            let (view, host, _events, _current, page) = prepared_fixture(text, columns, 40);
+            let editor = view.editor().unwrap();
+            for (at, _) in text.char_indices() {
+                let affinity = crate::visual_rows::CaretAffinity::Downstream;
+                let point = page.source_to_screen(at as u64, affinity).expect("the whole text is on the page");
+                let (_, expected) = editor.position_at(at as u64).unwrap();
+                assert_eq!(page.logical_column(point), Some(expected), "byte {at} at {columns} columns");
+            }
+            host.shutdown().unwrap();
+        }
+    }
+
     fn drain_prepared(
         host: &mut HighlightSession,
         view: &Workspace,
@@ -929,6 +945,28 @@ mod tests {
             }
             host.shutdown().unwrap();
         }
+    }
+
+    #[test]
+    fn wrapped_colours_stay_right_after_an_edit_and_an_interrupted_page() {
+        let code = "fn count(text: &str) -> usize {\n    for word in text.split(' ') {\n        words += 1;\n    }\n    words\n}\n";
+        let (mut view, mut host, events, mut current, page) = prepared_fixture(code, 80, 40);
+        host.set_language_choice(&view, view.active_id(), LanguageChoice::Explicit(Language::Rust));
+        host.update_prepared(&view, &page, current);
+        // The first page is superseded at once, as by a scroll or a key press.
+        view.execute("edit.insert", &CommandArgs { text: Some("fn more() {\n}\n".into()), ..Default::default() }, 1)
+            .unwrap();
+        current.key.source.revision = view.editor().unwrap().document().revision();
+        current.key.source.source_epoch = view.editor().unwrap().document().source_epoch;
+        current.key.layout_generation += 1;
+        let page = prepared_page(&view, current, TopAnchor::default());
+        host.update_prepared(&view, &page, current);
+        drain_prepared(&mut host, &view, &events, current, &page);
+        let spans: Vec<_> = host.spans_prepared(&view, &page, current).cloned().collect();
+        assert!(spans.iter().all(|span| span.class != Class::Error), "{spans:?}");
+        let keywords = spans.iter().filter(|span| span.class == Class::Keyword).count();
+        assert!(keywords >= 4, "fn, for, in and the inserted fn: {spans:?}");
+        host.shutdown().unwrap();
     }
 
     #[test]

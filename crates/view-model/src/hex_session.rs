@@ -46,6 +46,9 @@ use std::{io, ops::Range};
 pub const MAX_PAGE_BYTES: usize = MAX_ROWS * BYTES_PER_ROW as usize;
 pub const MAX_EDIT_BYTES: usize = MAX_PAGE_BYTES;
 
+/// Keys worth showing where there is room and nothing else to say.
+pub const KEY_HINTS: &str = "Tab: bytes or text  Ctrl+G: offset  Ctrl+F: find  Ctrl+C: copy as hex";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Representation {
     /// Explicit worker-confirmed physical file bytes, including BOM/transport.
@@ -325,9 +328,10 @@ impl Session {
         let index = wanted.checked_sub(page.request.top)?;
         page.rows.get(usize::try_from(index).ok()?)
     }
-    /// Keys worth showing where there is room and nothing else to say.
-    pub const KEY_HINTS: &str = "Tab: bytes or text  Ctrl+G: offset  Ctrl+F: find  Ctrl+C: copy as hex";
-
+    /// A result or a question is on the status line; key hints would hide it.
+    pub fn has_message(&self) -> bool {
+        self.prompt.is_some() || !self.message.is_empty()
+    }
     pub fn status(&self) -> String {
         let Some(source) = self.source else {
             return "Reopen the file to edit its bytes".into();

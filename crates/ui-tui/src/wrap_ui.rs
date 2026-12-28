@@ -728,9 +728,13 @@ impl Runtime {
             && let Some(primary) =
                 host.shared.primary_index().and_then(|index| host.shared.visual_cursors()?.get(index))
             && let Some(point) = host.shared.caret(primary.head, primary.head_affinity)
-            && let Some(row) = host.page().and_then(|page| page.rows().get(point.row))
+            && let Some(page) = host.page()
+            && let Some(row) = page.rows().get(point.row)
         {
-            text.push_str(&format!(" | Ln {} | wrapped cell {}", row.logical_line + 1, point.cell + 1));
+            text.push_str(&format!(" | Ln {}", row.logical_line + 1));
+            if let Some(column) = page.logical_column(point) {
+                text.push_str(&format!(", Col {}", column + 1));
+            }
         }
         if !view.notice().is_empty() {
             text.push_str(" | ");

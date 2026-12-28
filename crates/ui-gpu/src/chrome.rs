@@ -424,8 +424,8 @@ pub(super) fn status_at(view: &Workspace, zoom: u32, position: Option<(u64, Opti
         segments.push(segment(position_text(view.editor(), position), Some("navigation.goToLine"), false));
     }
     segments.extend(format_segments(view));
-    // An open prompt says the same thing in its own card.
-    let notice = if view.file_prompt().is_some() { String::new() } else { view.notice().to_owned() };
+    // The prompt card already shows what is being typed; errors still show here.
+    let notice = if view.notice_echoes_prompt() { String::new() } else { view.notice().to_owned() };
     (notice, segments)
 }
 
@@ -694,6 +694,34 @@ mod tests {
             );
             assert!(segments.iter().all(|s| !s.warn), "no forged recovery warning");
         }
+    }
+
+    #[test]
+    fn an_open_prompt_hides_its_echo_but_never_its_errors() {
+        let mut workspace = workspace(1);
+        workspace.file_command("file.openFolder").unwrap();
+        assert!(!workspace.notice().is_empty() && status(&workspace, 100).0.is_empty(), "the card shows the prompt");
+        workspace.file_prompt_mut().unwrap().text = "relative/path".into();
+        let error = workspace.submit_file_prompt().unwrap_err().to_string();
+        workspace.set_notice(error.clone());
+        assert!(workspace.file_prompt().is_some(), "the prompt stays open for a correction");
+        assert_eq!(status(&workspace, 100).0, error);
+    }
+
+    #[test]
+    fn far_into_a_long_line_of_a_file_the_line_is_right_and_the_column_left_out() {
+        let path = std::env::temp_dir().join(format!("kwil-status-long-line-{}.txt", std::process::id()));
+        std::fs::write(&path, format!("short\n{}\n", "x".repeat(200 << 10))).unwrap();
+        let file = kwil_core_workspace::open_for_editing(&path).unwrap();
+        file.build_index(1).unwrap();
+        let mut workspace = Workspace::new(View::new(Some((path.clone(), file)))).unwrap();
+        let caret = kwil_view_model::Cursor::caret(150 << 10);
+        workspace.editor_mut().unwrap().set_cursors(vec![caret], 0).unwrap();
+        let (_, segments) = status(&workspace, 100);
+        let position = segments.iter().find(|s| s.command == Some("navigation.goToLine")).unwrap();
+        assert_eq!(position.text, "Ln 2");
+        drop(workspace);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

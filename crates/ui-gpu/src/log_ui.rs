@@ -1231,11 +1231,12 @@ impl App {
             Target::Level(index) => {
                 self.logs.focus(target);
                 self.logs.toggle_level(index);
+                self.logs.apply();
             }
             Target::Unknown => {
                 self.logs.focus(target);
                 self.logs.keep_unknown = !self.logs.keep_unknown;
-                self.logs.changed();
+                self.logs.apply();
             }
             Target::Regex => {
                 self.logs.focus(target);
