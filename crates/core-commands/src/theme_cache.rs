@@ -10,7 +10,7 @@ use std::{
 
 pub const MAX_CACHE_BYTES: usize = 256 * 1024;
 const MAGIC: &[u8; 8] = b"KWTHM\0\r\n";
-const VERSION: u16 = 1;
+const VERSION: u16 = 2;
 const HEADER: usize = 22;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CachedTheme {

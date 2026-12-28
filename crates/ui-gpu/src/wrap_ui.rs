@@ -126,6 +126,7 @@ impl Paint<'_> {
         caret_ins: usize,
         active_line: Option<u64>,
         show_whitespace: bool,
+        aid: aids_ui::Aid<'_>,
     ) {
         paint_row(
             pixels,
@@ -146,7 +147,13 @@ impl Paint<'_> {
             caret_ins,
             active_line,
             show_whitespace,
+            aid,
         );
+    }
+
+    /// The logical line a row belongs to.
+    pub(super) fn line(&self, row: usize) -> Option<u64> {
+        self.page?.rows().get(row).map(|row| row.logical_line)
     }
 }
 
@@ -723,7 +730,8 @@ impl App {
         std::mem::take(&mut self.wrap.deferred_wake)
     }
 
-    fn wrap_queue_damage(&mut self, damage: Damage) {
+    fn wrap_queue_damage(&mut self, mut damage: Damage) {
+        damage.rows.extend(self.sync_aids(damage.scroll));
         if damage == Damage::default() {
             return;
         }
@@ -1034,6 +1042,7 @@ impl App {
                 caret_ins,
                 active_line,
                 show_ws,
+                aids_ui::Aid { row: None, tab: 4, metrics: &self.ui },
             );
             return true;
         };
@@ -1063,6 +1072,11 @@ impl App {
             caret_ins,
             active_line,
             show_ws,
+            aids_ui::Aid {
+                row: self.aids.row(row),
+                tab: usize::from(self.settings.editor.tab_size),
+                metrics: &self.ui,
+            },
         );
         true
     }
@@ -1134,6 +1148,7 @@ fn paint_row(
     caret_ins: usize,
     active_line: Option<u64>,
     show_whitespace: bool,
+    aid: aids_ui::Aid<'_>,
 ) {
     if stride == 0 || cw == 0 || ch == 0 {
         return;
@@ -1144,32 +1159,35 @@ fn paint_row(
         return;
     }
     let background = theme_ui::rgb(theme, UiRole::Background);
-    let Some(page) = page else {
-        Canvas::new(pixels, stride).fill(Rect { x: 0, y, w: stride, h: height }, background);
-        return;
-    };
-    let Some(visual) = page.rows().get(row) else {
-        // Leave empty space past EOF clean without heavy gutter background.
-        Canvas::new(pixels, stride).fill(Rect { x: 0, y, w: stride, h: height }, background);
-        return;
-    };
     let gutter_px = (gutter_cols * cw).min(stride);
+    let gutter = Rect { x: 0, y, w: gutter_px, h: height };
+    let Some((page, visual)) = page.and_then(|page| Some((page, page.rows().get(row)?))) else {
+        // The gutter runs on past the end of the text, without line numbers.
+        Canvas::new(pixels, stride).fill(Rect { x: 0, y, w: stride, h: height }, background);
+        aids_ui::gutter(&mut Canvas::new(pixels, stride), theme, gutter, aids_ui::Aid { row: None, ..aid });
+        return;
+    };
     let text_x = (gutter_px + pad_left).min(stride);
     let gbg = theme_ui::rgb(theme, UiRole::GutterBackground);
-    let border = theme_ui::rgb(theme, UiRole::Border);
     let foreground = theme_ui::rgb(theme, UiRole::Foreground);
     let is_active_line = active_line == Some(visual.logical_line);
     let base_bg = if is_active_line { theme_ui::rgb(theme, UiRole::LineHighlight) } else { background };
-    Canvas::new(pixels, stride).fill(Rect { x: 0, y, w: gutter_px, h: height }, gbg);
-    if gutter_px > 0 {
-        Canvas::new(pixels, stride).fill(Rect { x: gutter_px - 1, y, w: 1, h: height }, chrome::mix(gbg, border, 0xa0));
-    }
+    aids_ui::gutter(&mut Canvas::new(pixels, stride), theme, gutter, aid);
     Canvas::new(pixels, stride).fill(Rect { x: gutter_px, y, w: stride - gutter_px, h: height }, base_bg);
     let columns = usize::from(page.key.geometry.columns);
     let right = text_x.saturating_add(columns * cw).min(stride);
 
     // Collect highlight backgrounds BEFORE drawing glyphs so glyphs keep full contrast.
     let mut bg_spans: Vec<BgSpan> = Vec::new();
+    for hit in aid.row.iter().flat_map(|aids| &aids.occurrences) {
+        let start = visual.source_coverage.start;
+        let color = theme_ui::rgb(theme, UiRole::Occurrence);
+        bg_spans.extend(page.selection_cells(row, start + hit.start..start + hit.end).map(|cells| BgSpan {
+            start: usize::from(cells.start).min(columns),
+            end: usize::from(cells.end).min(columns),
+            color,
+        }));
+    }
     let search_color = crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::SearchMatch), SEARCH_BLEND);
     for hit in hits {
         for cells in page.selection_cells(row, hit) {
@@ -1271,6 +1289,8 @@ fn paint_row(
             }
         }
     }
+    let area = Rect { x: text_x, y, w: right - text_x, h: height };
+    aids_ui::guides(&mut Canvas::new(pixels, stride), theme, area, cw, aid);
     let cursor_color = theme_ui::rgb(theme, UiRole::Cursor);
     let caret_h = height.saturating_sub(2 * caret_ins).max(1);
     for cursor in cursors {
@@ -1885,6 +1905,22 @@ mod tests {
         assert_eq!(app.body_pixels[text_x], selected);
         assert_eq!(app.body_pixels[text_x + 8], selected, "both wide-glyph cells selected");
         assert_eq!(app.wrap_damage_source(0..3).rows, vec![0]);
+        stop(&mut app);
+    }
+
+    #[test]
+    fn the_aids_work_on_wrapped_rows() {
+        let (mut app, rx) = host("a {\n    word bb word\n}\nxy", 10, 6);
+        fill(&mut app, &rx);
+        let cursor = kwil_view_model::Cursor { anchor: 8, head: 12, desired_column: None };
+        app.view.editor_mut().unwrap().set_cursors(vec![cursor], 0).unwrap();
+        let current = context(&app);
+        sync(&mut app, &rx, current);
+        fill(&mut app, &rx);
+        app.sync_aids(0);
+        let aids = |row: usize| app.aids.row(row).cloned().unwrap_or_default();
+        assert_eq!((aids(1).guides.levels, aids(2).guides.levels), (1, 0));
+        assert_eq!((aids(1).occurrences.len(), aids(2).occurrences.len()), (1, 1));
         stop(&mut app);
     }
 

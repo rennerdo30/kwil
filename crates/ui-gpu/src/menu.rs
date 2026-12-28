@@ -102,6 +102,7 @@ pub(super) const MENUS: &[Menu] = &[
             Separator,
             Item("&Hex View", "view.toggleHex"),
             Item("Them&e\u{2026}", "theme.select"),
+            Item("Indent &Guides", "view.toggleIndentGuides"),
         ],
     },
     Menu {
@@ -198,6 +199,7 @@ pub(super) struct Available {
     pub compressed: bool,
     pub wrap: bool,
     pub whitespace: bool,
+    pub guides: bool,
     pub hex: bool,
     pub following: bool,
     pub undo: bool,
@@ -221,7 +223,11 @@ pub(super) fn enabled(available: &Available, command: &str) -> bool {
         "file.recent" => available.recent,
         "file.reopenClosed" => available.closed,
         "file.saveAll" => available.dirty,
-        "view.settings" | "view.settingsFile" | "view.toggleWordWrap" | "view.toggleWhitespace" => available.settings,
+        "view.settings"
+        | "view.settingsFile"
+        | "view.toggleWordWrap"
+        | "view.toggleWhitespace"
+        | "view.toggleIndentGuides" => available.settings,
         "navigation.goToLine" => true,
         "view.commandPalette" | "view.fileFinder" | "theme.select" => available.palette,
         "view.zoomIn" => available.zoom_in,
@@ -238,6 +244,7 @@ pub(super) fn checked(available: &Available, command: &str) -> Option<bool> {
     Some(match command {
         "view.toggleWordWrap" => available.wrap,
         "view.toggleWhitespace" => available.whitespace,
+        "view.toggleIndentGuides" => available.guides,
         "view.toggleHex" => available.hex,
         "view.markdownText" => mode(markdown_ui::Mode::Text),
         "view.markdownPreview" => mode(markdown_ui::Mode::Preview),
@@ -942,6 +949,7 @@ impl App {
             compressed: editor.is_some_and(|editor| editor.document().compression.badge().is_some()),
             wrap: self.settings.editor.word_wrap,
             whitespace: self.settings.editor.show_whitespace,
+            guides: self.settings.editor.indent_guides,
             hex: self.view.hex_active(),
             following: self.logs.is_following(),
             undo: editor.is_some_and(|editor| editor.document().buffer().can_undo()),

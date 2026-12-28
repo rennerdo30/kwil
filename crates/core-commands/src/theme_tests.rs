@@ -165,7 +165,7 @@ fn binary_cache_validated_round_trip_contract() {
     let bytes = theme_cache::encode(&cached).unwrap();
     assert_eq!(theme_cache::decode(&bytes).unwrap(), cached);
     let mut wrong_version = bytes.clone();
-    wrong_version[8] = 2;
+    wrong_version[8] -= 1;
     assert!(theme_cache::decode(&wrong_version).is_err());
     let mut damaged = bytes.clone();
     // Change a valid RGBA byte, not a tag that structural validation could

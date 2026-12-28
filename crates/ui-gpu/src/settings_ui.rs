@@ -1340,8 +1340,11 @@ fn hosted_entry(
 
 /// Commands that flip an on/off setting: the change is saved and applies to
 /// every tab, like the same switch in Settings.
-const SETTING_TOGGLES: &[(&str, &str)] =
-    &[("view.toggleWordWrap", "editor.word_wrap"), ("view.toggleWhitespace", "editor.show_whitespace")];
+const SETTING_TOGGLES: &[(&str, &str)] = &[
+    ("view.toggleWordWrap", "editor.word_wrap"),
+    ("view.toggleWhitespace", "editor.show_whitespace"),
+    ("view.toggleIndentGuides", "editor.indent_guides"),
+];
 const COMMAND_LINE_KEYWORDS: &str = "command line terminal shell path win+r run use kwil";
 
 /// "Use Kwil from the command line and Win+R": a real switch over the real state.

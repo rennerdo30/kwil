@@ -69,6 +69,33 @@ fn main() {
 }
 """
 
+EDITING_TEXT = """// Editing aids: guides, word highlight, change marks, column selection.
+use std::collections::HashMap;
+
+fn count(text: &str) -> HashMap<&str, usize> {
+    let mut words = HashMap::new();
+    for word in text.split_whitespace() {
+        *words.entry(word).or_insert(0) += 1; // Grüße, 日本語
+
+        if words.len() > 100 {
+\t\t\treport(&words); // three tabs
+        }
+    }
+    words
+}
+
+fn main() {
+    let text = "the quick brown fox jumps over the lazy dog the end";
+    match count(text).len() {
+        0 => println!("no words"),
+        // A long line that wraps: """ + "words and more words, " * 12 + """
+        n => {
+            println!("{n} words");
+        }
+    }
+}
+"""
+
 FOLDER_PROBE_TEXT = "first\nkwil-native-folder-needle\n"
 
 SETTINGS_DEFAULT ="[files]\nrestore_session = false\n"
@@ -78,6 +105,12 @@ SETTINGS_NO_WRAP = SETTINGS_DEFAULT + "[editor]\nword_wrap = false\n"
 def sample_code(output):
     path = output / "sample.rs"
     path.write_text(SAMPLE_TEXT, encoding="utf-8")
+    return path
+
+
+def sample_editing(output):
+    path = output / "editing.rs"
+    path.write_bytes(EDITING_TEXT.encode("utf-8"))
     return path
 
 
@@ -120,6 +153,7 @@ PROBES = {
     "desktop": ({"KWIL_DESKTOP_WINDOW_PROBE": "1"}, sample_code, SETTINGS_DEFAULT, "welcome, file types, settings dark/light, editor"),
     "welcome": ({"KWIL_WELCOME_PROBE": "dismiss"}, sample_code, SETTINGS_DEFAULT, "welcome page and dismissal"),
     "daily": ({"KWIL_DAILY_USE_PROBE": "1"}, sample_wide, SETTINGS_NO_WRAP, "typing, undo/redo, save, zoom"),
+    "editing": ({"KWIL_EDITING_PROBE": "1"}, sample_editing, SETTINGS_NO_WRAP, "guides, word highlight, change marks, wrapped, dark and light"),
     "markdown": ({"KWIL_MARKDOWN_PROBE": "1"}, sample_smoke, SETTINGS_DEFAULT, "markdown split, menu, preview, sections (later gzip/folder/presenter checks fail on CPU)"),
     "settings-categories": ({"KWIL_SETTINGS_CATEGORIES_CAPTURE": "1"}, sample_code, SETTINGS_DEFAULT, "every settings category"),
     "renderer": ({"KWIL_RENDERER_PROBE": "1"}, sample_renderer, SETTINGS_NO_WRAP, "typing, scroll, repaint (frame counts)"),

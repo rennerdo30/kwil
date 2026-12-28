@@ -9,6 +9,7 @@
 
 mod about;
 mod accessibility;
+mod aids_ui;
 mod binary_offer;
 mod canvas;
 mod chrome;
@@ -731,7 +732,7 @@ mod input_dispatch_tests {
             bracket_pair: None,
             search_panel: None,
             workspace: None,
-            _row: 0,
+            aid: aids_ui::Aid { row: None, tab: 4, metrics: &chrome::Metrics::default() },
         };
         draw_row_polished(&mut buf, w, &mut font, &view, 0, 0, &[], &rp);
         draw_row_polished(&mut buf, w, &mut font, &view, 1, 0, &[], &rp);
@@ -741,8 +742,9 @@ mod input_dispatch_tests {
             let start = y * w + text_x;
             assert_eq!(&buf[start..start + font.cw], &expected_tile[y * font.cw..(y + 1) * font.cw]);
         }
-        // Row past EOF (row 2; "X\n" has logical lines 0 and 1) has clean editor background in gutter.
-        assert_eq!(buf[2 * font.ch * w], bg());
+        // Row past EOF (row 2; "X\n" has logical lines 0 and 1) continues the gutter without a number.
+        assert_eq!(buf[2 * font.ch * w], gutter_bg());
+        assert_eq!(buf[2 * font.ch * w + text_x], bg());
     }
 
     #[test]
@@ -941,6 +943,7 @@ struct App {
     composing: bool,
     ime_destination: Option<ime::Destination>,
     selecting: bool,
+    aids: kwil_view_model::editing_aids::EditingAids,
     close_pending: bool,
     save_path: Option<String>,
     file_dialogs: file_dialog::Dialogs,
@@ -1166,6 +1169,7 @@ pub fn run_workspace_with_external_open(
                 composing: false,
                 ime_destination: None,
                 selecting: false,
+                aids: Default::default(),
                 close_pending: false,
                 save_path: None,
                 file_dialogs: file_dialog::Dialogs::default(),
@@ -2002,6 +2006,7 @@ impl App {
     fn apply(&mut self, mut d: Damage) {
         self.accessibility_dirty |= d != Damage::default();
         if self.document_input_blocked() {
+            d.rows.extend(self.sync_aids(d.scroll));
             let rows = self.text_rows();
             if self.document.live.update.is_some() {
                 self.document.live.row_shift = self.document.live.row_shift.saturating_sub(d.scroll);
@@ -2105,6 +2110,10 @@ impl App {
                 }
                 self.last_bracket_rows = bracket_rows;
             }
+        }
+        let changed = self.sync_aids(d.scroll);
+        if !d.full {
+            d.rows.extend(changed);
         }
         if d == Damage::default()
             && !self.chrome_dirty
@@ -2805,6 +2814,8 @@ impl App {
             queue_damage(&mut self.pending, damage, rows, self.font.as_mut());
             self.pending.full = true;
         }
+        let changed = self.sync_aids(0);
+        self.pending.rows.extend(changed);
         let (w, h) = self.size;
         let ch = self.ch();
         if w == 0 || h < ch {
@@ -3007,6 +3018,8 @@ impl App {
             !trace_paint_allowed || projection_owns_body,
         );
         let ins_carets = caret_inset(&self.ui, ch);
+        let tab_size = usize::from(self.settings.editor.tab_size);
+        let aid = |row: usize| aids_ui::Aid { row: self.aids.row(row), tab: tab_size, metrics: &self.ui };
         let row_paint = |row: usize| RowPaint {
             gutter_cols,
             pad_left,
@@ -3017,7 +3030,7 @@ impl App {
             bracket_pair,
             search_panel: Some(&self.search_panel),
             workspace: Some(&self.view),
-            _row: row,
+            aid: aid(row),
         };
         if p.full {
             font.invalidate_rows();
@@ -3041,10 +3054,18 @@ impl App {
                         ins_carets,
                         active_cursor_row,
                         show_ws,
+                        aid(row),
                     );
                 } else {
                     draw_row_polished(body_pixels, bw, font, &self.view, row, self.horizontal, &spans, &row_paint(row));
                 }
+            }
+            if !binary_blocks_paint && !projection_owns_body && !hex_active && !self.view.compare.open {
+                // Less than one row is left above the horizontal scrollbar.
+                let (y, end) = (rows * ch, bh.saturating_sub(self.ui.bar));
+                let area = Rect { x: 0, y, w: (gutter_cols * font.cw).min(bw), h: end.saturating_sub(y) };
+                let aid = aids_ui::Aid { row: None, ..aid(0) };
+                aids_ui::gutter(&mut Canvas::new(body_pixels, bw), theme, area, aid);
             }
             tabs::composite(body_pixels, bw, pixels, w, body, Rect { x: 0, y: 0, w: bw, h: bh });
             p.status = true;
@@ -3090,6 +3111,7 @@ impl App {
                         ins_carets,
                         active_cursor_row,
                         show_ws,
+                        aid(row),
                     );
                 } else {
                     draw_row_polished(body_pixels, bw, font, &self.view, row, self.horizontal, &spans, &row_paint(row));
@@ -3246,6 +3268,11 @@ impl App {
             }
             if h_active {
                 Canvas::new(body_pixels, bw).fill(Rect { h: line.min(hr.h), ..hr }, edge);
+            } else if !hex_active && !projection_owns_body && !self.view.compare.open {
+                // Without a scrollbar the gutter runs on over its empty track.
+                let area = Rect { w: (gutter_cols * font.cw).min(bw), ..hr };
+                let aid = aids_ui::Aid { row: None, ..aid(0) };
+                aids_ui::gutter(&mut Canvas::new(body_pixels, bw), theme, area, aid);
             }
             let thumb = |active: bool, hovered: bool| {
                 let amount = if active {
@@ -3276,6 +3303,27 @@ impl App {
             let signal =
                 Rect { x: vr.x.saturating_sub(self.ui.inset.max(2)), y: 0, w: self.ui.inset.max(2).min(vr.x), h: vr.h };
             if !hex_active {
+                Canvas::new(body_pixels, bw).fill(signal, bg());
+                if !projection_owns_body && !self.view.compare.open {
+                    let active = |row: &usize| match wrapped_paint.line(*row) {
+                        Some(line) => active_cursor_row == Some(line),
+                        None => {
+                            !wrap_active && active_cursor_row.is_some_and(|line| line == self.view.top() + *row as u64)
+                        }
+                    };
+                    let band = theme_ui::rgb(theme, kwil_core_commands::theme::UiRole::LineHighlight);
+                    // Without a scrollbar the line runs on over its empty track.
+                    let width = if v_active { signal.w } else { signal.w + vr.w };
+                    for row in (0..rows).filter(active) {
+                        Canvas::new(body_pixels, bw).fill(Rect { y: row * ch, w: width, h: ch, ..signal }, band);
+                    }
+                    if let Some(editor) = self.view.editor() {
+                        let lines = editor.document().buffer().line_count();
+                        let canvas = &mut Canvas::new(body_pixels, bw);
+                        let changes = editor.changed_lines().iter().map(|run| &run.new);
+                        aids_ui::signal(canvas, theme, signal, changes, lines);
+                    }
+                }
                 search_ui::draw_signal(&self.search_panel, body_pixels, bw, signal, theme);
             }
             for area in [signal, vr, hr] {
@@ -3825,7 +3873,7 @@ struct RowPaint<'a> {
     bracket_pair: Option<[(u64, usize); 2]>,
     search_panel: Option<&'a kwil_view_model::search_panel::SearchPanel>,
     workspace: Option<&'a Workspace>,
-    _row: usize,
+    aid: aids_ui::Aid<'a>,
 }
 
 fn bracket_info(b: u8) -> Option<(u8, bool)> {
@@ -4111,7 +4159,7 @@ fn draw_row(
         bracket_pair: None,
         search_panel: None,
         workspace: None,
-        _row: r,
+        aid: aids_ui::Aid { row: None, tab: font.tab_size(), metrics: &chrome::Metrics::default() },
     };
     draw_row_polished(buf, w, font, view, r, horizontal, spans, &rp);
 }
@@ -4138,19 +4186,9 @@ fn draw_row_polished(
     let abs_row = view.top() + r as u64;
     let is_active_row = has_line && rp.active_cursor_row == Some(abs_row);
     let base_bg = if is_active_row { theme_ui::rgb(theme, UiRole::LineHighlight) } else { editor_bg };
-    if has_line {
-        let gbg = theme_ui::rgb(theme, UiRole::GutterBackground);
-        let border = theme_ui::rgb(theme, UiRole::Border);
-        Canvas::new(buf, w).fill(Rect { x: 0, y, w: gutter_px, h: ch }, gbg);
-        if gutter_px > 0 {
-            Canvas::new(buf, w).fill(Rect { x: gutter_px - 1, y, w: 1, h: ch }, chrome::mix(gbg, border, 0xa0));
-        }
-        Canvas::new(buf, w).fill(Rect { x: gutter_px, y, w: w.saturating_sub(gutter_px), h: ch }, base_bg);
-    } else {
-        // Leave empty space past EOF clean without heavy gutter background.
-        Canvas::new(buf, w).fill(Rect { x: 0, y, w, h: ch }, editor_bg);
-        return;
-    }
+    Canvas::new(buf, w).fill(Rect { x: gutter_px, y, w: w.saturating_sub(gutter_px), h: ch }, base_bg);
+    // The gutter runs on past the end of the text, without line numbers.
+    aids_ui::gutter(&mut Canvas::new(buf, w), theme, Rect { x: 0, y, w: gutter_px, h: ch }, rp.aid);
     let Some(text) = view.line(r) else { return };
     let line_num = view.line_number(r);
     let num_width = rp.gutter_cols.saturating_sub(2);
@@ -4165,6 +4203,13 @@ fn draw_row_polished(
 
     let columns = w.saturating_sub(text_x + BAR) / cw.max(1);
     let mut bg_spans: Vec<BgSpan> = Vec::new();
+    for hit in rp.aid.row.iter().flat_map(|aids| &aids.occurrences) {
+        let column = |byte: u64| {
+            kwil_view_model::grid::column_of_byte(text, byte as usize, columns, font.tab_size()).min(columns)
+        };
+        let (start, end) = (column(hit.start), column(hit.end));
+        bg_spans.push(BgSpan { start, end, color: theme_ui::rgb(theme, UiRole::Occurrence) });
+    }
     // Paint highlight backgrounds BEFORE text glyphs so glyphs keep full contrast.
     if let (Some(panel), Some(ws)) = (rp.search_panel, rp.workspace) {
         let search_col = crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::SearchMatch), SEARCH_BLEND);
@@ -4317,6 +4362,9 @@ fn draw_row_polished(
             }
         }
     }
+
+    let area = Rect { x: text_x, y, w: w.saturating_sub(text_x + BAR), h: ch };
+    aids_ui::guides(&mut Canvas::new(buf, w), theme, area, cw, rp.aid);
 
     // Subtle bracket-match highlight ring around matched `()[]{}` cells.
     if let Some(pair) = rp.bracket_pair {

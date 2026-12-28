@@ -25,6 +25,11 @@ base = "dark"
 "diff.added.background" = "#183d30ff"
 "diff.removed.background" = "#482832ff"
 "error.foreground" = "#ff8080ff"
+"occurrence.background" = "#363b47ff"
+"change.foreground" = "#4fae7dff"
+"change.deleted.foreground" = "#d0687aff"
+"indentGuide.foreground" = "#2f323bff"
+"indentGuide.active.foreground" = "#565c6bff"
 
 [syntax.keyword]
 foreground = "#c5a3ffff"

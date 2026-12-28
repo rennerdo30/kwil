@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 pub mod compare_session;
 mod document;
+pub mod editing_aids;
 mod editor;
 pub mod grid;
 pub mod hex;
@@ -52,6 +53,7 @@ pub use editor::{
     Clipboard, ClipboardData, CommandArgs, CommandResult, CommandStatus, Cursor, Editor, Motion, SelectionSize,
 };
 pub use editor::{EditObserverRefusal, EditObserverRefusalReason};
+pub use editor::{LineChange, LineRun};
 pub use editor::{SaveCompletionRefusal, SaveCompletionRefusalReason};
 
 /// A message from a worker thread for the status bar (update notices,
