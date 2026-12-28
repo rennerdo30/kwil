@@ -2759,7 +2759,18 @@ impl App {
         }
     }
 
+    /// Paints what changed and tells the native frame what is on screen now.
     fn render(&mut self) -> bool {
+        let painted = self.paint();
+        if let Some(native) = self.gfx.as_ref().and_then(|gfx| gfx.native.as_ref())
+            && let Some(map) = self.title_map()
+        {
+            native.set_title_map(map);
+        }
+        painted
+    }
+
+    fn paint(&mut self) -> bool {
         self.compare_ready();
         // WM_PAINT can arrive between every pair of WM_SIZE messages. Retain
         // damage until this one-shot deadline instead of allocating/rasterizing
@@ -3503,13 +3514,6 @@ impl App {
             )
         {
             damage.push(area);
-        }
-        if let Some(native) = &gfx.native {
-            // The native frame hit-tests what is on screen, cards included.
-            let cards = [self.palette_area, self.menu_area, self.context_area, self.search_area];
-            let cards = cards.into_iter().chain([self.language_picker.area]).flatten();
-            let tools: Vec<Rect> = self.menu.toolbar.iter().map(|tool| tool.rect).chain(cards).collect();
-            native.set_title_map(chrome_frame.title_map(&self.menu.titles, &tools));
         }
         let mut rects: Vec<_> = damage.iter().filter_map(|area| area.to_softbuffer()).collect();
         #[cfg(feature = "gpu")]
@@ -4637,6 +4641,9 @@ impl ApplicationHandler<UserEvent> for App {
         }
         self.sync_desktop_window(el);
         self.accessibility_sync();
+        // Leaving full screen on macOS ends after the last resize event.
+        #[cfg(target_os = "macos")]
+        self.sync_caption();
         self.sync_close_dialog();
         self.resume_external_open();
         // No timer survives a consumed resize. This is a dirty-geometry wake,
@@ -4695,6 +4702,8 @@ impl ApplicationHandler<UserEvent> for App {
 
         #[cfg(all(target_os = "macos", feature = "frame-harness"))]
         trace::mark("window created");
+        #[cfg(target_os = "macos")]
+        platform::own_title_drags(&window);
         let hwnd = platform::hwnd(&window);
         let proxy = self.proxy.clone();
         let native = platform::Native::attach(hwnd, move |event| {
@@ -5305,6 +5314,10 @@ impl ApplicationHandler<UserEvent> for App {
             }
             return;
         }
+        #[cfg(target_os = "macos")]
+        if self.title_event(_id, &ev) {
+            return;
+        }
         if self.document_input_blocked() && desktop_window::owns_input(&ev) {
             if let WindowEvent::KeyboardInput { event, .. } = &ev
                 && event.state == ElementState::Pressed
@@ -5414,11 +5427,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.remember_placement();
             }
             WindowEvent::Resized(sz) => {
-                // macOS enters and leaves full screen with a resize.
                 #[cfg(target_os = "macos")]
-                if let Some(gfx) = &self.gfx {
-                    self.ui.caption = platform::caption(&self.ui, gfx.window.fullscreen().is_some());
-                }
+                self.sync_caption();
                 self.theme_hits.clear();
                 self.remember_placement();
                 self.close_context();
@@ -5625,10 +5635,6 @@ impl ApplicationHandler<UserEvent> for App {
                     if frame.plus.contains(self.pointer.0, self.pointer.1) {
                         self.click_count.clear();
                         self.run_menu_command(Some(el), "file.new");
-                        return;
-                    }
-                    #[cfg(target_os = "macos")]
-                    if self.title_pressed(&frame) {
                         return;
                     }
                     if let Some(&(_, _, command)) =
@@ -6066,14 +6072,60 @@ fn glyph_damage(font: &mut Font, tile: shaping::Tile, rows: usize) -> Damage {
 }
 
 impl App {
-    /// Free space in the title row moves the window; a double click zooms it.
-    /// Windows gets the same from hit codes, so this is for macOS only.
+    /// What each point of the title row on screen belongs to: controls, cards
+    /// drawn over the row, or free space.
+    fn title_map(&self) -> Option<titlebar::Map> {
+        let cards = [self.palette_area, self.menu_area, self.context_area, self.search_area, self.language_picker.area];
+        let tools = self.menu.toolbar.iter().map(|tool| tool.rect).chain(cards.into_iter().flatten());
+        let tools: Vec<Rect> = tools.collect();
+        self.chrome_frame.as_ref().map(|frame| frame.title_map(&self.menu.titles, &tools))
+    }
+    /// Applies what the system leaves to the title row; an unchanged value
+    /// costs no frame.
+    #[cfg(any(target_os = "macos", test))]
+    fn set_caption(&mut self, caption: chrome::Caption) {
+        if self.ui.caption != caption {
+            self.ui.caption = caption;
+            self.chrome_dirty = true;
+            if let Some(gfx) = &self.gfx {
+                self.redraw_requested = true;
+                gfx.window.request_redraw();
+            }
+        }
+    }
     #[cfg(target_os = "macos")]
-    fn title_pressed(&mut self, frame: &tabs::Frame) -> bool {
-        let tools: Vec<Rect> = self.menu.toolbar.iter().map(|tool| tool.rect).collect();
-        if !frame.title_map(&self.menu.titles, &tools).free(self.pointer) {
+    fn sync_caption(&mut self) {
+        if let Some(gfx) = &self.gfx {
+            let fullscreen = gfx.window.fullscreen().is_some();
+            self.set_caption(platform::caption(&self.ui, fullscreen));
+        }
+    }
+    /// The title row moves the window whatever else is open, like a native
+    /// title bar. Windows gets the same from hit codes, so this is for macOS.
+    #[cfg(target_os = "macos")]
+    fn title_event(&mut self, id: WindowId, ev: &WindowEvent) -> bool {
+        if self.desktop_dispatch || self.gfx.as_ref().is_none_or(|gfx| gfx.window.id() != id) {
             return false;
         }
+        match ev {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.pointer = (position.x.max(0.0) as usize, position.y.max(0.0) as usize);
+                false
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. } => {
+                self.title_pressed()
+            }
+            _ => false,
+        }
+    }
+    /// Free space in the title row moves the window; a double click zooms it.
+    #[cfg(target_os = "macos")]
+    fn title_pressed(&mut self) -> bool {
+        if !self.title_map().is_some_and(|map| map.free(self.pointer)) {
+            return false;
+        }
+        self.close_context();
+        self.menu_set(menu::State::Closed, false);
         const DOUBLE_CLICK: u8 = 2;
         let clicks = self.click_count.register(std::time::Instant::now(), self.pointer, self.ui.xs);
         if let Some(gfx) = &self.gfx {
@@ -6317,6 +6369,49 @@ mod input_ux_tests {
         let text = app.chrome_frame.as_ref().unwrap().geometry.text;
         app.pointer = (text.x + 10, text.y + 10);
         assert_eq!(app.pointer_cursor(), CursorIcon::Text);
+    }
+
+    #[test]
+    fn every_open_card_over_the_title_row_takes_its_clicks() {
+        use titlebar::Part;
+        let (mut app, _rx) = search_ui::host_dispatch_tests::host("x");
+        app.size = (1200, 800);
+        app.set_caption(chrome::Caption { client: true, lead: 38, button: 44 });
+        app.chrome_frame = Some(app.tab_frame());
+        let at = (800, 20);
+        let part = |app: &App| app.title_map().unwrap().part(at, None);
+        assert_eq!(part(&app), Part::Caption, "free space");
+        let card = Some(Rect { x: 700, y: 10, w: 300, h: 200 });
+        let slots: [fn(&mut App) -> &mut Option<Rect>; 5] = [
+            |app| &mut app.palette_area,
+            |app| &mut app.menu_area,
+            |app| &mut app.context_area,
+            |app| &mut app.search_area,
+            |app| &mut app.language_picker.area,
+        ];
+        for (index, slot) in slots.into_iter().enumerate() {
+            *slot(&mut app) = card;
+            assert_eq!(part(&app), Part::Client, "card {index}");
+            *slot(&mut app) = None;
+            assert_eq!(part(&app), Part::Caption, "card {index} closed");
+        }
+        document_ui::fixtures::settle_app(app);
+    }
+
+    #[test]
+    fn a_new_title_inset_repaints_and_the_same_one_does_not() {
+        let (mut app, _rx) = search_ui::host_dispatch_tests::host("x");
+        app.size = (1200, 800);
+        let full_screen = chrome::Caption { client: true, lead: 0, button: 0 };
+        app.set_caption(full_screen);
+        app.chrome_dirty = false;
+        app.set_caption(full_screen);
+        assert!(!app.chrome_dirty, "nothing changed, no frame");
+        let before = app.tab_frame().geometry.slots[0].area.x;
+        app.set_caption(chrome::Caption { lead: 78, ..full_screen });
+        assert!(app.chrome_dirty && !app.pending.full, "only the title row repaints");
+        assert_eq!(app.tab_frame().geometry.slots[0].area.x, before + 78, "tabs make room for the window buttons");
+        document_ui::fixtures::settle_app(app);
     }
 
     #[test]

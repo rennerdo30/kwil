@@ -20,6 +20,9 @@ pub(crate) enum Title {
     HoverTab(usize),
     /// Asks the native window for hit codes at sample points of every part.
     HitCodes,
+    /// Opens a tab's menu over the title row, which takes the clicks there, and
+    /// closes it; or, a step later, expects the row to drag the window again.
+    Card(bool),
     /// Hovers, and optionally presses, a window button through native messages
     /// and captures it at once: Windows ends the hover right after, because the
     /// real pointer is elsewhere.
@@ -60,6 +63,8 @@ const FEW: &[(u64, Step)] = &[
     (200, Step::Title(Title::HoverTab(2))),
     (200, Step::Title(Title::HitCodes)),
     (100, Step::UsabilityCapture("tabs-04-dark.bmp")),
+    (100, Step::Title(Title::Card(true))),
+    (200, Step::Title(Title::Card(false))),
     (100, Step::Title(Title::Hover(Button::Close, false, "close-hover.bmp"))),
     (100, Step::Title(Title::Hover(Button::Maximize, false, "maximize-hover.bmp"))),
     (100, Step::Title(Title::Hover(Button::Maximize, true, "maximize-pressed.bmp"))),
@@ -164,6 +169,7 @@ pub(super) fn step(app: &mut App, el: &ActiveEventLoop, output: Option<&Path>, a
             assert_eq!((outer.width, outer.height), (placement.width, placement.height), "exact outer bounds");
         }
         Title::Hover(..)
+        | Title::Card(_)
         | Title::Click(_)
         | Title::Maximized(_)
         | Title::Active(_)
@@ -230,6 +236,21 @@ fn native(app: &mut App, output: Option<&Path>, action: Title) {
         Button::Close => HTCLOSE,
     };
     match action {
+        Title::Card(open) => {
+            let frame = app.chrome_frame.as_ref().unwrap();
+            let (last, plus, title) = (frame.geometry.slots.last().unwrap().area, frame.plus, frame.layout.title);
+            let free = (plus.x + plus.width + app.ui.xs, title.height - app.ui.xs);
+            if !open {
+                assert_eq!(hit(free.0, free.1, 0, 0), HTCAPTION, "the strip drags the window again");
+                return;
+            }
+            app.pointer = (last.x + last.width / 2, title.height / 2);
+            app.open_context();
+            assert!(app.context.is_open() && app.render());
+            assert!(app.context_area.is_some_and(|card| card.contains(free)), "the menu reaches over the strip");
+            assert_eq!(hit(free.0, free.1, 0, 0), HTCLIENT, "the menu takes the click");
+            app.close_context();
+        }
         Title::Hover(button, press, name) => {
             unsafe { SendMessageW(hwnd, WM_NCMOUSEMOVE, code(button) as usize, 0) };
             if press {

@@ -285,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn a_card_over_the_row_takes_clicks_but_never_covers_the_window_buttons() {
+    fn the_window_buttons_win_over_a_card_drawn_across_the_row() {
         let m = windows(1.0);
         let (mut map, _) = map(&m, 1, (900, 600), TabLayout::Horizontal);
         map.controls.push(TabArea { x: 400, y: 0, width: 500, height: 300 });

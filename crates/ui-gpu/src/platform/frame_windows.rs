@@ -14,7 +14,7 @@ use windows_sys::Win32::{
         Dwm::{DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DwmGetWindowAttribute},
         Gdi::{
             COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, GetMonitorInfoW, GetSysColor,
-            MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+            MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ScreenToClient,
         },
     },
     UI::{
@@ -109,21 +109,33 @@ fn contrast() -> Option<Contrast> {
     })
 }
 
-/// The monitor edge where a taskbar hides itself, if any.
-fn hidden_taskbar_edge(hwnd: HWND) -> Option<u32> {
-    let mut data = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, ..Default::default() };
-    if unsafe { SHAppBarMessage(ABM_GETSTATE, &mut data) } as u32 & ABS_AUTOHIDE == 0 {
-        return None;
-    }
+/// Bounds of the monitor that `window` covers most.
+fn monitor_area(window: &RECT) -> Option<RECT> {
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    if unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) } == 0 {
-        return None;
+    let known = unsafe { GetMonitorInfoW(MonitorFromRect(window, MONITOR_DEFAULTTONEAREST), &mut info) } != 0;
+    known.then_some(info.rcMonitor)
+}
+
+/// Whether a taskbar hides itself at this edge of the monitor.
+fn taskbar_hides(monitor: &RECT, edge: u32) -> bool {
+    let size = std::mem::size_of::<APPBARDATA>() as u32;
+    let mut data = APPBARDATA { cbSize: size, uEdge: edge, rc: *monitor, ..Default::default() };
+    unsafe {
+        SHAppBarMessage(ABM_GETSTATE, &mut data) as u32 & ABS_AUTOHIDE != 0
+            && SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut data) != 0
     }
-    data.rc = info.rcMonitor;
-    [ABE_BOTTOM, ABE_TOP, ABE_LEFT, ABE_RIGHT].into_iter().find(|edge| {
-        data.uEdge = *edge;
-        unsafe { SHAppBarMessage(ABM_GETAUTOHIDEBAREX, &mut data) != 0 }
-    })
+}
+
+/// The edge where a taskbar hides itself on the monitor that `proposed` is
+/// about to cover. While Windows sizes a window, the window itself still has its
+/// old bounds, which can lie on another monitor.
+fn hidden_taskbar_edge(
+    proposed: &RECT,
+    monitor: impl Fn(&RECT) -> Option<RECT>,
+    hides: impl Fn(&RECT, u32) -> bool,
+) -> Option<u32> {
+    let monitor = monitor(proposed)?;
+    [ABE_BOTTOM, ABE_TOP, ABE_LEFT, ABE_RIGHT].into_iter().find(|edge| hides(&monitor, *edge))
 }
 
 /// Client rectangle for `window`, given the one Windows computed below a caption.
@@ -230,7 +242,7 @@ impl Frame {
                 }
                 let dpi = unsafe { GetDpiForWindow(hwnd) };
                 let maximized = has_style(hwnd, WS_MAXIMIZE);
-                let hidden = maximized.then(|| hidden_taskbar_edge(hwnd)).flatten();
+                let hidden = maximized.then(|| hidden_taskbar_edge(&window, monitor_area, taskbar_hides)).flatten();
                 unsafe { *rect = client_rect(window, *rect, maximized, border(dpi), border_line(hwnd), hidden) };
                 Some(0)
             }
@@ -405,6 +417,26 @@ mod tests {
         assert_eq!(full(Some(ABE_TOP)), [0, 2, 1920, 1080]);
         assert_eq!(full(Some(ABE_LEFT)), [2, 0, 1920, 1080]);
         assert_eq!(full(Some(ABE_RIGHT)), [0, 0, 1918, 1080]);
+    }
+
+    #[test]
+    fn the_taskbar_is_looked_up_on_the_monitor_the_window_moves_to() {
+        const PRIMARY: RECT = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        const SECOND: RECT = RECT { left: 1920, top: 0, right: 4480, bottom: 1440 };
+        let monitor = |window: &RECT| {
+            let middle = (window.left + window.right) / 2;
+            Some(if middle < PRIMARY.right { PRIMARY } else { SECOND })
+        };
+        // Only the second monitor hides its taskbar, at the left edge.
+        let hides = |monitor: &RECT, edge| monitor.left == SECOND.left && edge == ABE_LEFT;
+        let around = |r: RECT| RECT { left: r.left - 8, top: r.top - 8, right: r.right + 8, bottom: r.bottom + 8 };
+        assert_eq!(hidden_taskbar_edge(&around(SECOND), monitor, hides), Some(ABE_LEFT));
+        assert_eq!(hidden_taskbar_edge(&around(PRIMARY), monitor, hides), None);
+        assert_eq!(hidden_taskbar_edge(&around(SECOND), |_| None, hides), None, "no monitor information");
+        // Windows' own lookup follows the rectangle too: borders that hang over
+        // the edges of a monitor do not change the answer.
+        let here = monitor_area(&RECT { left: 0, top: 0, right: 100, bottom: 100 }).expect("a monitor");
+        assert_eq!(monitor_area(&around(here)).map(bounds), Some(bounds(here)));
     }
 
     #[test]
