@@ -136,6 +136,8 @@ fn main() {
         ("Filter", "filter"),
         ("Keyboard", "keyboard"),
         ("Sliders", "sliders"),
+        ("Refresh", "refresh"),
+        ("Monitor", "monitor"),
         ("SelectAll", "select-all"),
         ("Plus", "plus"),
         ("Minimize", "minimize"),

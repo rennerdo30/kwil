@@ -524,6 +524,24 @@ impl LayoutPage {
     pub fn atoms(&self, row: usize) -> &[PaintAtom] {
         self.rows.get(row).map_or(&[], |r| &self.atoms[r.atoms.clone()])
     }
+    /// Zero-based column of `point` in its logical line, as the unwrapped view
+    /// counts it: tab stops run on across wrapped rows. None when the line
+    /// starts above this page.
+    pub fn logical_column(&self, point: VisualPoint) -> Option<u64> {
+        let first = (0..=point.row).rev().find(|row| self.rows.get(*row).is_some_and(|row| !row.continuation))?;
+        let tab = u64::from(self.key.geometry.tab_size.max(1));
+        let mut column = 0;
+        for row in first..=point.row {
+            for atom in self.atoms(row) {
+                if row == point.row && atom.cells.start >= point.cell {
+                    break;
+                }
+                let end = if row == point.row { atom.cells.end.min(point.cell) } else { atom.cells.end };
+                column += if atom.is_tab() { tab - column % tab } else { u64::from(end - atom.cells.start) };
+            }
+        }
+        Some(column)
+    }
     /// Admitted normal-atom windows, with ZERO additional syntax margin. ROOT's
     /// wrapped request policy must preserve the unwrapped policy separately.
     pub fn syntax_windows(&self) -> &[Range<u64>] {

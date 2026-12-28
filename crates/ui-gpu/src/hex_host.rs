@@ -667,15 +667,17 @@ impl App {
         }
     }
     pub(super) fn hex_status(&self) -> String {
-        let mut status =
-            self.view.hex_session().map_or_else(|| "HEX · Preparing physical bytes".into(), |s| s.status());
+        let mut status = self.view.hex_session().map_or_else(|| "Preparing hex view…".into(), |s| s.status());
         if self.hex_read_only() {
-            status.push_str("  |  Read-only while worker is pending");
+            status.push_str("  |  Read-only for a moment");
         }
         let notice = self.view.notice();
-        if !notice.is_empty() {
-            status.push_str("  |  ");
-            status.push_str(notice);
+        let quiet = notice.is_empty() && !self.view.hex_session().is_some_and(|session| session.has_message());
+        for text in [notice, if quiet { kwil_view_model::hex_session::KEY_HINTS } else { "" }] {
+            if !text.is_empty() {
+                status.push_str("  |  ");
+                status.push_str(text);
+            }
         }
         if let Some(recovery) = self.view.recovery_notice() {
             status.push_str("  |  ");

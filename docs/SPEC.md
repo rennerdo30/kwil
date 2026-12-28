@@ -19,11 +19,12 @@ Crate versions were checked on crates.io on 2026-10-23.
 - Tabs, a command palette, a fuzzy file finder and keyboard shortcuts.
 - The basics every editor has, nothing more: undo/redo, multiple cursors, column selection, go to line, encodings, line endings, auto-indent, comment toggle, word wrap, zoom, recent files, and restoring unsaved work after a crash or close.
 - Windows, macOS and Linux. GUI and TUI in one binary, chosen automatically (§6).
+- Owner additions (2026-12-28, KW-101): Kwil sits between Notepad and VS Code. One file looks like Notepad; the helpers people expect from a modern editor are there and easy to find: tabs in the title bar that can be dragged to reorder, a plain folder list that is hidden until a folder is open, indent guides, highlighting of the selected word, auto-closing brackets, sort lines and change case.
 - Owner additions (2026-10-23): hex view for any file, "Format document" for any file type, releases built by GitHub Actions, and auto-update from GitHub Releases (§7).
 
 ### Not in v1 (on purpose)
 
-Kwil is a text editor, not an IDE and not an AI editor. Not planned: AI features, chat, agents, LSP/IDE features, git panels, debuggers, terminals inside the editor, remote/SSH editing and collaboration.
+Kwil is a text editor, not an IDE and not an AI editor. Not planned: AI features, chat, agents, LSP/IDE features, git panels, debuggers, terminals inside the editor, remote/SSH editing, extensions, a minimap and collaboration.
 
 Maybe later, only if speed stays intact: plugins (v2, as WASM components), split views, folding, bookmarks, macros and inline markdown rendering. (A settings screen moved into v1: owner, 2026-10-23, KW-46.)
 
@@ -187,12 +188,13 @@ Flags: `--tui` forces the terminal UI and `--gui` forces a window. The check cos
 
 ### Look and feel (state of the art, built for speed)
 
-- **Calm, content-first chrome.** No toolbar by default: a thin title strip with tabs and a status line that only shows something when there is something to say. Everything else is reached through the command palette.
+- **Calm, content-first chrome** (owner, 2026-12-28, KW-101). Two rows above the text: the title bar holds the tabs and the window buttons, the second row holds the menus and a few tool buttons. Every everyday feature is in the menu bar with its shortcut; the command palette has everything. The status bar shows position and selection, indentation, encoding, line endings and language, and a message only when there is something to say.
+- **Folder list** (owner, 2026-12-28, KW-101). Only while a folder is open: a plain list of folders and files at the left, one level read at a time by a worker. No file operations, icons or git state. It can be hidden.
 - **Command palette** (`Ctrl/Cmd+Shift+P`) with one input: `>` commands, `:` go to line, `#` open tabs, no prefix for files. Fuzzy matching (`nucleo`, from Helix). Results appear on the first frame after each key; there is no spinner below 16 ms.
 - **Signal strip** instead of a classic minimap: a slim column beside the scrollbar showing search hits, changes since save and diff hunks across the whole file, even for 20M lines (drawn from the sparse index).
 - **Motion that never waits:** optional smooth scrolling, driven only while the scroll is moving (no idle frames). It is off in remote mode. No other animations.
 - **Markdown preview:** side by side, one key away.
-- **Diff view:** aligned side by side, word-level highlights, collapsed unchanged regions and change navigation (`F7` / `Shift+F7`).
+- **Diff view:** aligned side by side with the older text on the left and added text in green on the right, word-level highlights, collapsed unchanged regions and change navigation (`F7` / `Shift+F7`).
 - **Themes** (owner, 2026-10-23, KW-37): theme files in TOML (UI colours plus syntax scopes), with a built-in dark and light theme designed for long sessions, a live-reloaded user theme folder, hover preview in the palette, optional OS dark/light follow, and import of VS Code and TextMate colour themes. The active theme is cached so theme parsing never runs on the startup path.
 - **Window controls** (owner, 2026-10-23, KW-39): native on every platform. Windows uses the system caption buttons with snap layouts and a theme-matched dark/Mica title bar; macOS uses native traffic lights and full-screen tiling; Linux uses server-side decorations, or libdecor on GNOME/Wayland. Any drawn title-bar content keeps native hit-testing.
 - **Logo** (owner, 2026-10-23, KW-38): an original SVG logo, with the app icon set (`.ico`, `.icns`, PNG sizes) generated from it.
@@ -206,10 +208,12 @@ New, open, save, save as, save all, close, reopen closed tab, recent files, drag
 ### Editing
 Undo/redo, multiple cursors (click, Ctrl+D next match), column selection, line move/duplicate/delete, indent/outdent, comment toggle, go to line, bracket match, word wrap, whitespace display, zoom and trim trailing whitespace on save (optional).
 
+Owner additions (2026-12-28, KW-101): Alt+click adds a cursor and Alt+drag selects a column; indent guides; other places where the selected word appears are highlighted in the visible rows; marks beside the line numbers for lines changed since the last save; auto-closing brackets and quotes; sort lines ascending or descending; upper, lower and title case. The visual helpers and auto-close have a setting each. All of them work on visible rows or on the selection and never scan the file on the UI thread.
+
 ### Search
 - **In file:** incremental, as you type. Regex (`regex 1.13`), case, whole word, in-selection. Hits are highlighted across the whole file in the signal strip, with live counts ("12 of 3,481"; "≈" while counting in the background).
 - **Replace:** with regex capture groups; replace-all is one undo step.
-- **Find in files:** ripgrep's engine (`grep-searcher 0.1.17`, `grep-regex`, `ignore 0.4.33` for .gitignore-aware walking). Results stream in. Include/exclude globs.
+- **Find in files:** ripgrep's engine (`grep-searcher 0.1.17`, `grep-regex`, `ignore 0.4.33` for .gitignore-aware walking). Results stream in. Include/exclude globs. The search is docked below the text, with a label on every field and the results grouped by file, so the text stays visible (KW-101).
 
 ### Compare
 Two files, or a buffer vs. its saved version. Line diff with `imara-diff 0.2` (histogram/Myers; used by gitoxide and Helix), word-level refinement with `similar 3.2`, and an option to ignore whitespace. Large files are diffed in the background.

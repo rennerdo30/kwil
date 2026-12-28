@@ -15,6 +15,22 @@ pub fn format_size(bytes: u64) -> String {
     format!("{bytes} B")
 }
 
+/// A readable size for display only; it does not parse back exactly:
+/// 1536 → "1.5 KB", 1300000 → "1.2 MB".
+pub fn approximate_size(bytes: u64) -> String {
+    for (unit, name) in UNITS {
+        if bytes >= unit {
+            let tenths = (u128::from(bytes) * 10 / u128::from(unit)) as u64;
+            return if tenths.is_multiple_of(10) {
+                format!("{} {name}", tenths / 10)
+            } else {
+                format!("{}.{} {name}", tenths / 10, tenths % 10)
+            };
+        }
+    }
+    format!("{bytes} B")
+}
+
 const HINT: &str = "enter a size such as 64 MB, 512 KB or 1048576";
 
 /// Accepts "64 MB", "64MB", "65536 KB", "1.5 GB" and plain bytes; units are
@@ -52,6 +68,16 @@ pub fn parse_size_within(text: &str, min: u64, max: u64) -> Result<u64, String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approximate_sizes_have_at_most_one_decimal() {
+        for (bytes, text) in
+            [(0, "0 B"), (1023, "1023 B"), (1536, "1.5 KB"), (64 << 20, "64 MB"), (1_300_000, "1.2 MB")]
+        {
+            assert_eq!(approximate_size(bytes), text);
+        }
+        assert_eq!(approximate_size(u64::MAX), "17179869183.9 GB");
+    }
 
     #[test]
     fn sizes_format_in_the_largest_exact_unit_and_parse_back() {

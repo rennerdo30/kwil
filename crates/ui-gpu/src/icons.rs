@@ -33,6 +33,8 @@ pub(super) enum Icon {
     Minimize,
     Maximize,
     Restore,
+    Refresh,
+    Monitor,
 }
 const ALL: &[Icon] = &[
     Icon::Close,
@@ -65,6 +67,8 @@ const ALL: &[Icon] = &[
     Icon::Minimize,
     Icon::Maximize,
     Icon::Restore,
+    Icon::Refresh,
+    Icon::Monitor,
 ];
 #[derive(Clone, Copy)]
 enum Primitive {
@@ -188,6 +192,8 @@ mod tests {
             Icon::Minimize,
             Icon::Maximize,
             Icon::Restore,
+            Icon::Refresh,
+            Icon::Monitor,
         ] {
             let mask = cache.get(icon, 24);
             assert!(mask.alpha.iter().any(|a| *a > 0));

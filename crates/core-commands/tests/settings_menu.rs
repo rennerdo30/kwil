@@ -4,7 +4,7 @@ use kwil_core_commands::{settings_ui::*, *};
 fn compare_context_is_configurable_searchable_and_lossless() {
     let mut menu = SettingsMenu::new(SettingsDocument::parse("[compare]\ncontext_lines = 7 # keep\n").unwrap());
     assert!(menu.document().report().unknown_keys.is_empty());
-    menu.search("comparison context lines");
+    menu.search("compare: lines around a change");
     assert_eq!(menu.selected().unwrap().spec.id, "compare.context_lines");
     assert_eq!(menu.selected().unwrap().current, SettingValue::Integer(7));
     assert_eq!(menu.selected().unwrap().default, SettingValue::Integer(3));
@@ -343,7 +343,7 @@ fn schema_covers_compound_preferences_and_refuses_destructive_reset() {
     doc.edit_formatter("rust", "timeout_ms", SettingValue::Integer(4000)).unwrap();
     assert!(doc.source().contains("future='preserve'"));
     let mut menu = SettingsMenu::new(doc);
-    menu.search("extension mappings");
+    menu.search("languages by file name");
     let SettingValue::StringMap(map) = menu.selected().unwrap().current else { panic!("mapping row missing") };
     assert_eq!(map.get("foo").map(String::as_str), Some("rust"));
     let mut empty = SettingsDocument::parse("[[bindings]]\nkeys='ctrl+s'\ncommand=''\n").unwrap();

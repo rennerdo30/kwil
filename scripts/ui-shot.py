@@ -130,6 +130,9 @@ def sample_smoke(output):
 # name: (environment, fixture, settings, what it captures)
 PROBES = {
     "usability": ({"KWIL_UI_USABILITY_CAPTURE": "1"}, sample_code, SETTINGS_DEFAULT, "menu, zoom, settings, keymap, palette"),
+    "menus": ({"KWIL_MENUS_PROBE": "1"}, sample_code, SETTINGS_DEFAULT, "every menu, word wrap and whitespace toggles, context menu"),
+    "compare": ({"KWIL_COMPARE_PROBE": "1"}, sample_code, SETTINGS_DEFAULT, "compare with the saved file"),
+    "tab-menu": ({"KWIL_TAB_MENU_PROBE": "1"}, sample_code, SETTINGS_DEFAULT, "tab context menu"),
     "desktop": ({"KWIL_DESKTOP_WINDOW_PROBE": "1"}, sample_code, SETTINGS_DEFAULT, "welcome, file types, settings dark/light, editor"),
     "welcome": ({"KWIL_WELCOME_PROBE": "dismiss"}, sample_code, SETTINGS_DEFAULT, "welcome page and dismissal"),
     "daily": ({"KWIL_DAILY_USE_PROBE": "1"}, sample_wide, SETTINGS_NO_WRAP, "typing, undo/redo, save, zoom"),

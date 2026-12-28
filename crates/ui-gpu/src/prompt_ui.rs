@@ -215,7 +215,7 @@ fn draw_card(
                 let prefix = if is_recent { "No recent file" } else { "No option" };
                 (format!("{prefix} {}", desktop::visible(text.trim(), 16)), c.error)
             } else {
-                ("Type a number or use ↑ ↓, then Enter".to_owned(), c.faint)
+                ("Click, or use ↑ ↓ and Enter".to_owned(), c.faint)
             };
             let hint_rect =
                 Rect { x: pen + s.gap, y: inner.y, w: (inner.x + inner.w).saturating_sub(pen + s.gap), h: s.text };

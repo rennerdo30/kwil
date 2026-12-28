@@ -273,7 +273,6 @@ pub(super) fn draw(
             continue;
         }
         let r = rect(area);
-        Canvas::new(pixels, stride).fill(r, strip_bg);
         if enabled && frame.hover == hover {
             let color = chrome::hover_color(strip_bg, fg);
             Canvas::new(pixels, stride).round_rect(strip_pill(r, m), m.radius, color);

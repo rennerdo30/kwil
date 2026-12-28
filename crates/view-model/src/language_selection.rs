@@ -75,7 +75,54 @@ pub struct LanguageStatus {
     pub detection: Option<Detection>,
 }
 
+/// Name shown to people for a language id. Unknown ids are shown as they are.
+pub fn display_name(id: &'static str) -> &'static str {
+    match id {
+        "plaintext" => "Plain Text",
+        "generic" => "Text",
+        "log" => "Log",
+        "c" => "C",
+        "cpp" => "C++",
+        "c-sharp" => "C#",
+        "css" => "CSS",
+        "go" => "Go",
+        "html" => "HTML",
+        "java" => "Java",
+        "javascript" => "JavaScript",
+        "json" => "JSON",
+        "kotlin" => "Kotlin",
+        "lua" => "Lua",
+        "markdown" => "Markdown",
+        "php" => "PHP",
+        "python" => "Python",
+        "ruby" => "Ruby",
+        "rust" => "Rust",
+        "bash" => "Bash",
+        "sql" => "SQL",
+        "swift" => "Swift",
+        "toml" => "TOML",
+        "typescript" => "TypeScript",
+        "tsx" => "TSX",
+        "xml" => "XML",
+        "yaml" => "YAML",
+        "dockerfile" => "Dockerfile",
+        "make" => "Makefile",
+        "ini" => "INI",
+        "diff" => "Diff",
+        "batch" => "Batch",
+        "powershell" => "PowerShell",
+        "haskell" => "Haskell",
+        "scala" => "Scala",
+        other => other,
+    }
+}
+
 impl LanguageStatus {
+    /// What the status bar says.
+    pub fn display_name(self) -> &'static str {
+        display_name(self.label())
+    }
+    /// The stable language id, or "Automatic" before detection finished.
     pub fn label(self) -> &'static str {
         self.choice.language().or(self.detection.map(|detection| detection.language)).map_or("Automatic", Language::id)
     }
@@ -123,8 +170,9 @@ impl LanguagePicker {
         automatic.chain(Language::CATALOGUE.iter().copied().map(LanguageChoice::Explicit)).filter_map(move |choice| {
             let label = match choice {
                 LanguageChoice::Automatic => "Auto Detect",
-                LanguageChoice::Explicit(Language::PlainText) => "Plain Text",
-                LanguageChoice::Explicit(language) => language.id(),
+                LanguageChoice::Explicit(Language::PlainText) => "Plain Text (no colours)",
+                LanguageChoice::Explicit(Language::Generic) => "Text (basic colours)",
+                LanguageChoice::Explicit(language) => display_name(language.id()),
             };
             let query = query.trim();
             let matches = contains_ascii_case_insensitive(label, query)
@@ -159,6 +207,16 @@ mod tests {
     use super::*;
     use crate::View;
     use crate::highlighting::DetectionOrigin;
+
+    #[test]
+    fn every_language_has_a_name_for_people() {
+        for language in Language::CATALOGUE {
+            let name = display_name(language.id());
+            assert!(name.starts_with(|c: char| c.is_ascii_uppercase()), "{name}");
+        }
+        let status = LanguageStatus { choice: LanguageChoice::Explicit(Language::Generic), detection: None };
+        assert_eq!((status.label(), status.display_name()), ("generic", "Text"));
+    }
 
     #[test]
     fn picker_offers_plain_text_and_auto_detect_as_distinct_choices() {
