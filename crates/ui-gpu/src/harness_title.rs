@@ -22,6 +22,10 @@ pub(crate) enum Title {
     Drag(usize, usize),
     /// Releases a dragged tab and expects it at this index.
     Drop(usize),
+    /// Types Escape into the native window.
+    Escape,
+    /// Expects no drag any more and the active tab still at this index.
+    Cancelled(usize),
     /// Asks the native window for hit codes at sample points of every part.
     HitCodes,
     /// Opens a tab's menu over the title row, which takes the clicks there, and
@@ -69,6 +73,9 @@ const FEW: &[(u64, Step)] = &[
     (100, Step::UsabilityCapture("tabs-04-dark.bmp")),
     (100, Step::Title(Title::Card(true))),
     (200, Step::Title(Title::Card(false))),
+    (100, Step::Title(Title::Drag(1, 3))),
+    (100, Step::Title(Title::Escape)),
+    (200, Step::Title(Title::Cancelled(1))),
     (100, Step::Title(Title::Drag(1, 4))),
     (200, Step::UsabilityCapture("drag-dark.bmp")),
     (100, Step::Title(Title::Drop(3))),
@@ -192,6 +199,10 @@ pub(super) fn step(app: &mut App, el: &ActiveEventLoop, output: Option<&Path>, a
             app.window_event(el, id, WindowEvent::MouseInput { device_id: DeviceId::dummy(), state, button });
             assert_eq!(app.view.session().tabs()[index].id, document);
         }
+        Title::Cancelled(index) => {
+            assert!(app.tab_drag.is_none(), "Escape ends the drag");
+            assert_eq!(app.view.session().tabs()[index].id, app.view.active_id());
+        }
         Title::Theme(scheme) => {
             crate::theme_ui::select(std::sync::Arc::new(Theme::builtin(scheme)));
             repaint(app);
@@ -219,6 +230,7 @@ pub(super) fn step(app: &mut App, el: &ActiveEventLoop, output: Option<&Path>, a
         Title::Hover(..)
         | Title::Card(_)
         | Title::Click(_)
+        | Title::Escape
         | Title::Maximized(_)
         | Title::Active(_)
         | Title::Frame(_)
@@ -309,6 +321,15 @@ fn native(app: &mut App, output: Option<&Path>, action: Title) {
             app.chrome_dirty = true;
             assert!(app.render());
             capture(app, output, name);
+        }
+        Title::Escape => {
+            const VK_ESCAPE: usize = 0x1b;
+            const SCAN_CODE: isize = 0x01 << 16;
+            const RELEASED: isize = 0xc000_0001;
+            unsafe {
+                PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, SCAN_CODE | 1);
+                PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, SCAN_CODE | RELEASED);
+            }
         }
         Title::Active(active) => {
             unsafe { SendMessageW(hwnd, WM_NCACTIVATE, usize::from(active), 0) };

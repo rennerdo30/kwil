@@ -6499,6 +6499,10 @@ mod input_ux_tests {
         for _ in 0..2 {
             app.view.file_command("file.new").unwrap();
         }
+        // The App repaints everything once for the tabs opened above.
+        app.apply(Damage::default());
+        app.pending = Damage::default();
+        app.chrome_dirty = false;
         let ids = tabs::ids(&app.view);
         let slots: Vec<_> = app.tab_frame().geometry.slots.iter().map(|slot| slot.area).collect();
         let point = |area: kwil_view_model::TabArea, dx: usize| (area.x + dx, area.y + area.height / 2);
@@ -6531,7 +6535,7 @@ mod input_ux_tests {
         assert!(moved(&mut app, point(slots[2], slots[2].width - 2)));
         assert!(app.tab_drag_event(&release), "the drop belongs to the drag");
         assert_eq!(tabs::ids(&app.view), [ids[1], ids[2], ids[0]]);
-        assert!(app.chrome_dirty && !app.pending.full, "the text is not repainted");
+        assert!(app.chrome_dirty && !app.pending.full && app.pending.rows.is_empty(), "the text is not repainted");
         document_ui::fixtures::settle_app(app);
     }
 
