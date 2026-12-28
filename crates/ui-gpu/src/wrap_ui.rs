@@ -722,6 +722,7 @@ impl App {
         self.wrap_lend_source();
         self.document_after_wrap_wake();
         self.box_follow();
+        self.text_follow();
     }
 
     /// Return true to service ONE deferred wake after the current paint. This
@@ -904,6 +905,12 @@ impl App {
         }
         self.wrap_lend_source();
         true
+    }
+
+    /// The page on screen is about to be replaced.
+    pub(super) fn wrap_waiting(&self) -> bool {
+        self.wrap_owns_text()
+            && self.wrap.shared.as_ref().is_some_and(|host| host.mutation_gate() != MutationGate::Allowed)
     }
 
     pub(super) fn wrap_cancel(&mut self) -> bool {
@@ -1894,6 +1901,38 @@ mod tests {
         assert_eq!(app.body_pixels[text_x], selected);
         assert_eq!(app.body_pixels[text_x + 8], selected, "both wide-glyph cells selected");
         assert_eq!(app.wrap_damage_source(0..3).rows, vec![0]);
+        stop(&mut app);
+    }
+
+    #[test]
+    fn an_ordinary_drag_scrolls_wrapped_rows_and_selects_on() {
+        let text = (0..20).map(|n| format!("line {n:02} is long")).collect::<Vec<_>>().join("\n");
+        let (mut app, rx) = host(&text, 8, 4);
+        fill(&mut app, &rx);
+        let body = app.body_area();
+        app.pointer = (body.x + app.text_start_px(8) + 1, body.y + 1);
+        app.text_drag = crate::mouse_ui::TextDrag::at(app.pointer);
+        app.selecting = true;
+        app.pointer.1 = body.y + body.height + 1;
+        app.text_extend();
+        let source = Source::capture(&app, None);
+        submit(&mut app, source);
+        until(&mut app, &rx, |app| app.wrap.shared.as_ref().unwrap().mutation_gate() == MutationGate::Allowed);
+        let before = app.view.editor().unwrap().primary_cursor().clone();
+        assert_eq!(before.anchor, 0);
+        let now = Instant::now();
+        app.edge_scroll(now);
+        app.edge_scroll(now + Duration::from_secs(1));
+        // The button is up before the page arrives; the last place still counts.
+        app.selecting = false;
+        app.pointer = (0, 0);
+        let source = Source::capture(&app, None);
+        submit(&mut app, source);
+        until(&mut app, &rx, |app| app.wrap.shared.as_ref().unwrap().pending_inputs() == 0);
+        let after = app.view.editor().unwrap().primary_cursor().clone();
+        assert!(after.anchor == 0 && after.head > before.head, "{before:?} {after:?}");
+        app.edge_scroll(now + Duration::from_secs(2));
+        assert!(app.edge_scroll_at.is_none(), "no timer without a drag");
         stop(&mut app);
     }
 

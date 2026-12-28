@@ -1341,6 +1341,14 @@ impl Editor {
         self.set_cursors(cursors, primary)
     }
 
+    /// Escape: only the main cursor stays, with its selection.
+    pub fn single_cursor(&mut self) -> io::Result<Damage> {
+        if self.cursors.len() == 1 {
+            return Ok(Damage::default());
+        }
+        self.set_cursors(vec![self.primary_cursor().clone()], 0)
+    }
+
     pub fn column_selection(&mut self, a_row: u64, a_col: u64, h_row: u64, h_col: u64) -> io::Result<Damage> {
         if a_col.max(h_col) > text::WINDOW {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "box column exceeds bounded text window"));

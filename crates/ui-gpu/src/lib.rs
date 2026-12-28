@@ -966,6 +966,7 @@ struct App {
     selecting: bool,
     aids: kwil_view_model::editing_aids::EditingAids,
     box_drag: Option<mouse_ui::BoxDrag>,
+    text_drag: mouse_ui::TextDrag,
     edge_scroll_at: Option<std::time::Instant>,
     close_pending: bool,
     save_path: Option<String>,
@@ -1195,6 +1196,7 @@ pub fn run_workspace_with_external_open(
                 selecting: false,
                 aids: Default::default(),
                 box_drag: None,
+                text_drag: Default::default(),
                 edge_scroll_at: None,
                 close_pending: false,
                 save_path: None,
@@ -2395,6 +2397,7 @@ impl App {
                     kwil_core_commands::Context::Editor
                 });
                 use kwil_core_commands::vim::VimResult;
+                let chord_begun = keys.is_pending();
                 match keys.feed_with_selection(chord) {
                     VimResult::Pending => return,
                     VimResult::Command(call) => {
@@ -2474,6 +2477,14 @@ impl App {
                     VimResult::Unbound => {
                         let suppressed = keys.suppresses_fallback();
                         let fallback = Self::unbound_key(keys, &ev.logical_key, ev.text, self.mods);
+                        if matches!(ev.logical_key, Key::Named(NamedKey::Escape))
+                            && !suppressed
+                            && !chord_begun
+                            && self.several_cursors()
+                        {
+                            self.edit(input::Action::Command("edit.singleCursor"));
+                            return;
+                        }
                         if self.view.hex_active() {
                             if suppressed {
                                 return;
@@ -2740,13 +2751,11 @@ impl App {
             return;
         }
         let body = self.body_area();
-        let Some(font) = &self.font else {
-            return;
-        };
+        let (cw, ch) = self.grid();
         let row = self.view.top()
-            + (self.pointer.1.saturating_sub(body.y) / font.ch).min(self.view.rows().saturating_sub(1)) as u64;
+            + (self.pointer.1.saturating_sub(body.y) / ch).min(self.view.rows().saturating_sub(1)) as u64;
         let screen_row = row.saturating_sub(self.view.top()) as usize;
-        let column = self.pointer.0.saturating_sub(body.x + self.text_start_px(font.cw)) / font.cw;
+        let column = self.pointer.0.saturating_sub(body.x + self.text_start_px(cw)) / cw;
         let columns = self.columns() as usize;
         let bytes = self.view.line(screen_row).unwrap_or_default();
         let cells = text::cells(bytes, columns, self.settings.editor.tab_size as usize);
@@ -5612,7 +5621,7 @@ impl ApplicationHandler<UserEvent> for App {
                 } else if self.selecting && self.box_drag.is_some() {
                     self.box_extend();
                 } else if self.selecting {
-                    self.place_caret(true);
+                    self.text_extend();
                     // A wrapped selection arrives later; until then this is the old one.
                     let selected = !self.wrap_owns_text()
                         && self.view.editor().is_some_and(|editor| !editor.primary_cursor().is_caret());
@@ -5738,6 +5747,7 @@ impl ApplicationHandler<UserEvent> for App {
                         && self.pointer.1 - body.y < self.bars().0.length
                     {
                         self.box_drag = None;
+                        self.text_drag = mouse_ui::TextDrag::at(self.pointer);
                         // Ctrl+Alt is AltGr on many keyboards, so it stays an ordinary click.
                         if self.mods.alt_key() && !self.mods.control_key() && !self.view.hex_active() {
                             self.box_press();

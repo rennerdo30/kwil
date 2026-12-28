@@ -1,5 +1,6 @@
-//! Multiple cursors with the mouse. Alt+click adds or removes a cursor,
-//! Alt+drag selects a rectangle and Shift+Alt+drag starts it at the caret.
+//! Selecting with the mouse. Alt+click adds or removes a cursor, Alt+drag
+//! selects a rectangle and Shift+Alt+drag starts it at the caret. Any drag
+//! scrolls while the pointer is outside the text.
 use super::*;
 use kwil_view_model::visual_rows::CaretAffinity;
 
@@ -20,6 +21,23 @@ pub(super) struct BoxDrag {
     revision: u64,
 }
 
+/// The press that may become a drag.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TextDrag {
+    from: (usize, usize),
+    /// The pointer really left the place of the press. Until then it is a
+    /// click: no rectangle starts and nothing scrolls, however long it takes.
+    moved: bool,
+    /// Pointer position and document revision for the wrapped page that is
+    /// being prepared.
+    follow: Option<((usize, usize), u64)>,
+}
+impl TextDrag {
+    pub fn at(from: (usize, usize)) -> Self {
+        Self { from, ..Default::default() }
+    }
+}
+
 /// The text position under the pointer. The column can lie past the line end.
 struct BoxPoint {
     line: u64,
@@ -35,6 +53,7 @@ impl App {
         self.click_count.clear();
         self.selecting = false;
         self.box_drag = None;
+        self.text_drag = TextDrag::at(self.pointer);
         self.wrap_sync_live();
         if self.wrap_owns_text() && !self.wrap_mutation_allowed() {
             return;
@@ -58,7 +77,7 @@ impl App {
                 Err(error) => return self.box_error(error),
             }
             self.selecting = true;
-            self.box_extend();
+            self.box_to(self.pointer);
             return;
         }
         let (anchor, start) = ((point.line, point.column), (point.byte, point.cell));
@@ -84,17 +103,63 @@ impl App {
         }
     }
 
+    pub(super) fn several_cursors(&self) -> bool {
+        !self.view.hex_active() && self.view.editor().is_some_and(|editor| editor.cursors().len() > 1)
+    }
+
+    /// Whether the pointer has left the place of the press.
+    fn drag_moved(&mut self) -> bool {
+        let ((x, y), slop) = (self.text_drag.from, self.click_slop());
+        self.text_drag.moved |= self.pointer.0.abs_diff(x) > slop || self.pointer.1.abs_diff(y) > slop;
+        self.text_drag.moved
+    }
+
+    /// Follow the pointer with an ordinary selection.
+    pub(super) fn text_extend(&mut self) {
+        self.drag_moved();
+        self.place_caret(true);
+    }
+
+    /// Extend an ordinary selection to the wrapped page that just arrived.
+    pub(super) fn text_follow(&mut self) {
+        let Some((pointer, revision)) = self.text_drag.follow.filter(|_| !self.wrap_waiting()) else { return };
+        self.wrap_sync_live();
+        let Some(editor) = self.view.editor().filter(|_| self.wrap_owns_text()) else {
+            self.text_drag.follow = None;
+            return;
+        };
+        if editor.document().revision() != revision {
+            self.text_drag.follow = None;
+            return;
+        }
+        let anchor = editor.primary_cursor().anchor;
+        let Some(Ok(point)) = self.box_point(pointer) else { return };
+        self.text_drag.follow = None;
+        let cursor = kwil_view_model::Cursor { anchor, head: point.byte, desired_column: None };
+        let result = self.view.editor_mut().expect("checked editor").set_cursors(vec![cursor], 0);
+        self.box_publish(result);
+    }
+
     /// Follow the pointer with the rectangle.
     pub(super) fn box_extend(&mut self) {
+        if self.drag_moved() {
+            self.box_to(self.pointer);
+        }
+    }
+    fn box_to(&mut self, pointer: (usize, usize)) {
         if let Some(drag) = &mut self.box_drag {
-            drag.pointer = Some(self.pointer);
+            drag.pointer = Some(pointer);
             self.box_follow();
         }
     }
 
     /// Also called when a wrapped page arrives.
     pub(super) fn box_follow(&mut self) {
-        let Some((drag, pointer)) = self.box_drag.and_then(|drag| Some((drag, drag.pointer?))) else { return };
+        let waiting = self.wrap_waiting();
+        let Some((drag, pointer)) = self.box_drag.filter(|_| !waiting).and_then(|drag| Some((drag, drag.pointer?)))
+        else {
+            return;
+        };
         self.wrap_sync_live();
         let revision = self.view.editor().map(|editor| editor.document().revision());
         if revision.is_some_and(|revision| revision != drag.revision) {
@@ -163,7 +228,8 @@ impl App {
         self.apply(damage);
     }
 
-    fn grid(&self) -> (usize, usize) {
+    /// Width and height of a character cell.
+    pub(super) fn grid(&self) -> (usize, usize) {
         self.font.as_ref().map_or((8, 16), |font| (font.cw.max(1), font.ch.max(1)))
     }
 
@@ -224,11 +290,15 @@ impl App {
         }))
     }
 
-    /// Rows and columns to scroll by while a rectangle is dragged outside the
+    /// Rows and columns to scroll by while a selection is dragged outside the
     /// text. Zero once the pointer is back inside, the button is released, or
     /// the text ends there.
     fn edge_distance(&self) -> (i64, i64) {
-        if !self.selecting || self.box_drag.is_none() {
+        let other_body = self.view.hex_active()
+            || self.view.compare.open
+            || self.logs.owns_body()
+            || self.markdown_mode() == markdown_ui::Mode::Preview;
+        if !self.selecting || !self.text_drag.moved || self.box_drag.is_none() && other_body {
             return (0, 0);
         }
         let body = self.body_area();
@@ -243,7 +313,8 @@ impl App {
                 0
             }
         };
-        let rows = outside(self.pointer.1, body.y, body.y + self.text_rows() * ch, ch);
+        // The strip below the last full row still belongs to the text.
+        let rows = outside(self.pointer.1, body.y, body.y + self.bars().0.length, ch);
         if self.wrap_owns_text() {
             // While a page is prepared its arrival drives the next step.
             let more = self.wrap_page().is_some_and(|page| if rows > 0 { !page.at_end } else { !page.at_start });
@@ -270,9 +341,12 @@ impl App {
         }
         self.edge_scroll_at = Some(now + EDGE_SCROLL);
         if self.wrap_owns_text() {
-            // The page that arrives next extends the rectangle.
+            // The page that arrives next extends the selection.
             if let Some(drag) = &mut self.box_drag {
                 drag.pointer = Some(self.pointer);
+            } else {
+                let revision = self.view.editor().map(|editor| editor.document().revision());
+                self.text_drag.follow = revision.map(|revision| (self.pointer, revision));
             }
             self.wrap_scroll_rows(rows, 0);
             return;
@@ -285,7 +359,11 @@ impl App {
             let maximum = self.bars().1.maximum;
             self.scroll_bar(false, self.horizontal.saturating_add_signed(columns).min(maximum));
         }
-        self.box_extend();
+        if self.box_drag.is_some() {
+            self.box_extend();
+        } else {
+            self.place_caret(true);
+        }
     }
 }
 
@@ -389,6 +467,157 @@ mod tests {
             app.view.editor().unwrap().cursors().iter().map(|cursor| (cursor.anchor, cursor.head)).collect();
         assert_eq!(columns, [(53, 57), (126, 126), (180, 184)]);
         assert_eq!(app.horizontal, 50, "a short line under the pointer does not move the view");
+    }
+
+    fn selection(app: &App) -> (u64, u64) {
+        let cursor = app.view.editor().unwrap().primary_cursor();
+        (cursor.anchor, cursor.head)
+    }
+
+    #[test]
+    fn an_ordinary_drag_scrolls_at_every_edge_and_leaves_no_timer() {
+        let line = "0123456789".repeat(12);
+        let mut app = app(&vec![line.as_str(); 30].join("\n"), 5);
+        let press = |app: &mut App, row, column| {
+            at(app, row, column);
+            app.text_drag = TextDrag::at(app.pointer);
+            app.selecting = true;
+            app.place_caret(false);
+        };
+        let mut now = Instant::now();
+        let mut step = |app: &mut App| {
+            app.edge_scroll(now);
+            now += EDGE_SCROLL;
+            app.edge_scroll(now);
+        };
+        press(&mut app, 1, 2);
+        let start = selection(&app).0;
+        step(&mut app);
+        assert!(app.edge_scroll_at.is_none(), "a press inside the text runs no timer");
+        at(&mut app, 7, 4);
+        app.text_extend();
+        step(&mut app);
+        let (top, (anchor, head)) = (app.view.top(), selection(&app));
+        assert!(top > 0 && anchor == start && head > start, "{top} {anchor}..{head}");
+        assert_eq!(
+            app.view.editor().unwrap().position_at(head).unwrap(),
+            (top + 4, 4),
+            "the last row under the pointer"
+        );
+        app.pointer.0 = app.body_area().x + app.body_area().width;
+        app.text_extend();
+        step(&mut app);
+        assert!(app.horizontal > 0, "the right edge");
+        app.pointer = (0, 0);
+        app.text_extend();
+        for _ in 0..200 {
+            step(&mut app);
+        }
+        assert_eq!(
+            (app.view.top(), app.horizontal, selection(&app)),
+            (0, 0, (start, 0)),
+            "back to the first character"
+        );
+        app.edge_scroll(now);
+        assert!(app.edge_scroll_at.is_none(), "nothing left to scroll");
+        at(&mut app, 7, 4);
+        app.text_extend();
+        app.edge_scroll(now);
+        assert!(app.edge_scroll_at.is_some());
+        app.selecting = false;
+        app.edge_scroll(now);
+        assert!(app.edge_scroll_at.is_none(), "releasing the button stops the timer");
+    }
+
+    #[test]
+    fn holding_the_button_beside_the_text_without_moving_does_not_scroll() {
+        let mut app = app(&"0123456789".repeat(12), 3);
+        app.scroll_bar(false, 50);
+        at(&mut app, 0, 0);
+        app.pointer.0 = app.body_area().x + 1;
+        app.text_drag = TextDrag::at(app.pointer);
+        app.selecting = true;
+        app.place_caret(false);
+        app.pointer.0 += 1;
+        app.text_extend();
+        app.edge_scroll(Instant::now());
+        assert!(app.edge_scroll_at.is_none());
+        assert_eq!(app.horizontal, 50);
+    }
+
+    #[test]
+    fn a_trembling_alt_click_keeps_every_other_cursor() {
+        let mut app = app(&"0123456789\n".repeat(8), 8);
+        for row in 0..4 {
+            at(&mut app, row, 2);
+            app.box_press();
+            app.selecting = false;
+        }
+        assert_eq!(heads(&app), [0, 2, 13, 24, 35]);
+        at(&mut app, 5, 3);
+        app.pointer.0 += CW - 2;
+        app.box_press();
+        let wanted = [0, 2, 13, 24, 35, 58];
+        assert_eq!(heads(&app), wanted);
+        // One pixel further is already the next column, but still a click.
+        app.pointer.0 += 1;
+        app.box_extend();
+        app.edge_scroll(Instant::now());
+        assert_eq!((heads(&app).as_slice(), app.edge_scroll_at), (&wanted[..], None));
+        app.pointer.0 += 3 * CW;
+        app.box_extend();
+        assert_eq!(heads(&app).len(), 1, "a real drag selects a rectangle");
+    }
+
+    #[test]
+    fn a_click_in_the_strip_below_the_last_row_never_scrolls() {
+        for alt in [true, false] {
+            let mut app = app(&"line\n".repeat(40), 6);
+            app.size.1 += CH / 2;
+            let body = app.body_area();
+            app.pointer = (body.x + app.text_start_px(CW) + 1, body.y + 6 * CH + 3);
+            if alt {
+                app.box_press();
+            } else {
+                app.text_drag = TextDrag::at(app.pointer);
+                app.selecting = true;
+                app.place_caret(false);
+            }
+            let before = heads(&app);
+            let now = Instant::now();
+            for wait in 0..4 {
+                app.edge_scroll(now + wait * EDGE_SCROLL);
+            }
+            assert_eq!((app.view.top(), heads(&app), app.edge_scroll_at), (0, before.clone(), None), "held still");
+            app.pointer.0 += 2 * CW;
+            if alt {
+                app.box_extend()
+            } else {
+                app.text_extend()
+            }
+            app.edge_scroll(now);
+            assert_eq!(app.edge_scroll_at, None, "moving along the strip stays inside the text");
+        }
+    }
+
+    #[test]
+    fn escape_command_keeps_the_main_cursor_and_its_selection() {
+        for preset in [Preset::VsCode, Preset::NotepadPlusPlus, Preset::Vim] {
+            let mut app = app("one\ntwo\nthree", 5);
+            app.settings.keymap = preset;
+            select(&mut app, 4, 7);
+            assert!(!app.several_cursors());
+            at(&mut app, 0, 1);
+            app.box_press();
+            app.selecting = false;
+            assert!(app.several_cursors());
+            app.edit(input::Action::Command("edit.singleCursor"));
+            assert_eq!(
+                (heads(&app), app.several_cursors()),
+                (vec![1], false),
+                "{preset:?}: the newest is the main one"
+            );
+        }
     }
 
     #[test]

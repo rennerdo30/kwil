@@ -292,6 +292,26 @@ fn unicode_motions_home_pages_columns_and_selection() {
 }
 
 #[test]
+fn single_cursor_keeps_the_main_one_and_vim_needs_two_escapes() {
+    let mut e = editor(b"one two three");
+    let cursors = [(0, 3), (4, 7), (13, 8)].map(|(anchor, head)| Cursor { anchor, head, desired_column: None });
+    e.set_cursors(cursors.to_vec(), 1).unwrap();
+    let revision = e.document().revision();
+    e.execute("edit.singleCursor", &CommandArgs::default(), 1).unwrap();
+    assert_eq!((e.cursors(), e.document().revision()), (&cursors[1..2], revision));
+    e.execute("edit.singleCursor", &CommandArgs::default(), 1).unwrap();
+    assert_eq!(e.cursors().len(), 1);
+    let mut parser = Vim::default();
+    e.set_cursors(vec![Cursor::caret(1), Cursor::caret(5)], 1).unwrap();
+    vim(&mut e, &mut parser, "i");
+    type_text(&mut e, "x", 0);
+    escape(&mut e, &mut parser);
+    assert_eq!(e.cursors().len(), 2, "the first Escape leaves Insert mode");
+    escape(&mut e, &mut parser);
+    assert_eq!(e.cursors().len(), 1);
+}
+
+#[test]
 fn add_cursor_vertical_and_next_literal_occurrence() {
     let mut e = editor(b"same same\nsame\nsame");
     at(&mut e, 1);
