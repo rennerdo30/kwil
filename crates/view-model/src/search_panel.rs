@@ -299,6 +299,8 @@ pub struct SearchPanel {
     /// The match Replace Next is replacing and the document length before.
     replacing_hit: Option<(Match, u64)>,
     replaced: Option<Replaced>,
+    /// Where the caret stood on a match when the panel closed.
+    visited: Option<((SessionDocumentId, u64), u64)>,
     /// The caret stands on a character (Vim) instead of between two.
     block_caret: bool,
     /// The folder panel shows its replacement field.
@@ -362,6 +364,7 @@ impl Default for SearchPanel {
             page_hits: 0,
             replacing_hit: None,
             replaced: None,
+            visited: None,
             block_caret: false,
             replacing: false,
             list_focus: false,
@@ -525,6 +528,10 @@ impl SearchPanel {
         view: &Workspace,
         settings: &SearchSettings,
     ) -> Result<SearchOutcome, String> {
+        // A running folder replacement keeps the options it was previewed with.
+        if self.folder.applying {
+            return Ok(SearchOutcome::default());
+        }
         self.sync_settings(settings)?;
         if self.refresh_needed && self.active {
             self.capture_scope(view);
@@ -562,8 +569,14 @@ impl SearchPanel {
         Ok(SearchOutcome::panel())
     }
     pub fn close(&mut self, session: &mut SearchSession, view: &Workspace) -> SearchOutcome {
+        self.visited = self.current_match(view).and_then(|hit| Some((Self::active(view)?, hit.offset)));
         self.folder.reset();
         session.cancel();
+        // Find Next continues in the text, not in a list nobody sees.
+        if self.mode == SearchMode::Files {
+            self.mode = SearchMode::Find;
+            self.field = SearchField::Query;
+        }
         self.open = false;
         self.active = false;
         self.followup = None;
@@ -612,6 +625,9 @@ impl SearchPanel {
             "search.findInFiles" | "search.replaceInFiles" => Some(SearchMode::Files),
             _ => None,
         };
+        if open.is_some() && self.folder.applying {
+            return Err("Files are still being replaced. Wait until it is done, or press Esc to stop it.".into());
+        }
         if let Some(mode) = open {
             let mut out = self.open(mode, settings)?;
             self.replacing = id == "search.replaceInFiles";
@@ -744,11 +760,11 @@ impl SearchPanel {
                     SearchInput::ReplaceNext => self.replace_from(view, selection),
                     // The next match may touch the selected one, and a bar caret
                     // in front of a match has not visited it yet.
-                    _ => Navigation::Next {
-                        from: selection.end,
-                        include_current: !selection.is_empty()
-                            || !self.block_caret && self.current_match(view).is_none(),
-                    },
+                    _ => {
+                        let here = Self::active(view).map(|source| (source, selection.start));
+                        let visited = self.block_caret || self.current_match(view).is_some() || self.visited == here;
+                        Navigation::Next { from: selection.end, include_current: !selection.is_empty() || !visited }
+                    }
                 };
                 let follow = if matches!(input, SearchInput::ReplaceNext) {
                     Followup::ReplaceSelected
@@ -793,6 +809,15 @@ impl SearchPanel {
                         (self.selected + 1).min(count - 1)
                     };
                 }
+                return Ok(out);
+            }
+            SearchInput::PageNext | SearchInput::PagePrevious if self.folder.reports_failures => {
+                let page = self.page_rows;
+                self.selected = if matches!(input, SearchInput::PagePrevious) {
+                    self.selected.saturating_sub(page)
+                } else {
+                    (self.selected + page).min(self.result_rows.len().saturating_sub(1))
+                };
                 return Ok(out);
             }
             SearchInput::PageNext | SearchInput::PagePrevious => {
@@ -1054,6 +1079,10 @@ impl SearchPanel {
         navigation: Option<Navigation>,
         replacement: Option<ReplaceTarget>,
     ) -> Result<(), String> {
+        // A new search would cancel a running folder replacement.
+        if self.folder.applying {
+            return Ok(());
+        }
         // Even rejected/invalid intent invalidates admission of old actions.
         self.request_key = None;
         self.ready = false;
@@ -1267,7 +1296,13 @@ impl SearchPanel {
                         self.error = Some("Selection search cancelled: the cursor or input changed".into());
                     }
                 }
-                Followup::Select(mode) => out.action = session.navigation_action(mode),
+                Followup::Select(mode) => {
+                    out.action = session.navigation_action(mode);
+                    // A closed panel has no counter that would say it.
+                    if out.action.is_none() && !self.open {
+                        self.error = Some("No results".into());
+                    }
+                }
                 Followup::ReplaceSelected => {
                     if let Some(hit) = session.state().navigation {
                         self.replacing_hit = view.editor().map(|editor| (hit, editor.document().snapshot().len()));
@@ -1414,7 +1449,11 @@ impl SearchPanel {
                 (self.selected + 1).min(self.result_rows.len() - 1)
             };
         }
-        Ok(SearchOutcome { action: self.row_action(session, view, self.selected), ..SearchOutcome::panel() })
+        // A preview row counts matches and names no line. Opening its file would
+        // also make Apply skip it, so going through a preview only selects.
+        let preview = self.folder_preview() || self.folder.previewing;
+        let action = if preview { None } else { self.row_action(session, view, self.selected) };
+        Ok(SearchOutcome { action, ..SearchOutcome::panel() })
     }
     pub fn hit_rows(&self, view: &Workspace) -> Vec<usize> {
         let Some((document, revision)) = Self::active(view) else {
@@ -1830,6 +1869,51 @@ mod tests {
             go(&mut panel, &mut session, &mut view, &rx, SearchInput::Next);
             assert_eq!(panel.counter(&view).label(), label, "an empty match is visited once");
         }
+        // Closing the panel does not forget that the caret stands on one.
+        panel.close(&mut session, &view);
+        go(&mut panel, &mut session, &mut view, &rx, SearchInput::Next);
+        assert_eq!(view.editor().unwrap().primary_cursor().head, 2, "the first F3 moves on");
+    }
+    #[test]
+    fn find_next_after_closing_find_in_files_continues_in_the_text() {
+        let mut view = workspace("one two one");
+        select(&mut view, 0..0);
+        let (mut session, rx) = session();
+        let mut panel = SearchPanel::default();
+        let settings = SearchSettings::default();
+        panel.set_root(std::env::temp_dir().join("kwil-no-such-folder")).unwrap();
+        panel.command(&mut session, &view, "search.findInFiles", &settings).unwrap();
+        panel.input(&mut session, &view, SearchInput::Text("one")).unwrap();
+        panel.close(&mut session, &view);
+        panel.command(&mut session, &view, "search.findNext", &settings).unwrap();
+        let action = finish(&mut panel, &mut session, &view, &rx).action;
+        assert!(matches!(action, Some(SearchAction::Select { range, .. }) if range == (0..3)));
+        // Without a match a closed panel says so, as it has no counter.
+        panel.command(&mut session, &view, "search.find", &settings).unwrap();
+        panel.input(&mut session, &view, SearchInput::Text("zzz")).unwrap();
+        finish(&mut panel, &mut session, &view, &rx);
+        panel.close(&mut session, &view);
+        panel.command(&mut session, &view, "search.findNext", &settings).unwrap();
+        assert!(finish(&mut panel, &mut session, &view, &rx).action.is_none());
+        assert_eq!(panel.message(), Some(("No results", true)));
+    }
+    #[test]
+    fn a_running_folder_replacement_is_not_cancelled_by_another_search_or_new_settings() {
+        let view = workspace("text");
+        let (mut session, _rx) = session();
+        let mut panel = SearchPanel::default();
+        let settings = SearchSettings::default();
+        panel.set_root(std::env::temp_dir().join("kwil-no-such-folder")).unwrap();
+        panel.command(&mut session, &view, "search.replaceInFiles", &settings).unwrap();
+        panel.folder.applying = true;
+        for command in ["search.find", "search.replace", "search.findInFiles", "search.replaceInFiles"] {
+            let Err(error) = panel.command(&mut session, &view, command, &settings) else { panic!("{command} ran") };
+            assert!(error.contains("still being replaced") && error.contains("Esc"), "{error}");
+        }
+        let changed = SearchSettings { regex: true, ..settings };
+        panel.settings_ready(&mut session, &view, &changed).unwrap();
+        panel.root_ready(&mut session, &view, std::env::temp_dir().join("kwil-other-folder")).unwrap();
+        assert!(panel.folder.applying && panel.mode() == SearchMode::Files, "it goes on with what was previewed");
     }
     #[test]
     fn replace_next_takes_the_selected_match() {
@@ -1937,6 +2021,8 @@ mod tests {
         finish(&mut panel, &mut session, &view, &rx);
         assert_eq!(panel.status(), "3 results in 2 files");
         assert!(session.state().files.is_empty(), "the list replaces the page, it does not copy it");
+        let tree = panel.tree(&session).unwrap();
+        assert!(tree.is_sorted() && tree.files().is_sorted_by(|a, b| a.path < b.path), "sorted by the worker");
         fn row(panel: &SearchPanel, session: &SearchSession) -> Option<ResultRow> {
             panel.tree(session).unwrap().selected()
         }

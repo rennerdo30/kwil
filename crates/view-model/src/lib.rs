@@ -19,6 +19,7 @@ pub mod highlight_session;
 pub mod highlighting;
 pub mod language_selection;
 pub mod palette_session;
+mod search_open;
 pub mod search_panel;
 pub mod search_results;
 pub mod search_session;

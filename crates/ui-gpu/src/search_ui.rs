@@ -5,6 +5,9 @@ use crate::canvas::Canvas;
 use kwil_core_commands::theme::{Theme, UiRole};
 use kwil_view_model::search_panel::SearchField;
 use kwil_view_model::search_panel::{SearchInput, SearchMode, SearchOutcome, SearchPanel};
+use kwil_view_model::search_results::ResultRow;
+
+const LINE_IS_GONE: &str = "This line has changed since the search";
 
 pub(super) fn blocks_copy(open: bool, displayed: bool) -> bool {
     open || displayed
@@ -169,11 +172,13 @@ fn input_for_key<'a>(
                 SearchInput::ReplaceNext
             }
         }
+        Key::Named(NamedKey::Enter) if panel.mode() == SearchMode::Files => accept(panel),
         Key::Named(NamedKey::Enter | NamedKey::F3) => {
-            if panel.mode() == SearchMode::Files {
-                return Ok(Some(SearchInput::SelectRow(panel.selected())));
+            if mods.shift_key() {
+                SearchInput::Previous
+            } else {
+                SearchInput::Next
             }
-            if mods.shift_key() { SearchInput::Previous } else { SearchInput::Next }
         }
         Key::Named(NamedKey::ArrowUp) if panel.mode() == SearchMode::Files => SearchInput::RowPrevious,
         Key::Named(NamedKey::ArrowDown) if panel.mode() == SearchMode::Files => SearchInput::RowNext,
@@ -202,6 +207,11 @@ fn input_for_key<'a>(
         _ => return Ok(None),
     };
     Ok(Some(input))
+}
+/// Enter in the folder panel: include or exclude a preview row, else open the
+/// selected result and continue in the text.
+fn accept(panel: &SearchPanel) -> SearchInput<'static> {
+    if panel.folder_preview() { SearchInput::SelectRow(panel.selected()) } else { SearchInput::OpenResult }
 }
 /// Search hits over the strip the body has already painted.
 pub(super) fn draw_signal(panel: &SearchPanel, pixels: &mut [u32], stride: usize, area: Rect, theme: &Theme) {
@@ -293,6 +303,109 @@ pub(super) struct Composition {
 }
 
 impl App {
+    /// Window regions, with the docked search panel taken off the body.
+    pub(super) fn layout(&self) -> chrome::Layout {
+        let mut layout = chrome::layout(self.size, &self.ui, self.settings.tabs.layout);
+        if let Some(dock) = self.search_dock_area() {
+            layout.body.height -= dock.h;
+        }
+        layout
+    }
+    pub(super) fn search_dock_area(&self) -> Option<Rect> {
+        let body = chrome::layout(self.size, &self.ui, self.settings.tabs.layout).body;
+        search_dock::area(&self.search_panel, body, &self.ui, self.ch(), self.search_view.dock.height)
+    }
+    /// The control under the pointer, unless something lies over it.
+    pub(super) fn search_hover(&mut self) {
+        let hover = (self.surface_at(self.pointer) == Layer::Search)
+            .then(|| search_view::hover(&self.search_view, self.pointer))
+            .flatten();
+        if hover != self.search_view.hover {
+            self.search_view.hover = hover;
+            self.search_dirty = true;
+            self.request_frame();
+        }
+    }
+    /// A left press that the search surface takes, or that takes the keyboard
+    /// away from it.
+    pub(super) fn search_pressed(&mut self) -> bool {
+        match self.surface_at(self.pointer) {
+            Layer::Search => return self.search_mouse(),
+            // A menu opens above the panel and returns the keyboard to it.
+            Layer::Page | Layer::Logs if !self.layout().menu.contains(self.pointer.0, self.pointer.1) => {
+                self.search_unfocus();
+            }
+            _ => {}
+        }
+        false
+    }
+    /// A held-back repaint of the streaming result list is due.
+    pub(super) fn search_pace_due(&mut self, now: std::time::Instant) {
+        if self.search_view.dock.pace.take_due(now) {
+            self.search_dirty = true;
+            self.request_frame();
+        }
+    }
+    /// The interface font arrived for a new monitor scale, or the face for
+    /// characters that were drawn as boxes: everything that uses it repaints.
+    pub(super) fn chrome_font_changed(&mut self) {
+        self.chrome_dirty = true;
+        self.menu_dirty = true;
+        self.search_dirty |= self.search_panel.is_open();
+    }
+    /// The Find card lies over the text; the docked panel never does.
+    pub(super) fn search_covers_text(&self) -> bool {
+        self.search_panel.is_open() && self.search_panel.mode() != SearchMode::Files
+    }
+    /// The search panel has the keyboard.
+    pub(super) fn search_focused(&self) -> bool {
+        self.search_panel.is_open() && !self.search_unfocused
+    }
+    /// Where the open search surface belongs now, painted or not.
+    fn search_rect(&self) -> Option<Rect> {
+        if self.search_covers_text() {
+            search_view::area(&self.search_panel, &self.ui, self.body_area())
+        } else {
+            self.search_dock_area()
+        }
+    }
+    /// Give the keyboard to the text; the search surface stays open.
+    pub(super) fn search_unfocus(&mut self) {
+        if !self.search_focused() {
+            return;
+        }
+        self.search_unfocused = true;
+        self.search_dirty = true;
+        self.search_ime = None;
+        if let Some(keys) = &mut self.keys {
+            keys.cancel_pending();
+            keys.set_context(kwil_core_commands::Context::Editor);
+        }
+        self.request_frame();
+    }
+    /// Follow the pointer while the top edge of the docked panel is dragged.
+    pub(super) fn search_dock_drag(&mut self) -> bool {
+        let Some(grip) = self.search_view.dock.drag else { return false };
+        let body = chrome::layout(self.size, &self.ui, self.settings.tabs.layout).body;
+        let height = (body.y + body.height + grip).saturating_sub(self.pointer.1);
+        self.search_view.dock.height = Some(height as f64 / self.ui.scale);
+        // Keep the height the window really gives it, not where the pointer went.
+        if let Some(area) = self.search_dock_area() {
+            self.search_view.dock.height = Some(area.h as f64 / self.ui.scale);
+        }
+        self.search_dirty = true;
+        self.request_frame();
+        true
+    }
+    pub(super) fn search_dock_release(&mut self) -> bool {
+        if self.search_view.dock.drag.take().is_none() {
+            return false;
+        }
+        self.search_dirty = true;
+        self.remember_placement();
+        self.request_frame();
+        true
+    }
     /// ROOT supplies a native absolute workspace root resolved on its existing
     /// worker. SearchPanel preserves this PathBuf until an explicit field edit.
     pub(super) fn set_search_root(&mut self, root: std::path::PathBuf) {
@@ -303,7 +416,6 @@ impl App {
         match result {
             Ok(outcome) => self.search_outcome(outcome),
             Err(error) => {
-                self.search_view.invalidate_painted_tickets();
                 self.search_notice(error);
                 return;
             }
@@ -321,7 +433,8 @@ impl App {
         match kwil_view_model::search_session::SearchSession::new(move || {
             let _ = proxy.send_event(UserEvent::SearchReady);
         }) {
-            Ok(session) => {
+            Ok(mut session) => {
+                session.group_results();
                 self.search = Some(session);
                 let outcome = self.search_panel.sync_document(self.search.as_mut().unwrap(), &self.view);
                 self.search_origin = Origin::capture(&self.view);
@@ -339,7 +452,13 @@ impl App {
         let damage = self.view.set_notice(error);
         self.apply(damage);
     }
+    /// Make room for another surface: the card closes, and the docked panel,
+    /// which covers nothing, only gives up the keyboard.
     pub(super) fn close_search(&mut self) {
+        if self.search_panel.mode() == SearchMode::Files {
+            self.search_unfocus();
+            return;
+        }
         if let Some(session) = &mut self.search {
             if !self.search_panel.is_open() {
                 return;
@@ -376,18 +495,23 @@ impl App {
             self.search_notice("Vim substitution arguments are not attached; use Replace".into());
             return true;
         }
-        if self.search_panel.is_open() && self.search_panel.mode() == SearchMode::Files {
-            match command {
-                "search.findNext" => {
-                    self.search_input(SearchInput::RowNext);
-                    return true;
-                }
-                "search.findPrevious" => {
-                    self.search_input(SearchInput::RowPrevious);
-                    return true;
-                }
-                _ => {}
+        // Going through folder results leaves the keyboard where it is.
+        let docked = self.search_panel.is_open() && self.search_panel.mode() == SearchMode::Files;
+        match command {
+            "search.nextResult" | "search.findNext" if docked => {
+                self.search_input(SearchInput::NextResult);
+                return true;
             }
+            "search.previousResult" | "search.findPrevious" if docked => {
+                self.search_input(SearchInput::PreviousResult);
+                return true;
+            }
+            "search.nextResult" | "search.previousResult" => {
+                let damage = self.view.set_notice("No search results to go to; use Find in Files first".into());
+                self.apply(damage);
+                return true;
+            }
+            _ => {}
         }
         if self.goto.take().is_some() {
             self.goto_epoch += 1;
@@ -400,6 +524,7 @@ impl App {
         self.search_unfocused = false;
         self.search_origin = Origin::capture(&self.view);
         if self.search.is_none() {
+            self.search_panel.set_replacing(command == "search.replaceInFiles");
             let mode = match command {
                 "search.replace" => SearchMode::Replace,
                 "search.findInFiles" | "search.replaceInFiles" | "search.setInclude" | "search.setExclude" => {
@@ -446,9 +571,6 @@ impl App {
                 {
                     self.search_panel.enter_context(keys);
                 }
-                if self.search_panel.mode() == SearchMode::Files {
-                    self.search_view.invalidate_painted_tickets();
-                }
                 self.search_notice(error);
             }
         }
@@ -470,28 +592,6 @@ impl App {
         true
     }
     pub(super) fn search_input(&mut self, input: SearchInput<'_>) {
-        if self.search_panel.mode() == SearchMode::Files
-            && matches!(input, SearchInput::PageNext | SearchInput::PagePrevious)
-            && self.search.as_ref().is_none_or(|session| !self.search_view.can_page(session))
-        {
-            self.search_notice("Wait for a valid folder result page before paging".into());
-            return;
-        }
-        if let SearchInput::SelectRow(row) = input
-            && self.search_panel.mode() == SearchMode::Files
-        {
-            let admitted = self
-                .search
-                .as_ref()
-                .and_then(|session| session.file_action(row, 0))
-                .is_some_and(|action| self.search_view.admit_file_row(&self.search_panel, row, action));
-            if !admitted {
-                self.search_notice(
-                    "Search results changed; wait for the current page to be painted before opening".into(),
-                );
-                return;
-            }
-        }
         self.search_origin = Origin::capture(&self.view);
         let result = match &mut self.search {
             Some(session) => self.search_panel.input(session, &self.view, input),
@@ -499,27 +599,16 @@ impl App {
         };
         match result {
             Ok(outcome) => self.search_outcome(outcome),
-            Err(error) => {
-                if self.search_panel.mode() == SearchMode::Files {
-                    self.search_view.invalidate_painted_tickets();
-                }
-                self.search_notice(error);
-            }
+            Err(error) => self.search_notice(error),
         }
     }
     pub(super) fn search_outcome(&mut self, mut outcome: SearchOutcome) {
-        if self.search_panel.mode() == SearchMode::Files
-            && let Some(session) = &self.search
-        {
-            if self.search_panel.folder_preview() {
-                self.search_view.capture_results(session, &self.search_panel);
-            } else {
-                self.search_view.sync_query(session, &self.search_panel);
-            }
-        }
-        // A closed panel has nothing to say; settings changes reach it too.
+        // An open panel shows its own state, so the status bar speaks for it
+        // only where the window has no room for the panel. A closed one has
+        // nothing to say; settings changes reach it too.
+        let hidden = self.search_panel.is_open() && self.search_rect().is_none();
         if outcome.damage.status && (self.search_panel.is_open() || outcome.damage.restore_editor) {
-            self.view.set_notice(if outcome.damage.restore_editor {
+            self.view.set_notice(if outcome.damage.restore_editor || !hidden {
                 String::new()
             } else {
                 self.search_panel.status().to_owned()
@@ -536,6 +625,9 @@ impl App {
         if let Some(action) = outcome.action.take() {
             self.search_action(action);
         }
+        if outcome.focus_text {
+            self.search_unfocus();
+        }
         self.apply(damage);
     }
     pub(super) fn search_ready(&mut self) {
@@ -544,8 +636,10 @@ impl App {
         };
         // Bounded draining and retry-on-wake are owned by SearchSession/Panel.
         let outcome = self.search_panel.worker_ready(session, &self.view);
-        if self.search_panel.mode() == SearchMode::Files && outcome.damage.panel {
-            self.search_view.capture_results(session, &self.search_panel);
+        // Results stream in much faster than anyone reads them.
+        let streaming = self.search_panel.mode() == SearchMode::Files && session.is_searching();
+        if !self.search_view.dock.pace.admit(streaming, std::time::Instant::now()) && outcome.action.is_none() {
+            return;
         }
         // Find Next and Replace Next also run with a closed panel, which shows
         // no error of its own.
@@ -584,13 +678,7 @@ impl App {
             }
             return;
         }
-        let painted_file =
-            !matches!(&action, SearchAction::OpenFile { .. }) || self.search_view.consume_file_intent(&action);
-        if !painted_file
-            || self
-                .search
-                .as_ref()
-                .is_none_or(|session| !self.search_panel.validate_action(session, &self.view, &action))
+        if self.search.as_ref().is_none_or(|session| !self.search_panel.validate_action(session, &self.view, &action))
             || (!self.search_panel.folder_replacement_action(&action)
                 && self.search_origin.as_ref().is_none_or(|origin| !origin.matches(&self.view)))
         {
@@ -640,19 +728,21 @@ impl App {
             }
             return;
         }
-        if let SearchAction::OpenFile { path, line_number, .. } = &action {
-            use kwil_core_workspace::instance::{OpenFile, OpenFiles};
+        if let SearchAction::OpenFile { path, line_number, found, .. } = &action {
             // Original-byte ranges (notably UTF-16) are not logical UTF-8
-            // endpoints. Reuse the indexed, deferred CLI line navigation.
-            match self.view.open_files(OpenFiles {
-                files: vec![OpenFile { path: path.clone(), line: Some(*line_number), column: Some(1) }],
-                wait: None,
-            }) {
-                Ok(()) => {
+            // endpoints. This reuses the indexed, deferred CLI line navigation.
+            match self.view.open_search_result(path.clone(), *line_number, found.as_ref()) {
+                Ok(there) => {
                     self.search_origin = Origin::capture(&self.view);
                     self.search_ime = None;
                     self.search_dirty = true;
-                    let damage = self.view.set_notice(String::new());
+                    let notice = if there { "" } else { LINE_IS_GONE };
+                    let mut damage = self.view.set_notice(notice.into());
+                    if self.view.compare.open {
+                        // The comparison covers the text the result is in.
+                        self.view.compare.close();
+                        damage.full = true;
+                    }
                     self.apply(damage);
                 }
                 Err(error) => self.search_notice(format!("Search result was not opened: {error}")),
@@ -742,7 +832,7 @@ impl App {
         }
     }
     pub(super) fn search_key(&mut self, event: &HostKey<'_>) -> bool {
-        if !self.search_panel.is_open() || self.search_unfocused {
+        if !self.search_focused() || self.menu.state.is_open() {
             return false;
         }
         if self.keys.is_none() {
@@ -772,7 +862,7 @@ impl App {
                 let input = match call.id {
                     "palette.cancel" => Some(SearchInput::Cancel),
                     "palette.accept" => Some(if self.search_panel.mode() == SearchMode::Files {
-                        SearchInput::SelectRow(self.search_panel.selected())
+                        accept(&self.search_panel)
                     } else if (self.mods.control_key() || self.mods.super_key())
                         && self.search_panel.mode() == SearchMode::Replace
                     {
@@ -820,23 +910,7 @@ impl App {
                     }
                     _ => {}
                 }
-                if call.id == "edit.paste" {
-                    let hwnd = self.gfx.as_ref().map_or(0, |gfx| gfx.hwnd);
-                    match clipboard::SystemClipboard(hwnd).get_text(kwil_view_model::search_session::INPUT_BYTES) {
-                        Ok(Some(text)) => self.search_input(SearchInput::Text(&text)),
-                        Ok(None) => {}
-                        Err(error) => self.search_notice(error.to_string()),
-                    }
-                    return true;
-                }
-                // Copy or cut the focused field (all of it), never the editor's selection.
-                if matches!(call.id, "edit.copy" | "edit.cut") {
-                    let field = self.search_panel.field();
-                    let text = self.search_panel.text(field).0.to_owned();
-                    if self.copy_field_text(&text) && call.id == "edit.cut" {
-                        self.search_input(SearchInput::SelectAll);
-                        self.search_input(SearchInput::Backspace);
-                    }
+                if self.search_edit(call.id) {
                     return true;
                 }
                 if self.dispatch_search_call(&call) {
@@ -873,10 +947,50 @@ impl App {
         }
         match input_for_key(&self.search_panel, event, self.mods) {
             Ok(Some(input)) => self.search_input(input),
-            Ok(None) => {}
+            // Alt+F and F10 still open the menu bar above the panel.
+            Ok(None) => {
+                self.menu_key(None, event);
+            }
             Err(error) => self.search_notice(error),
         }
         true
+    }
+    /// The text commands a search field has itself.
+    fn search_edit(&mut self, command: &str) -> bool {
+        match command {
+            "edit.selectAll" => self.search_input(SearchInput::SelectAll),
+            "edit.paste" => {
+                let hwnd = self.gfx.as_ref().map_or(0, |gfx| gfx.hwnd);
+                match clipboard::SystemClipboard(hwnd).get_text(kwil_view_model::search_session::INPUT_BYTES) {
+                    Ok(Some(text)) => self.search_input(SearchInput::Text(&text)),
+                    Ok(None) => {}
+                    Err(error) => self.search_notice(error.to_string()),
+                }
+            }
+            // The focused field (all of it), never the editor's selection.
+            "edit.copy" | "edit.cut" => {
+                let field = self.search_panel.field();
+                let text = self.search_panel.text(field).0.to_owned();
+                if self.copy_field_text(&text) && command == "edit.cut" {
+                    self.search_input(SearchInput::SelectAll);
+                    self.search_input(SearchInput::Backspace);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+    /// An Edit menu command acts on what has the keyboard: a search field, if
+    /// it knows the command, or else the text, which gets the keyboard then.
+    pub(super) fn search_menu_edit(&mut self, command: &str) -> bool {
+        if !command.starts_with("edit.") || !self.search_focused() {
+            return false;
+        }
+        if self.search_edit(command) {
+            return true;
+        }
+        self.search_unfocus();
+        false
     }
     fn search_word_move(&mut self, forward: bool) {
         use unicode_segmentation::UnicodeSegmentation;
@@ -943,17 +1057,17 @@ impl App {
         };
         match result {
             Ok(outcome) => self.search_outcome(outcome),
-            Err(error) => {
-                if self.search_panel.mode() == SearchMode::Files {
-                    self.search_view.invalidate_painted_tickets();
-                }
-                self.search_notice(error);
-            }
+            Err(error) => self.search_notice(error),
         }
     }
     pub(super) fn search_mouse(&mut self) -> bool {
+        use search_view::Click;
+        // Whoever calls this: a covered control must never be pressed.
+        if self.surface_at(self.pointer) != Layer::Search {
+            return false;
+        }
         let Some(rect) = self.search_area else { return false };
-        if host_area(&self.search_panel, self.size, &self.ui, self.body_area().y) != Some(rect) {
+        if self.search_rect() != Some(rect) {
             if rect.contains(self.pointer) {
                 self.search_dirty = true;
                 self.request_frame();
@@ -961,42 +1075,76 @@ impl App {
             }
             return false;
         }
-        match search_view::click(&self.search_view, &self.search_panel, Some(rect), self.pointer) {
-            search_view::Click::Outside => false,
-            click => {
-                if std::mem::take(&mut self.search_unfocused) {
-                    self.search_dirty = true;
-                }
-                if let Some(keys) = &mut self.keys {
-                    self.search_panel.enter_context(keys);
-                }
-                match click {
-                    search_view::Click::Input(SearchInput::SelectRow(row)) => {
-                        if self
-                            .search
-                            .as_ref()
-                            .and_then(|session| session.file_action(row, 0))
-                            .is_some_and(|action| self.search_view.painted_action_matches(row, action))
-                        {
-                            self.search_input(SearchInput::SelectRow(row));
-                        }
-                    }
-                    search_view::Click::Input(input) => self.search_input(input),
-                    search_view::Click::Clear => {
-                        for input in search_view::CLEAR_QUERY {
-                            self.search_input(input);
-                        }
-                    }
-                    search_view::Click::Inside | search_view::Click::Outside => {}
-                }
-                true
+        let click =
+            search_view::click(&self.search_view, &self.search_panel, self.search.as_ref(), Some(rect), self.pointer);
+        if matches!(click, Click::Outside) {
+            return false;
+        }
+        self.search_focus();
+        // Only rows of the result list know a double click.
+        let row =
+            if let Click::Input(SearchInput::Result(row @ ResultRow::Line { .. })) = click { Some(row) } else { None };
+        if row.is_none() {
+            self.click_count.clear();
+        }
+        match click {
+            Click::Input(input) if row.is_some() => {
+                let slop = (4.0 * self.ui.scale).round().max(1.0) as usize;
+                let clicks = self.click_count.register(std::time::Instant::now(), self.pointer, slop);
+                self.search_input(if clicks > 1 { SearchInput::OpenResult } else { input });
             }
+            Click::Input(input) => self.search_input(input),
+            Click::Clear => self.search_clear(),
+            Click::Resize => {
+                self.search_view.dock.drag = Some(self.pointer.1 - rect.y);
+                self.search_dirty = true;
+                self.request_frame();
+            }
+            Click::Inside | Click::Outside => {}
+        }
+        true
+    }
+    fn search_clear(&mut self) {
+        for input in search_view::CLEAR_QUERY {
+            self.search_input(input);
         }
     }
-}
-
-fn host_area(panel: &SearchPanel, size: (usize, usize), metrics: &chrome::Metrics, body_top: usize) -> Option<Rect> {
-    search_view::area(panel, size, metrics, body_top)
+    fn search_focus(&mut self) {
+        if std::mem::take(&mut self.search_unfocused) {
+            self.search_dirty = true;
+        }
+        if let Some(keys) = &mut self.keys {
+            self.search_panel.enter_context(keys);
+        }
+    }
+    /// Press a control for assistive technology.
+    pub(super) fn search_press(&mut self, target: search_view::Target) {
+        self.search_focus();
+        match target.input() {
+            Some(input) => self.search_input(input),
+            None if target == search_view::Target::Clear => self.search_clear(),
+            None => {}
+        }
+    }
+    /// Wheel over the search surface: the result list scrolls, the selection
+    /// stays. A replacement preview moves its selection instead.
+    pub(super) fn search_wheel(&mut self, steps: i64) {
+        if self.search_panel.mode() != SearchMode::Files || steps == 0 {
+            return;
+        }
+        let rows = self.search.as_ref().and_then(|session| Some(self.search_panel.tree(session)?.row_count()));
+        if let Some(rows) = rows {
+            let dock = &mut self.search_view.dock;
+            let last = rows.saturating_sub(dock.visible) as i64;
+            dock.scroll = (dock.scroll as i64 + steps).clamp(0, last) as usize;
+            self.search_dirty = true;
+            self.request_frame();
+            return;
+        }
+        for _ in 0..steps.unsigned_abs().min(8) {
+            self.search_input(if steps < 0 { SearchInput::RowPrevious } else { SearchInput::RowNext });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1188,13 +1336,13 @@ pub(crate) mod host_dispatch_tests {
         assert_eq!(app.view.editor().unwrap().primary_cursor().head, 4, "the main cursor stays");
     }
 
-    fn text(app: &mut App, value: &str) {
+    pub(crate) fn text(app: &mut App, value: &str) {
         for c in value.chars() {
             let text = c.to_string();
             press(app, Key::Character(text.clone().into()), Some(&text), ModifiersState::empty());
         }
     }
-    fn finish(app: &mut App, rx: &Receiver<UserEvent>) {
+    pub(crate) fn finish(app: &mut App, rx: &Receiver<UserEvent>) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.search_panel.is_pending() {
             let event = rx
@@ -1274,11 +1422,34 @@ pub(crate) mod host_dispatch_tests {
         app.search_input(SearchInput::SelectAll);
         app.search_input(SearchInput::Text(value));
     }
+    /// Record the dock's rows without a font, one pixel each. Tests that need
+    /// real geometry draw the panel instead.
     fn paint_folder(app: &mut App) -> Rect {
-        let rect = host_area(&app.search_panel, app.size, &app.ui, app.body_area().y).expect("minimum folder geometry");
-        app.search_view.paint_test_rows(&app.search_panel, rect);
+        let rect = app.search_rect().expect("minimum folder geometry");
+        app.search_view.paint_test_rows(&app.search_panel, app.search.as_ref(), rect);
+        app.search_view.dock.visible = rect.h;
         app.search_area = Some(rect);
         rect
+    }
+    fn results(app: &App) -> &kwil_view_model::search_results::ResultTree {
+        app.search_panel.tree(app.search.as_ref().unwrap()).expect("grouped folder results")
+    }
+    /// File header and lines of the grouped list, as the panel would show them.
+    fn shown(app: &App) -> Vec<String> {
+        let tree = results(app);
+        let row = |row| tree.describe(row, |path| app.search_panel.result_path(path)).unwrap();
+        tree.rows(0, usize::MAX).into_iter().map(row).collect()
+    }
+    fn click_row(app: &mut App, row: usize) {
+        let rect = paint_folder(app);
+        app.pointer = (rect.x, rect.y + row);
+        assert!(app.search_mouse());
+    }
+    fn row_of(app: &App, text: &str) -> usize {
+        shown(app).iter().position(|row| row == text).unwrap_or_else(|| panic!("no row {text}"))
+    }
+    fn opened(app: &App, path: &std::path::Path) -> bool {
+        app.view.editor().is_some_and(|editor| editor.document().path() == Some(path))
     }
     fn folder_tree(root: &std::path::Path) -> std::path::PathBuf {
         let tree = root.join("tree");
@@ -1286,17 +1457,17 @@ pub(crate) mod host_dispatch_tests {
         tree
     }
     #[test]
-    fn actual_host_folder_commands_stream_filters_pages_and_cancel() {
+    fn actual_host_folder_commands_stream_filters_and_cancel() {
         let (mut app, rx, root) = worker_host("");
-        let tree = folder_tree(&root);
-        std::fs::write(tree.join(".gitignore"), "ignored.txt\n").unwrap();
-        std::fs::write(tree.join("ignored.txt"), "needle\n").unwrap();
-        std::fs::write(tree.join("skip.txt"), "needle\n").unwrap();
-        std::fs::write(tree.join("not-included.rs"), "needle\n").unwrap();
+        let folder = folder_tree(&root);
+        std::fs::write(folder.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(folder.join("ignored.txt"), "needle\n").unwrap();
+        std::fs::write(folder.join("skip.txt"), "needle\n").unwrap();
+        std::fs::write(folder.join("not-included.rs"), "needle\n").unwrap();
         let content = (0..600).map(|line| format!("needle {line}\n")).collect::<String>();
         assert!(content.len() < 1_000_000);
-        std::fs::write(tree.join("結果.txt"), content).unwrap();
-        app.set_search_root(tree.clone());
+        std::fs::write(folder.join("結果.txt"), content).unwrap();
+        app.set_search_root(folder.clone());
         assert!(app.dispatch_search("search.findInFiles"));
         assert_eq!(app.search_panel.mode(), SearchMode::Files);
         assert!(app.dispatch_search("search.setInclude"));
@@ -1310,33 +1481,32 @@ pub(crate) mod host_dispatch_tests {
             let event =
                 rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).expect("bounded folder stream");
             dispatch(&mut app, event);
-            streamed |= app.search_panel.is_pending() && app.search_panel.count().0 != 0;
-            assert!(app.search_panel.results().len() <= kwil_view_model::search_session::PAGE_HITS);
+            streamed |= app.search_panel.is_pending() && !results(&app).is_empty();
         }
-        assert!(streamed, "counts arrive before completion on the actual four-event GUI drain");
+        assert!(streamed, "rows arrive before completion on the actual four-event GUI drain");
         assert_eq!(app.search_panel.count(), (600, true), "include/exclude and gitignore remain backend-owned");
+        assert_eq!(app.search_panel.status(), "600 results in 1 file");
+        assert_eq!(results(&app).files()[0].lines.len(), 600, "no page of a fast stream is lost");
+        assert_eq!(app.view.notice(), "", "the status bar does not repeat what the panel shows");
         let key = app.search.as_ref().unwrap().key();
         app.dispatch_search("search.setInclude");
         assert_eq!(app.search_panel.field(), SearchField::Include);
         app.dispatch_search("search.setExclude");
         assert_eq!(app.search_panel.field(), SearchField::Exclude);
         assert_eq!(app.search.as_ref().unwrap().key(), key, "focusing controls does not rescan");
-        named(&mut app, NamedKey::PageUp, false);
-        finish(&mut app, &rx);
-        let first = app.search.as_ref().unwrap().state().file_first;
-        named(&mut app, NamedKey::PageUp, false);
-        finish(&mut app, &rx);
-        assert_eq!(app.search.as_ref().unwrap().state().file_first, first.saturating_sub(32));
+        app.search_panel.set_page_rows(20);
+        named(&mut app, NamedKey::ArrowDown, false);
         named(&mut app, NamedKey::PageDown, false);
-        finish(&mut app, &rx);
-        assert_eq!(app.search.as_ref().unwrap().state().file_first, first);
+        assert_eq!(results(&app).selected(), Some(ResultRow::Line { file: 0, line: 20 }), "a page is what is visible");
+        named(&mut app, NamedKey::End, false);
+        assert_eq!(results(&app).selected(), Some(ResultRow::Line { file: 0, line: 599 }));
         assert!(app.dispatch_search("search.replaceInFiles"));
         assert_eq!(app.search_panel.field(), SearchField::Replacement);
         assert_eq!(bytes(&app), b"", "opening folder replacement waits for explicit preview and apply");
         app.search_input(SearchInput::Cancel);
         assert!(!app.search_panel.is_open());
         assert!(app.search_panel.results().is_empty());
-        assert!(app.search.as_ref().unwrap().state().files.is_empty());
+        assert!(app.search.as_ref().unwrap().state().tree.as_ref().unwrap().is_empty());
         // Restart/cancel while results and spool pages are still retiring.
         for _ in 0..12 {
             app.dispatch_search("search.findInFiles");
@@ -1347,89 +1517,93 @@ pub(crate) mod host_dispatch_tests {
     }
 
     #[test]
-    fn actual_host_folder_enter_and_click_open_native_lines_and_keep_query_pages() {
-        use kwil_view_model::search_session::FileEvent;
+    fn actual_host_folder_enter_click_and_f4_open_native_lines_and_keep_the_list() {
         let (mut app, rx, root) = worker_host("");
-        let tree = folder_tree(&root);
-        let path = tree.join("検索-🦊.txt");
-        let content = "before\nneedle first\nbetween\nneedle second\n";
-        std::fs::write(&path, content).unwrap();
-        app.set_search_root(tree);
+        let folder = folder_tree(&root);
+        let path = folder.join("検索-🦊.txt");
+        let other = folder.join("zz.txt");
+        std::fs::write(&path, "before\nneedle first\nbetween\nneedle second\n").unwrap();
+        std::fs::write(&other, "needle third\n").unwrap();
+        app.set_search_root(folder);
         app.dispatch_search("search.findInFiles");
         folder_query(&mut app, "needle");
         finish(&mut app, &rx);
-        // A timed flush can leave the last streamed page showing only the
-        // second hit. Revisit page zero before asserting global hit positions.
-        named(&mut app, NamedKey::PageUp, false);
-        finish(&mut app, &rx);
-        assert_eq!(app.search.as_ref().unwrap().state().file_first, 0);
-        assert_eq!(app.search_panel.selected(), 0);
-        paint_folder(&mut app);
+        assert_eq!(
+            shown(&app),
+            [
+                "zz.txt, 1 result",
+                "Line 1: needle third",
+                "検索-🦊.txt, 2 results",
+                "Line 2: needle first",
+                "Line 4: needle second",
+            ]
+        );
         let key = app.search.as_ref().unwrap().key();
-        named(&mut app, NamedKey::Enter, false);
-        until(&mut app, &rx, |app| {
-            app.view.editor().is_some_and(|editor| editor.document().path() == Some(path.as_path()))
-        });
-        assert_eq!(app.view.editor().unwrap().primary_cursor().head, "before\n".len() as u64);
+        // A single click opens the line; the keyboard stays in the list.
+        let row = row_of(&app, "Line 4: needle second");
+        click_row(&mut app, row);
+        until(&mut app, &rx, |app| opened(app, &path));
+        let head = |app: &App| app.view.editor().unwrap().primary_cursor().head;
+        assert_eq!(head(&app), "before\nneedle first\nbetween\n".len() as u64);
+        assert!(app.search_focused() && app.search_panel.list_focused());
         assert_eq!(app.search.as_ref().unwrap().key(), key, "opening a tab leaves the folder session alive");
         assert_eq!(app.search_panel.text(SearchField::Query).0, "needle");
-        assert_eq!(app.search_panel.results().len(), 2);
-        named(&mut app, NamedKey::ArrowDown, false);
-        assert_eq!(app.search_panel.selected(), 1, "arrows select rows without opening");
-        let rect = paint_folder(&mut app);
-        app.pointer = (rect.x, rect.y + 1);
-        app.search_mouse();
-        until(&mut app, &rx, |app| {
-            app.view
-                .editor()
-                .is_some_and(|editor| editor.primary_cursor().head == "before\nneedle first\nbetween\n".len() as u64)
-        });
-        assert!(
-            matches!(&app.search.as_ref().unwrap().state().files[1], FileEvent::Hit(hit) if hit.path == path && hit.line_number == 4)
-        );
+        // Arrows select without opening, Enter opens and continues in the text.
+        named(&mut app, NamedKey::ArrowUp, false);
+        assert_eq!(head(&app), "before\nneedle first\nbetween\n".len() as u64);
+        named(&mut app, NamedKey::Enter, false);
+        until(&mut app, &rx, |app| head(app) == "before\n".len() as u64);
+        assert!(app.search_panel.is_open() && !app.search_focused(), "Enter moves the keyboard to the text");
+        // F4 from the text walks on and leaves the keyboard there.
+        named(&mut app, NamedKey::F4, false);
+        until(&mut app, &rx, |app| head(app) == "before\nneedle first\nbetween\n".len() as u64);
+        assert!(!app.search_focused());
+        named(&mut app, NamedKey::F4, false);
+        until(&mut app, &rx, |app| opened(app, &other));
+        named(&mut app, NamedKey::F4, true);
+        until(&mut app, &rx, |app| opened(app, &path));
+        // The second click of a double click does what Enter does.
+        app.click_count.clear();
+        click_row(&mut app, row);
+        assert!(app.search_focused());
+        click_row(&mut app, row);
+        assert!(!app.search_focused(), "a double click continues in the text");
         assert!(app.search_panel.is_open());
-        assert_eq!(app.search.as_ref().unwrap().key(), key);
+        // Clicking a file header folds it and opens nothing.
+        let header = row_of(&app, "zz.txt, 1 result");
+        click_row(&mut app, header);
+        assert_eq!(shown(&app).len(), 4);
+        assert!(app.search_panel.list_focused());
         worker_stop(app, rx, root);
     }
 
     #[test]
-    fn actual_host_folder_rejected_input_retains_completed_page_until_repaint() {
+    fn actual_host_folder_rejected_input_keeps_the_results_usable() {
         let (mut app, rx, root) = worker_host("origin");
-        let tree = folder_tree(&root);
-        let path = tree.join("retained.txt");
+        let folder = folder_tree(&root);
+        let path = folder.join("retained.txt");
         std::fs::write(&path, "before\nneedle\n").unwrap();
-        app.set_search_root(tree);
+        app.set_search_root(folder);
         app.dispatch_search("search.findInFiles");
         folder_query(&mut app, "needle");
         finish(&mut app, &rx);
-        paint_folder(&mut app);
         let origin = app.view.active_id();
         let key = app.search.as_ref().unwrap().key();
         let too_long = "x".repeat(kwil_view_model::search_session::INPUT_BYTES + 1);
         for input in [SearchInput::ReplaceAll, SearchInput::Text(&too_long)] {
+            paint_folder(&mut app);
             app.search_input(input);
             assert_eq!(app.search.as_ref().unwrap().key(), key, "rejected input never resubmits the completed query");
             assert_eq!(app.search_panel.count(), (1, true));
             assert_eq!(app.search_panel.text(SearchField::Query).0, "needle");
-            assert_eq!(
-                app.search_view.row_text(0),
-                Some(("retained.txt:2", "needle")),
-                "the completed page survives rejected input with its key unchanged"
-            );
-            named(&mut app, NamedKey::Enter, false);
-            assert_eq!(
-                app.view.active_id(),
-                origin,
-                "painted tickets are invalidated independently of retained display rows"
-            );
-            paint_folder(&mut app);
+            assert!(matches!(app.search_panel.message(), Some((_, true))), "the panel says why");
+            assert_eq!(shown(&app), ["retained.txt, 1 result", "Line 2: needle"]);
+            assert_eq!(app.view.active_id(), origin);
         }
         named(&mut app, NamedKey::Enter, false);
-        until(&mut app, &rx, |app| {
-            app.view.editor().is_some_and(|editor| editor.document().path() == Some(path.as_path()))
-        });
+        until(&mut app, &rx, |app| opened(app, &path));
         assert_eq!(app.view.editor().unwrap().primary_cursor().head, 7);
-        assert_eq!(app.search.as_ref().unwrap().key(), key, "repaint restores opening without a worker rescan");
+        assert_eq!(app.search.as_ref().unwrap().key(), key, "opening needs no rescan");
         worker_stop(app, rx, root);
     }
 
@@ -1471,13 +1645,9 @@ pub(crate) mod host_dispatch_tests {
         app.set_search_root(tree.clone());
         finish(&mut app, &rx);
         assert_eq!(app.search_panel.count(), (1, true));
-        assert_eq!(
-            app.search_view.row_text(0),
-            Some(("utf16.txt:2", "needle")),
-            "native request root is stripped before display decoding"
-        );
+        let rows = ["utf16.txt, 1 result", "Line 2: needle"];
+        assert_eq!(shown(&app), rows, "native request root is stripped before display decoding");
         let page_key = app.search.as_ref().unwrap().key();
-        let page_first = app.search.as_ref().unwrap().state().file_first;
         #[cfg(not(target_os = "macos"))]
         {
             app.search_input(SearchInput::Focus(SearchField::Root));
@@ -1487,18 +1657,11 @@ pub(crate) mod host_dispatch_tests {
             app.search_input(SearchInput::Text("rejected-partial-edit"));
             assert_eq!(app.search_panel.text(SearchField::Root).0, root_display);
             assert_eq!(app.search.as_ref().unwrap().key(), native_key);
-            assert_eq!(
-                app.search_view.row_text(0),
-                Some(("utf16.txt:2", "needle")),
-                "rejected native-root editing preserves the completed display page"
-            );
+            assert_eq!(shown(&app), rows, "rejected native-root editing preserves the completed list");
         }
         app.search_input(SearchInput::Focus(SearchField::Query));
-        paint_folder(&mut app);
-        let action = app.search.as_ref().unwrap().file_action(0, 0).unwrap();
-        assert!(
-            matches!(&action, kwil_view_model::search_session::SearchAction::OpenFile { path: actual, line_number: 2, range, .. } if *actual == path && range.start == 10)
-        );
+        let target = results(&app).target(ResultRow::Line { file: 0, line: 0 }).expect("a line to open");
+        assert_eq!((target.0, target.1.start, target.2), (path.as_path(), 10, 2));
         named(&mut app, NamedKey::Enter, false);
         until(&mut app, &rx, |app| {
             app.view.editor().is_some_and(|editor| editor.document().path() == Some(path.as_path()))
@@ -1510,8 +1673,7 @@ pub(crate) mod host_dispatch_tests {
         );
         assert_eq!(app.search_panel.count(), (1, true));
         assert_eq!(app.search.as_ref().unwrap().key(), page_key, "opening preserves the folder query generation");
-        assert_eq!(app.search.as_ref().unwrap().state().file_first, page_first);
-        assert_eq!(app.search_panel.results().len(), 1, "the result page stays available on every platform");
+        assert_eq!(shown(&app), rows, "the list stays available on every platform");
         // Editing the display explicitly opts into the typed replacement path.
         app.search_input(SearchInput::Focus(SearchField::Root));
         app.search_input(SearchInput::SelectAll);
@@ -1567,29 +1729,27 @@ pub(crate) mod host_dispatch_tests {
     }
 
     #[test]
-    fn actual_host_folder_rejects_unpainted_stale_query_geometry_and_cursor_actions() {
+    fn actual_host_folder_rejects_stale_query_geometry_and_cursor_actions() {
         let (mut app, rx, root) = worker_host("origin");
-        let tree = folder_tree(&root);
-        std::fs::write(tree.join("hit.txt"), "needle\n").unwrap();
-        app.set_search_root(tree);
+        let folder = folder_tree(&root);
+        std::fs::write(folder.join("hit.txt"), "needle\n").unwrap();
+        app.set_search_root(folder);
         app.dispatch_search("search.findInFiles");
         folder_query(&mut app, "needle");
         finish(&mut app, &rx);
         let origin = app.view.active_id();
-        named(&mut app, NamedKey::Enter, false);
-        assert_eq!(app.view.active_id(), origin, "a worker result cannot open before its first paint");
         let rect = paint_folder(&mut app);
-        app.pointer = (rect.x, rect.y);
+        app.pointer = (rect.x, rect.y + 1);
         app.size.0 += 10;
         app.search_mouse();
         assert_eq!(app.view.active_id(), origin, "resized geometry is fenced");
         app.size.0 -= 10;
+        let line = ResultRow::Line { file: 0, line: 0 };
         for stale_cursor in [true, false] {
-            paint_folder(&mut app);
-            let action = app.search.as_ref().unwrap().file_action(0, 0).unwrap();
-            let admitted = app.search.as_ref().unwrap().file_action(0, 0).unwrap();
-            assert!(app.search_view.admit_file_row(&app.search_panel, 0, admitted));
             app.search_origin = Origin::capture(&app.view);
+            let outcome =
+                app.search_panel.input(app.search.as_mut().unwrap(), &app.view, SearchInput::Result(line)).unwrap();
+            let action = outcome.action.expect("a current row opens");
             if stale_cursor {
                 app.view.editor_mut().unwrap().set_cursors(vec![kwil_view_model::Cursor::caret(1)], 0).unwrap();
             } else {
@@ -1601,56 +1761,101 @@ pub(crate) mod host_dispatch_tests {
         }
         finish(&mut app, &rx);
         assert_eq!(app.search_panel.count(), (0, true));
+        assert_eq!(app.search_panel.status(), "No results");
         folder_query(&mut app, "needle");
         finish(&mut app, &rx);
         app.search_input(SearchInput::Focus(SearchField::Root));
         app.search_input(SearchInput::SelectAll);
         app.search_input(SearchInput::Text("relative-root"));
-        let rejected_key = app.search.as_ref().unwrap().key();
-        named(&mut app, NamedKey::PageDown, false);
-        assert_eq!(
-            app.search.as_ref().unwrap().key(),
-            rejected_key,
-            "invalid root cannot revisit an old query's spool page"
-        );
-        paint_folder(&mut app);
+        assert!(matches!(app.search_panel.message(), Some((_, true))));
+        click_row(&mut app, 1);
         named(&mut app, NamedKey::Enter, false);
-        assert_eq!(app.view.active_id(), origin, "rejected root clears old painted result authority");
+        named(&mut app, NamedKey::F4, false);
+        assert_eq!(app.view.active_id(), origin, "a rejected root makes the old rows inert");
         worker_stop(app, rx, root);
     }
     #[cfg(windows)]
     #[test]
     fn actual_host_folder_painted_widget_click_opens_its_visible_native_row() {
         let (mut app, rx, root) = worker_host("");
-        let tree = folder_tree(&root);
-        let path = tree.join("painted.txt");
+        let folder = folder_tree(&root);
+        let path = folder.join("painted.txt");
         std::fs::write(&path, "before\nneedle\n").unwrap();
-        app.set_search_root(tree);
+        app.set_search_root(folder);
         app.dispatch_search("search.findInFiles");
         folder_query(&mut app, "needle");
         finish(&mut app, &rx);
-        let mut chrome_font = font::UiFont::load(app.ui.text_px()).expect("Windows chrome test face");
-        let mut pixels = vec![0; app.size.0 * app.size.1];
-        app.search_area = search_view::draw(
-            &app.search_panel,
-            &mut pixels,
-            app.size,
-            &mut chrome_font,
-            &theme_ui::chrome(),
-            &app.ui,
-            app.body_area().y,
-            &mut app.search_view,
-        );
-        let row = app.search_view.painted_row_rect(0).expect("the actual card paints a result hit target");
-        assert!(row.w > app.ui.dip(100.0) && row.h > app.ui.dip(20.0));
+        draw_dock(&mut app);
+        let row = app
+            .search_view
+            .painted(search_view::Target::Result(ResultRow::Line { file: 0, line: 0 }))
+            .expect("the actual panel paints a result hit target");
+        assert!(row.w > app.ui.dip(100.0) && row.h >= app.ui.dip(20.0));
         assert!(app.search_area.unwrap().contains((row.x, row.y)));
         app.pointer = (row.x + row.w / 2, row.y + row.h / 2);
         app.search_mouse();
-        until(&mut app, &rx, |app| {
-            app.view.editor().is_some_and(|editor| editor.document().path() == Some(path.as_path()))
-        });
+        until(&mut app, &rx, |app| opened(app, &path));
         assert_eq!(app.view.editor().unwrap().primary_cursor().head, 7);
         assert!(app.search_panel.is_open());
+        worker_stop(app, rx, root);
+    }
+    #[cfg(windows)]
+    fn draw_dock(app: &mut App) -> Rect {
+        let mut font = font::UiFont::load(app.ui.text_px()).expect("Windows chrome test face");
+        let mut pixels = vec![0; app.size.0 * app.size.1];
+        let area = app.search_rect().expect("room for the panel");
+        search_dock::draw(
+            &app.search_panel,
+            app.search.as_ref(),
+            &mut pixels,
+            app.size.0,
+            &mut font,
+            &theme_ui::chrome(),
+            &app.ui,
+            area,
+            &mut app.search_view,
+        );
+        app.search_area = Some(area);
+        area
+    }
+    #[cfg(windows)]
+    #[test]
+    fn docked_list_lays_out_only_visible_rows_and_the_wheel_scrolls_it() {
+        use search_view::Target;
+        let (mut app, rx, root) = worker_host("");
+        let folder = folder_tree(&root);
+        std::fs::write(folder.join("many.txt"), "needle\n".repeat(3000)).unwrap();
+        app.set_search_root(folder);
+        app.dispatch_search("search.findInFiles");
+        folder_query(&mut app, "needle");
+        finish(&mut app, &rx);
+        assert_eq!(app.search_panel.status(), "3,000 results in 1 file");
+        let painted = |app: &App| -> Vec<ResultRow> {
+            app.search_view
+                .hits
+                .iter()
+                .filter_map(|(_, target)| if let Target::Result(row) = target { Some(*row) } else { None })
+                .collect()
+        };
+        app.size = (800, 420);
+        draw_dock(&mut app);
+        assert_eq!(app.search_view.dock.visible, 3, "a small window still shows three rows");
+        app.size = (800, 600);
+        draw_dock(&mut app);
+        let visible = app.search_view.dock.visible;
+        assert!((4..40).contains(&visible));
+        assert_eq!(painted(&app).len(), visible, "3,001 rows, one window of them");
+        app.search_wheel(100);
+        draw_dock(&mut app);
+        assert_eq!(painted(&app)[0], ResultRow::Line { file: 0, line: 99 });
+        assert_eq!(results(&app).selected(), None, "the wheel moves the view, not the selection");
+        app.search_wheel(1_000_000);
+        draw_dock(&mut app);
+        assert_eq!(painted(&app).last(), Some(&ResultRow::Line { file: 0, line: 2999 }));
+        // Moving the selection brings it back into view.
+        named(&mut app, NamedKey::ArrowDown, false);
+        draw_dock(&mut app);
+        assert!(painted(&app).contains(&ResultRow::Line { file: 0, line: 0 }));
         worker_stop(app, rx, root);
     }
     const DOCUMENT: &str =
@@ -1668,10 +1873,10 @@ pub(crate) mod host_dispatch_tests {
         ctrl(&mut app, "f");
         for scale in [1.0, 1.25, 1.5, 2.0] {
             app.ui = chrome::Metrics::new(scale);
-            let rect = host_area(&app.search_panel, app.size, &app.ui, app.body_area().y).unwrap();
+            let rect = app.search_rect().unwrap();
             assert!(rect.y >= app.body_area().y && rect.x + rect.w <= app.size.0 && rect.y + rect.h <= app.size.1);
         }
-        app.search_area = host_area(&app.search_panel, app.size, &app.ui, app.body_area().y);
+        app.search_area = app.search_rect();
         app.pointer = (app.search_area.unwrap().x + 2, app.search_area.unwrap().y + 2);
         app.size = (300, 200);
         app.search_mouse();
@@ -1945,14 +2150,15 @@ pub(crate) mod host_dispatch_tests {
         press(&mut app, Key::Named(NamedKey::Enter), None, ModifiersState::ALT);
         finish(&mut app, &rx);
         assert_eq!(app.search_panel.results().len(), 2, "actual host opens individual match preview");
-        app.search_view.paint_test_rows(&app.search_panel, Rect { x: 0, y: 0, w: 100, h: 100 });
-        app.search_input(SearchInput::SelectRow(1));
+        // The painted checkbox row toggles through the same click path.
+        click_row(&mut app, 1);
+        assert_eq!(app.search_panel.results()[1].included, Some(false));
         press(&mut app, Key::Named(NamedKey::Enter), None, ModifiersState::ALT);
         finish(&mut app, &rx);
         let excluded = app.search_panel.results().iter().position(|r| r.label.contains("b.txt")).unwrap();
-        app.search_view.paint_test_rows(&app.search_panel, Rect { x: 0, y: 0, w: 100, h: 100 });
         app.search_input(SearchInput::SelectRow(excluded));
         assert!(app.search_panel.results()[excluded].label.starts_with("[ ]"));
+        assert_eq!(app.search_panel.results()[excluded].text(), "b.txt — 1 match");
         app.search_input(SearchInput::ReplaceAll);
         finish(&mut app, &rx);
         assert_eq!(std::fs::read(a).unwrap(), b"y12$\r\nx34\n");
@@ -2107,17 +2313,37 @@ pub(crate) mod host_dispatch_tests {
     }
 
     #[test]
-    fn status_bar_names_the_same_position_as_the_open_card() {
-        let (mut app, rx) = host("needle one\nneedle two\n");
-        app.view.editor_mut().unwrap().set_cursors(vec![kwil_view_model::Cursor::caret(0)], 0).unwrap();
-        app.start_search();
+    fn clicking_outside_find_keeps_it_open_and_unfocuses_it() {
+        let (mut app, _rx) = host("alpha beta");
         app.dispatch_search("search.find");
-        text(&mut app, "needle");
-        finish(&mut app, &rx);
-        for label in ["1 of 2", "2 of 2"] {
-            app.search_input(SearchInput::Next);
-            finish(&mut app, &rx);
-            assert_eq!((app.search_panel.counter(&app.view).label().as_str(), app.view.notice()), (label, label));
+        let rect = app.search_rect().unwrap();
+        app.search_area = Some(rect);
+        app.search_view.paint_test_rows(&app.search_panel, None, rect);
+        app.pointer = (10, app.body_area().y + 10);
+        assert!(!app.search_mouse(), "click outside Find falls through to editor");
+        assert!(app.search_panel.is_open(), "Find stays open when clicking editor");
+        app.search_unfocus();
+        assert!(!app.search_key(&HostKey { logical_key: Key::Character("z".into()), text: Some("z"), repeat: false }));
+    }
+
+    #[test]
+    fn menus_open_above_find_and_return_the_keyboard_to_it() {
+        let (mut app, _rx) = host("alpha beta");
+        for command in ["search.find", "search.findInFiles"] {
+            app.dispatch_search(command);
+            press(&mut app, Key::Character("f".into()), None, ModifiersState::ALT);
+            assert_eq!(app.menu.state.menu(), Some(0), "Alt+F reaches the menu bar from {command}");
+            text(&mut app, "q");
+            assert_eq!(app.search_panel.text(SearchField::Query).0, "", "the open menu owns the keyboard");
+            while app.menu.state.is_open() {
+                named(&mut app, NamedKey::Escape, false);
+            }
+            assert!(app.search_focused(), "Escape closed the menu, not the panel");
+            text(&mut app, "al");
+            assert_eq!(app.search_panel.text(SearchField::Query).0, "al");
+            app.search_input(SearchInput::SelectAll);
+            app.search_input(SearchInput::Backspace);
+            app.search_input(SearchInput::Cancel);
         }
     }
 
@@ -2138,16 +2364,244 @@ pub(crate) mod host_dispatch_tests {
     }
 
     #[test]
-    fn clicking_outside_find_keeps_it_open_and_unfocuses_it() {
+    fn docked_panel_shares_the_body_with_the_text_at_every_size() {
         let (mut app, _rx) = host("alpha beta");
-        app.dispatch_search("search.find");
-        let rect = host_area(&app.search_panel, app.size, &app.ui, app.body_area().y).unwrap();
-        app.search_area = Some(rect);
-        app.search_view.paint_test_rows(&app.search_panel, rect);
-        app.pointer = (10, app.body_area().y + 10);
-        assert!(!app.search_mouse(), "click outside Find falls through to editor");
-        assert!(app.search_panel.is_open(), "Find stays open when clicking editor");
-        app.search_unfocused = true;
-        assert!(!app.search_key(&HostKey { logical_key: Key::Character("z".into()), text: Some("z"), repeat: false }));
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            app.ui = chrome::Metrics::new(scale);
+            for (w, h) in [(1440.0, 900.0), (800.0, 600.0), (640.0, 480.0), (480.0, 320.0), (320.0, 240.0)] {
+                app.size = (app.ui.dip(w), app.ui.dip(h));
+                app.search_input(SearchInput::Cancel);
+                let whole = app.body_area();
+                assert!(app.search_dock_area().is_none(), "a closed panel takes nothing");
+                app.dispatch_search("search.replaceInFiles");
+                let (text, dock) = (app.body_area(), app.search_dock_area().expect("room for the panel"));
+                assert_eq!((text.x, text.y, text.width), (whole.x, whole.y, whole.width));
+                assert_eq!(text.height + dock.h, whole.height, "text and panel share the body without a gap");
+                assert_eq!(dock.y, text.y + text.height);
+                assert!(dock.h <= whole.height * 3 / 4, "{w}x{h} at {scale}: {dock:?}");
+                assert!(w < 800.0 || dock.h <= whole.height / 2 + 1, "a normal window keeps half for the text");
+                assert!(text.height > app.ui.bar + app.ui.dip(chrome::tok::TEXT), "text stays visible at {w}x{h}");
+            }
+        }
+        app.size = (app.ui.dip(300.0), app.ui.dip(110.0));
+        assert!(app.search_dock_area().is_none(), "no room: the text keeps the window");
+    }
+
+    #[test]
+    fn docked_panel_height_follows_the_drag_inside_its_bounds() {
+        let (mut app, _rx) = host("alpha beta");
+        app.dispatch_search("search.findInFiles");
+        let start = app.search_dock_area().unwrap();
+        app.search_view.dock.drag = Some(2);
+        let drag = |app: &mut App, y: usize| {
+            app.pointer = (50, y);
+            assert!(app.search_dock_drag());
+            app.search_dock_area().unwrap()
+        };
+        assert_eq!(drag(&mut app, start.y + 2 - 40).h, start.h + 40, "the edge stays under the pointer");
+        let tallest = drag(&mut app, 0);
+        assert!(app.body_area().height >= app.ui.bar + 3 * app.ui.dip(chrome::tok::TEXT), "text lines stay visible");
+        assert!(tallest.h > start.h + 40);
+        let bottom = app.size.1;
+        let lowest = drag(&mut app, bottom);
+        assert!(lowest.h < start.h && lowest.h > app.ui.dip(100.0), "fields and two rows stay visible");
+        assert!(app.search_dock_release() && !app.search_dock_drag());
+        // The height belongs to the user, in DIPs, and a smaller window limits it.
+        app.search_view.dock.height = Some(400.0);
+        app.size.1 = 360;
+        assert!(app.search_dock_area().unwrap().h < 250);
+        app.size.1 = 900;
+        assert_eq!(app.search_dock_area().unwrap().h, 400);
+    }
+
+    #[test]
+    fn docked_text_keeps_its_keys_and_other_surfaces_do_not_close_the_results() {
+        let (mut app, _rx) = host("alpha beta");
+        app.dispatch_search("search.findInFiles");
+        app.search_unfocus();
+        text(&mut app, "z");
+        assert_eq!(app.search_panel.text(SearchField::Query).0, "");
+        assert!(bytes(&app).starts_with(b"alpha beta") && bytes(&app).len() == 11, "typing edits the text");
+        app.dispatch_search("search.findInFiles");
+        ctrl(&mut app, "g");
+        assert!(app.goto.is_some() && app.search_panel.is_open(), "Go to line leaves the docked panel alone");
+        named(&mut app, NamedKey::Escape, false);
+        assert!(!app.search_covers_text(), "the panel never blocks scrolling by copy");
+        app.dispatch_search("search.findInFiles");
+        named(&mut app, NamedKey::Escape, false);
+        assert!(!app.search_panel.is_open(), "Escape closes the focused panel");
+        named(&mut app, NamedKey::F4, false);
+        assert!(app.view.notice().contains("Find in Files"), "F4 without results says what to do");
+    }
+
+    /// A replacement preview of `needle` over the given files.
+    fn previewed(files: &[(&str, &str)]) -> (App, Receiver<UserEvent>, std::path::PathBuf, std::path::PathBuf) {
+        let (mut app, rx, root) = worker_host("");
+        let folder = folder_tree(&root);
+        for (name, text) in files {
+            std::fs::write(folder.join(name), text).unwrap();
+        }
+        app.set_search_root(folder.clone());
+        app.dispatch_search("search.replaceInFiles");
+        folder_query(&mut app, "needle");
+        finish(&mut app, &rx);
+        app.search_input(SearchInput::Focus(SearchField::Replacement));
+        app.search_input(SearchInput::Text("DONE"));
+        app.search_input(SearchInput::ReplaceNext);
+        finish(&mut app, &rx);
+        assert!(app.search_panel.folder_preview());
+        (app, rx, root, folder)
+    }
+
+    #[test]
+    fn f4_in_a_replacement_preview_selects_and_opens_nothing() {
+        let files = [("a.txt", "needle\n"), ("b.txt", "one\nneedle\nneedle\n"), ("c.txt", "needle\n")];
+        let (mut app, rx, root, folder) = previewed(&files);
+        let (tabs, active) = (tabs::ids(&app.view), app.view.active_id());
+        named(&mut app, NamedKey::F4, false);
+        assert_eq!(app.search_panel.selected(), 1, "the next row is selected");
+        finish(&mut app, &rx);
+        assert_eq!((tabs::ids(&app.view), app.view.active_id()), (tabs, active), "a preview row names no line");
+        app.search_input(SearchInput::ReplaceAll);
+        finish(&mut app, &rx);
+        assert!(app.search_panel.status().contains("3 files applied, 0 skipped"), "{}", app.search_panel.status());
+        assert_eq!(std::fs::read_to_string(folder.join("b.txt")).unwrap(), "one\nDONE\nDONE\n");
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn files_skipped_by_a_replacement_are_listed_with_the_reason() {
+        let files = [("a.txt", "needle\n"), ("b.txt", "needle\n"), ("c.txt", "needle\n")];
+        let (mut app, rx, root, folder) = previewed(&files);
+        std::fs::write(folder.join("b.txt"), "needle changed outside\n").unwrap();
+        app.search_input(SearchInput::ReplaceAll);
+        finish(&mut app, &rx);
+        let status = app.search_panel.status().to_owned();
+        assert!(status.contains("2 files applied, 1 skipped") && !status.contains("b.txt"), "{status}");
+        let rows: Vec<_> = app.search_panel.results().iter().map(|row| row.label.clone()).collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].starts_with("Skipped b.txt: ") && rows[0].contains("changed since preview"), "{rows:?}");
+        // The next search shows results again.
+        app.search_input(SearchInput::ToggleCase);
+        finish(&mut app, &rx);
+        assert!(results(&app).row_count() > 0);
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn a_result_is_opened_at_its_line_after_an_edit_above_it() {
+        let (mut app, rx, root) = worker_host("");
+        let folder = folder_tree(&root);
+        let path = folder.join("a.txt");
+        std::fs::write(&path, "one\nneedle first\nthree\nneedle second\n").unwrap();
+        app.set_search_root(folder);
+        app.dispatch_search("search.findInFiles");
+        folder_query(&mut app, "needle");
+        finish(&mut app, &rx);
+        named(&mut app, NamedKey::F4, false);
+        until(&mut app, &rx, |app| opened(app, &path));
+        let insert = |app: &mut App, at: u64, text: &str| {
+            app.view.editor_mut().unwrap().set_cursors(vec![kwil_view_model::Cursor::caret(at)], 0).unwrap();
+            let args = CommandArgs { text: Some(text.into()), ..Default::default() };
+            app.view.execute("edit.insert", &args, 1).unwrap();
+            app.view.sync_all();
+            until(app, &rx, |app| !app.view.editor().unwrap().has_pending_edit_receipt());
+        };
+        app.search_unfocus();
+        insert(&mut app, 0, "new 1\nnew 2\n");
+        named(&mut app, NamedKey::F4, false);
+        let at = "new 1\nnew 2\none\nneedle first\nthree\n".len() as u64;
+        assert_eq!(app.view.editor().unwrap().primary_cursor().head, at, "the line that says needle second");
+        assert_eq!(app.view.notice(), "");
+        app.view.compare.open = true;
+        let row = row_of(&app, "Line 2: needle first");
+        click_row(&mut app, row);
+        assert!(!app.view.compare.open, "an opened result is not hidden by the comparison");
+        app.search_unfocus();
+        insert(&mut app, at, "no ");
+        named(&mut app, NamedKey::F4, false);
+        assert_eq!(app.view.notice(), LINE_IS_GONE, "a changed line is not passed off as the result");
+        app.view.file_command("file.save").unwrap();
+        until(&mut app, &rx, |app| !app.view.editor().unwrap().document().is_dirty());
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn rows_painted_before_the_final_order_take_no_click() {
+        let (mut app, rx, root) = worker_host("");
+        let folder = folder_tree(&root);
+        std::fs::write(folder.join("a.txt"), "needle\n").unwrap();
+        app.set_search_root(folder);
+        app.dispatch_search("search.findInFiles");
+        folder_query(&mut app, "needle");
+        finish(&mut app, &rx);
+        let rect = paint_folder(&mut app);
+        let painted = app.search_view.fence;
+        assert!(painted.1, "the complete list is in its final order");
+        app.search_view.fence = (painted.0, false);
+        app.pointer = (rect.x, rect.y);
+        let collapsed = |app: &App| results(app).files()[0].collapsed;
+        assert!(app.search_mouse() && !collapsed(&app), "the row may have been another file");
+        app.search_view.fence = painted;
+        app.search_view.epoch = app.search_panel.epoch();
+        assert!(app.search_mouse() && collapsed(&app));
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn the_edit_menu_acts_on_what_has_the_keyboard() {
+        let (mut app, rx) = host("alpha beta alpha");
+        app.start_search();
+        ctrl(&mut app, "f");
+        text(&mut app, "alpha");
+        finish(&mut app, &rx);
+        let selection = |app: &App| app.view.editor().unwrap().primary_cursor().selection();
+        let before = selection(&app);
+        app.run_menu_command(None, "edit.selectAll");
+        assert_eq!(selection(&app), before, "the document is not selected behind the field");
+        text(&mut app, "b");
+        assert_eq!(app.search_panel.text(SearchField::Query).0, "b", "the field was");
+        // A command the field does not know belongs to the text, keyboard included.
+        app.run_menu_command(None, "edit.duplicateLine");
+        assert!(!app.search_focused());
+        assert_eq!(bytes(&app), b"alpha beta alpha\nalpha beta alpha");
+        finish(&mut app, &rx);
+        stop(app);
+    }
+
+    #[test]
+    fn boxes_in_the_results_repaint_when_the_wide_font_arrives() {
+        let (mut app, _rx) = host("");
+        app.search_dirty = false;
+        app.chrome_font_changed();
+        assert!(!app.search_dirty, "nothing to repaint while the panel is closed");
+        app.dispatch_search("search.findInFiles");
+        app.search_dirty = false;
+        app.chrome_font_changed();
+        assert!(app.search_dirty && app.chrome_dirty);
+    }
+
+    #[test]
+    fn find_card_counts_positions_and_leaves_the_status_bar_alone() {
+        let (mut app, rx) = host("needle one\nneedle two\nneedle three\n");
+        app.view.editor_mut().unwrap().set_cursors(vec![kwil_view_model::Cursor::caret(0)], 0).unwrap();
+        app.start_search();
+        ctrl(&mut app, "f");
+        text(&mut app, "needle");
+        finish(&mut app, &rx);
+        let label = |app: &App| app.search_panel.counter(&app.view).label();
+        assert_eq!((label(&app).as_str(), app.view.notice()), ("3 matches", ""));
+        named(&mut app, NamedKey::Enter, false);
+        finish(&mut app, &rx);
+        assert_eq!((label(&app).as_str(), app.view.notice()), ("1 of 3", ""));
+        named(&mut app, NamedKey::Enter, true);
+        finish(&mut app, &rx);
+        assert_eq!(label(&app), "3 of 3");
+        assert!(app.search_panel.match_selected(&app.view), "the row painter frames this match");
+        named(&mut app, NamedKey::Escape, false);
+        // With the card closed, F3 reports in the status bar instead.
+        named(&mut app, NamedKey::F3, false);
+        finish(&mut app, &rx);
+        assert_eq!(app.view.notice(), "1 of 3");
     }
 }

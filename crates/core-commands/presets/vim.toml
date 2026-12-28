@@ -184,3 +184,9 @@ command = "search.findNext"
 [[bindings]]
 keys = "shift+f3"
 command = "search.findPrevious"
+[[bindings]]
+keys = "f4"
+command = "search.nextResult"
+[[bindings]]
+keys = "shift+f4"
+command = "search.previousResult"

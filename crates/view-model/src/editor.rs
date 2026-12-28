@@ -972,6 +972,33 @@ impl Editor {
         self.finish_damage(old_rows, Some(first_row..end))
     }
 
+    /// Apply one undo step and put the cursors at places in the new text,
+    /// without scrolling to where the edit itself would have put them.
+    fn apply_and_place(&mut self, edits: Vec<Edit>, cursors: Vec<Cursor>) -> io::Result<Damage> {
+        if edits.is_empty() {
+            return Ok(Damage::default());
+        }
+        let top = self.top;
+        let old_rows = self.cursor_rows()?;
+        let s = self.document.snapshot();
+        let first = edits.iter().map(|edit| edit.range.start).min().expect("an edit");
+        let last = edits.iter().map(|edit| edit.range.end).max().expect("an edit");
+        let mut rows = text::row(&s, first)?..text::row(&s, last)? + 1;
+        self.end_burst();
+        self.apply(edits, None, false)?;
+        if s.line_count() != self.document.buffer.line_count() {
+            rows.end = u64::MAX;
+        }
+        self.cursors = cursors;
+        self.top = top;
+        self.normalize();
+        if let Some(entry) = self.undo.back_mut().filter(|entry| entry.after.revision == self.document.revision) {
+            entry.after.cursors.clone_from(&self.cursors);
+            entry.after.primary = self.primary;
+        }
+        self.finish_damage(old_rows, Some(rows))
+    }
+
     fn trim_history(&mut self) {
         let (undo, redo) = self.document.buffer.history_depth();
         while self.undo.len() > undo {

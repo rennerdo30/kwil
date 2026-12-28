@@ -234,3 +234,166 @@ fn formatting_defaults_and_missing_configuration_are_clear() {
     assert_eq!(json.document().revision(), revision, "unchanged output must not create an edit");
     assert!(json.apply_formatting(true, Some("json".into())).unwrap_err().to_string().contains("Select the lines"));
 }
+
+/// Lines of a formatted number array: many lines, few different ones.
+fn number_lines(count: usize) -> Vec<String> {
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed as usize % 8
+    };
+    let lines = ["0,", "1,", "{", "}", "},", "\"a\": 0,", "[", "],"];
+    (0..count).map(|_| format!("    {}", lines[next()])).collect()
+}
+fn rebuilt(old: &str, new: &str, parts: &[(Range<usize>, Range<usize>)]) -> String {
+    let (mut text, mut at) = (String::new(), 0);
+    for (left, right) in parts {
+        text += &old[at..left.start];
+        text += &new[right.clone()];
+        at = left.end;
+    }
+    text + &old[at..]
+}
+
+#[test]
+fn long_number_arrays_are_compared_at_once() {
+    let lines = number_lines(130_000);
+    let old = lines.join("\n");
+    let every = |step: usize, change: &dyn Fn(&str) -> String| {
+        let line = |(n, line): (usize, &String)| if n % step == 0 { change(line) } else { line.clone() };
+        lines.iter().enumerate().map(line).collect::<Vec<_>>().join("\n")
+    };
+    let texts = [
+        ("every second indentation", every(2, &|line| format!(" {line}")), 1),
+        ("one indentation in 100", every(100, &|line| format!("  {line}")), 1_300),
+        ("one indentation in 40", every(40, &|line| format!("  {line}")), 1),
+        ("every indentation", every(1, &|line| line.trim_start().to_owned()), 1),
+        ("other numbers", every(2, &|line| format!("{line}5,")), 1),
+        ("two far places", every(129_000, &|line| format!("{line} 5,")), 1),
+    ];
+    for (name, new, parts) in texts {
+        let start = std::time::Instant::now();
+        let found = changed_lines(old.as_bytes(), new.as_bytes());
+        // Seconds even on a slow machine; an unbounded comparison takes far longer.
+        assert!(start.elapsed() < Duration::from_secs(3), "{name}: {:?}", start.elapsed());
+        assert_eq!(found.len(), parts, "{name}");
+        assert_eq!(rebuilt(&old, &new, &found), new, "{name}");
+    }
+}
+
+/// Put `<` and `>` around the selection, or `|` at the caret.
+fn shown(editor: &Editor) -> String {
+    let mut text = String::from_utf8(bytes(editor)).unwrap();
+    let cursor = editor.primary_cursor();
+    if cursor.is_caret() {
+        text.insert(cursor.head as usize, '|');
+    } else {
+        text.insert(cursor.selection().end as usize, '>');
+        text.insert(cursor.selection().start as usize, '<');
+    }
+    text
+}
+
+#[test]
+fn the_caret_and_the_selection_stay_where_they_were() {
+    for ending in ["\n", "\r\n", "\r"] {
+        for (before, after) in [
+            // On changed lines: at the same text, or as far into the indentation.
+            ("{\n  \"a|\": 1,\n    \"b\": 2\n}\n", "{\n    \"a|\": 1,\n    \"b\": 2\n}\n"),
+            ("{\n  |\"a\": 1,\n    \"b\": 2\n}\n", "{\n  |  \"a\": 1,\n    \"b\": 2\n}\n"),
+            ("{\n|  \"a\": 1,\n    \"b\": 2\n}\n", "{\n|    \"a\": 1,\n    \"b\": 2\n}\n"),
+            ("{\n        | \"a\": 1,\n    \"b\": 2\n}\n", "{\n    |\"a\": 1,\n    \"b\": 2\n}\n"),
+            ("{\n  \"a\": 1,|\n    \"b\": 2\n}\n", "{\n    \"a\": 1,|\n    \"b\": 2\n}\n"),
+            ("{\"a\":1,\"b|\":2}\n", "{\n    \"a\": 1,\n    \"b|\": 2\n}\n"),
+            ("{\n    \"a\":\n  7|\n}\n", "{\n    \"a\": 7|\n}\n"),
+            ("{\n\"a\": 1,\n|\n\n    \"b\": 2\n}\n", "{\n    \"a\": 1,\n|    \"b\": 2\n}\n"),
+            // Below a changed line, and on the last, empty line.
+            ("{\n  \"a\": 1,\n |   \"b\": 2\n}\n", "{\n    \"a\": 1,\n |   \"b\": 2\n}\n"),
+            ("{\n  \"a\": 1\n}\n|", "{\n    \"a\": 1\n}\n|"),
+            // Selections on an untouched line, a changed line, and across both.
+            ("{\n  \"a\": 1,\n    \"<b>\": 2\n}\n", "{\n    \"a\": 1,\n    \"<b>\": 2\n}\n"),
+            ("{\n  <\"a\">: 1,\n    \"b\": 2\n}\n", "{\n  <  \"a\">: 1,\n    \"b\": 2\n}\n"),
+            ("{\n  \"<a\": 1,\n    \"b\"> : 2\n}\n", "{\n    \"<a\": 1,\n    \"b\">: 2\n}\n"),
+        ] {
+            let (before, after) = (before.replace('\n', ending), after.replace('\n', ending));
+            let place = |mark: char| before.find(mark).map(|at| at as u64);
+            let cursor = match (place('|'), place('<'), place('>')) {
+                (Some(at), ..) => Cursor::caret(at),
+                (_, Some(start), Some(end)) => Cursor { anchor: end - 1, head: start, desired_column: None },
+                _ => unreachable!(),
+            };
+            let mut editor = editor(&before.replace(['|', '<', '>'], ""));
+            editor.set_cursors(vec![cursor.clone()], 0).unwrap();
+            editor.apply_formatting(false, Some("json".into())).unwrap();
+            assert_eq!(shown(&editor), after, "from {before:?}");
+            let placed = editor.cursors().to_vec();
+            assert!(cursor.is_caret() || placed[0].head < placed[0].anchor, "the caret end of a selection stays");
+            editor.execute("edit.undo", &CommandArgs::default(), 1).unwrap();
+            assert_eq!(editor.cursors(), [cursor]);
+            editor.execute("edit.redo", &CommandArgs::default(), 1).unwrap();
+            assert_eq!(editor.cursors(), placed, "redo puts them there again");
+        }
+    }
+}
+
+#[test]
+fn every_caret_stays_on_its_line_when_a_formatter_changes_characters() {
+    let old = "let a = 'x'\nlet b = f(a,\n  b)\nlet c = 1;;\n\nlet d = 'y'\n";
+    let new = "let a = \"x\";\nlet b = f(\n  a,\n  b,\n);\nlet c = 1;\n\nlet d = \"y\";\n";
+    let parts = changed_lines(old.as_bytes(), new.as_bytes());
+    let place = |text: &str, wanted: &str| text.find(wanted).unwrap() + wanted.len();
+    let names = ["let a", "x", "let b", "f(", "let c", "= 1", "\n\n", "let d", "y"];
+    let places: Vec<_> = names.iter().map(|name| place(old, name)).collect();
+    let wanted: Vec<_> = names.iter().map(|name| place(new, name)).collect();
+    assert_eq!(follow(old.as_bytes(), new.as_bytes(), &parts, &places), wanted);
+}
+
+#[test]
+fn random_texts_are_rebuilt_from_their_changed_lines() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+    let mut next = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    let mut several = 0;
+    for case in 0..3_000 {
+        let ends = ["\n", "\r\n", "\r", "\n\n", "\r\r\n"];
+        let end = next(3);
+        let mut text = |only_blanks: bool| {
+            let (mut old, mut new) = (String::new(), String::new());
+            for _ in 0..next(12) {
+                let line = ["", "a", "b", "é", "}", "a b", "日本"][next(7)];
+                let ending = if next(4) == 0 { ends[next(5)] } else { ends[end] };
+                old += &format!("{}{line}{ending}", ["", " ", "\t"][next(3)]);
+                new += &match next(if only_blanks { 4 } else { 7 }) {
+                    0 => format!("  {line}{ending}"),
+                    1 => format!("{line}{ending}{ending}"),
+                    2 => line.to_owned(),
+                    3 | 4 => format!("{line}{ending}"),
+                    5 => format!("{line};{ending}"),
+                    _ => String::new(),
+                };
+            }
+            (old, new)
+        };
+        let (old, new) = text(case % 2 == 0);
+        let parts = changed_lines(old.as_bytes(), new.as_bytes());
+        several += usize::from(parts.len() > 1);
+        assert_eq!(rebuilt(&old, &new, &parts), new, "{old:?}");
+        let places: Vec<_> = (0..=old.len()).filter(|at| old.is_char_boundary(*at)).collect();
+        let moved = follow(old.as_bytes(), new.as_bytes(), &parts, &places);
+        assert!(moved.is_sorted(), "{old:?} to {new:?}: {moved:?}");
+        for (from, to) in places.into_iter().zip(moved) {
+            assert!(new.is_char_boundary(to), "{old:?} to {new:?}: {from} to {to}");
+            let content = |text: &str| text.chars().filter(|c| !c.is_ascii_whitespace()).collect::<String>();
+            if case % 2 == 0 {
+                assert_eq!(content(&old[..from]), content(&new[..to]), "{old:?} to {new:?}: {from} to {to}");
+            }
+        }
+    }
+    assert!(several > 500, "{several}");
+}

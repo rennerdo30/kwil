@@ -304,20 +304,18 @@ impl SearchHost {
             }
             return;
         }
-        if let SearchAction::OpenFile { path, line_number, .. } = action {
+        if let SearchAction::OpenFile { path, line_number, found, .. } = action {
             // Search ranges address ORIGINAL bytes (UTF-16 included). The
             // document worker's CLI navigation resolves decoded logical lines.
             if !path.is_absolute() || line_number == 0 {
                 self.notice(view, "Folder result has an invalid native path or line".into());
                 return;
             }
-            let request = kwil_core_workspace::instance::OpenFiles {
-                files: vec![kwil_core_workspace::instance::OpenFile { path, line: Some(line_number), column: Some(1) }],
-                wait: None,
-            };
             self.origin = None;
-            if let Err(error) = view.open_files(request) {
-                self.notice(view, format!("Folder result could not open: {error}"));
+            match view.open_search_result(path, line_number, found.as_ref()) {
+                Ok(true) => {}
+                Ok(false) => self.notice(view, "This line has changed since the search".into()),
+                Err(error) => self.notice(view, format!("Folder result could not open: {error}")),
             }
             self.panel.enter_context(keys);
             return;
@@ -1446,7 +1444,7 @@ mod tests {
         h.settle();
         assert_eq!(std::fs::read(&path).unwrap(), b"externally changed");
         assert!(h.host.panel.status().contains("1 skipped"));
-        assert!(h.host.panel.status().contains("changed.txt"));
+        assert!(h.host.panel.results()[0].label.contains("changed.txt"), "listed with the reason");
         std::fs::write(&path, b"needle needle").unwrap();
         h.press(KeyCode::Enter, KeyModifiers::CONTROL);
         h.settle();
@@ -1542,7 +1540,7 @@ mod tests {
         assert_eq!(std::fs::read(&a).unwrap(), b"changed\n");
         assert_eq!(std::fs::read(&b).unwrap(), b"new contents\n");
         assert!(h.host.panel.status().contains("1 skipped"));
-        assert!(h.host.panel.status().contains("b.txt"));
+        assert!(h.host.panel.results()[0].label.starts_with("Skipped b.txt: "), "listed with the reason");
         for name in ["a.txt", "b.txt", "c.txt"] {
             std::fs::write(tree.join(name), b"needle\n").unwrap();
         }

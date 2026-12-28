@@ -107,7 +107,12 @@ pub struct FileSearchSummary {
     pub errors: u64,
     pub cancelled: bool,
     pub workers: usize,
+    /// Files of the first `ORDERED_RESULTS` results sorted by path, as indexes
+    /// into the order in which they first appeared. Only the worker fills it.
+    pub order: Vec<u32>,
 }
+/// Results whose files the worker sorts, so that a list never does it itself.
+pub const ORDERED_RESULTS: usize = 10_000;
 
 /// Run on a frontend-owned worker, consuming a bounded sync_channel. Results
 /// preserve order within each file; different files may interleave. Dropping
@@ -207,6 +212,7 @@ pub fn find_in_files(
         })
     });
     Ok(FileSearchSummary {
+        order: Vec::new(),
         files: files.load(Ordering::Relaxed),
         matching_lines: hits.load(Ordering::Relaxed),
         errors: errors.load(Ordering::Relaxed),
