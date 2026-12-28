@@ -791,6 +791,14 @@ impl Buffer {
         self.typing = None;
     }
 
+    /// Whether `undo` would change the text; an open batch counts.
+    pub fn can_undo(&self) -> bool {
+        self.transaction.is_some() || self.history.can_undo()
+    }
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
     /// Undo commits any pending batch first.
     pub fn undo(&mut self) -> bool {
         // Finishing a compound plus undo is ONE preflighted authority operation.

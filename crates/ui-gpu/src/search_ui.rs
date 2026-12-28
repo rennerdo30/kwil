@@ -518,7 +518,8 @@ impl App {
                 self.search_view.sync_query(session, &self.search_panel);
             }
         }
-        if outcome.damage.status {
+        // A closed panel has nothing to say; settings changes reach it too.
+        if outcome.damage.status && (self.search_panel.is_open() || outcome.damage.restore_editor) {
             self.view.set_notice(if outcome.damage.restore_editor {
                 String::new()
             } else {
@@ -547,7 +548,15 @@ impl App {
         if self.search_panel.mode() == SearchMode::Files && outcome.damage.panel {
             self.search_view.capture_results(session, &self.search_panel);
         }
+        // Find Next and Replace Next also run with a closed panel, which shows
+        // no error of its own.
+        let failed = !self.search_panel.is_open()
+            && outcome.damage.status
+            && matches!(self.search_panel.message(), Some((_, true)));
         self.search_outcome(outcome);
+        if failed {
+            self.search_notice(self.search_panel.status().to_owned());
+        }
     }
     fn search_action(&mut self, action: kwil_view_model::search_session::SearchAction) {
         use kwil_view_model::search_session::{SearchAction, SelectionMode};
@@ -1074,6 +1083,7 @@ pub(crate) mod host_dispatch_tests {
                 settings_panel: None,
                 settings_epoch: 0,
                 settings_file_pending: false,
+                settings_toggle_pending: false,
                 view,
                 frontend_document,
                 frontend_epoch,
@@ -2085,6 +2095,22 @@ pub(crate) mod host_dispatch_tests {
             finish(&mut app, &rx);
             assert_eq!((app.search_panel.counter(&app.view).label().as_str(), app.view.notice()), (label, label));
         }
+    }
+
+    #[test]
+    fn a_replacement_refused_with_a_closed_panel_reaches_the_status_bar() {
+        let (mut app, rx) = host(&format!("ax\n{}\nax", "a".repeat(70_000)));
+        app.settings.search.regex = true;
+        app.start_search();
+        app.dispatch_search("search.replace");
+        text(&mut app, "a.*x");
+        finish(&mut app, &rx);
+        app.search_input(SearchInput::Cancel);
+        app.dispatch_search("search.findNext");
+        finish(&mut app, &rx);
+        app.dispatch_search("search.replaceNext");
+        finish(&mut app, &rx);
+        assert!(app.view.notice().starts_with("Nothing was replaced"), "{}", app.view.notice());
     }
 
     #[test]

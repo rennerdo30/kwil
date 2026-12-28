@@ -345,76 +345,71 @@ pub(super) struct Segment {
     pub warn: bool,
 }
 
-/// Display-case name for a syntax language identifier shown in the status bar.
-pub(super) fn display_language_label(id: &str) -> String {
-    match id {
-        "rust" => "Rust".into(),
-        "python" => "Python".into(),
-        "javascript" => "JavaScript".into(),
-        "typescript" => "TypeScript".into(),
-        "tsx" => "TSX".into(),
-        "c" => "C".into(),
-        "cpp" => "C++".into(),
-        "c-sharp" => "C#".into(),
-        "css" => "CSS".into(),
-        "html" => "HTML".into(),
-        "xml" => "XML".into(),
-        "json" => "JSON".into(),
-        "toml" => "TOML".into(),
-        "yaml" => "YAML".into(),
-        "sql" => "SQL".into(),
-        "ini" => "INI".into(),
-        "php" => "PHP".into(),
-        "bash" => "Bash".into(),
-        "powershell" => "PowerShell".into(),
-        "markdown" => "Markdown".into(),
-        "dockerfile" => "Dockerfile".into(),
-        "make" => "Makefile".into(),
-        "plaintext" => "Plain Text".into(),
-        "generic" => "Generic".into(),
-        "log" => "Log".into(),
-        "go" => "Go".into(),
-        "java" => "Java".into(),
-        "kotlin" => "Kotlin".into(),
-        "lua" => "Lua".into(),
-        "ruby" => "Ruby".into(),
-        "swift" => "Swift".into(),
-        "diff" => "Diff".into(),
-        "batch" => "Batch".into(),
-        "haskell" => "Haskell".into(),
-        "scala" => "Scala".into(),
-        other => {
-            let mut chars = other.chars();
-            match chars.next() {
-                Some(first) => first.to_uppercase().chain(chars).collect(),
-                None => String::new(),
-            }
+pub(super) fn language_segment(status: kwil_view_model::language_selection::LanguageStatus) -> Segment {
+    Segment { text: status.display_name().into(), command: Some("file.setType"), warn: false }
+}
+
+/// Caret position and how much is selected: "Ln 6, Col 15 (5 selected)".
+fn position_text(editor: Option<&kwil_view_model::Editor>, (line, column): (u64, Option<u64>)) -> String {
+    let line = line.saturating_add(1);
+    let mut text = match column {
+        Some(column) => format!("Ln {line}, Col {}", column.saturating_add(1)),
+        None => format!("Ln {line}"),
+    };
+    let Some(editor) = editor else { return text };
+    let cursors = editor.cursors().len();
+    if cursors > 1 {
+        text = format!("{cursors} cursors");
+    }
+    match editor.selection_size() {
+        None => text,
+        Some(kwil_view_model::SelectionSize::Characters(n)) => {
+            format!("{text} ({} selected)", compare_ui::grouped(n as usize))
+        }
+        Some(kwil_view_model::SelectionSize::Bytes(n)) => {
+            format!("{text} ({} selected)", kwil_core_commands::byte_size::approximate_size(n))
         }
     }
 }
 
-pub(super) fn language_segment(status: kwil_view_model::language_selection::LanguageStatus) -> Segment {
-    Segment { text: display_language_label(status.label()), command: Some("file.setType"), warn: false }
-}
-
-pub(super) fn line_ending_segment(view: &Workspace) -> Option<Segment> {
-    view.editor().map(|editor| Segment {
-        text: editor.document().line_ending.label().into(),
-        command: Some("file.setLineEnding"),
-        warn: false,
-    })
+/// What the Tab key inserts, how the file is stored, and its line endings.
+fn format_segments(view: &Workspace) -> Vec<Segment> {
+    let Some(editor) = view.editor() else { return Vec::new() };
+    let segment = |text: String, command| Segment { text, command: Some(command), warn: false };
+    let indent = &editor.settings.editor;
+    let unit = if indent.insert_spaces { "Spaces" } else { "Tabs" };
+    let document = editor.document();
+    let encoding = document.encoding.encoding().name();
+    vec![
+        segment(format!("{unit}: {}", indent.tab_size), "view.settings"),
+        segment(if document.bom { format!("{encoding} BOM") } else { encoding.into() }, "file.setEncoding"),
+        segment(document.line_ending.label().into(), "file.setLineEnding"),
+    ]
 }
 
 /// Left notice plus right-aligned fields, left to right. Every field comes
 /// from a typed accessor; file paths never pass through this text.
 pub(super) fn status(view: &Workspace, zoom: u32) -> (String, Vec<Segment>) {
+    // Columns far into a very long line are not counted while drawing; the
+    // line number is still known.
+    let line_only = || view.editor().and_then(|editor| editor.byte_position(editor.primary_cursor().head).ok());
+    let position = view
+        .status_position()
+        .map(|(line, column)| (line, Some(column)))
+        .or_else(|| line_only().map(|(line, _)| (line, None)));
+    status_at(view, zoom, position)
+}
+
+/// `status` with the caret's zero-based line and, when it is known, column
+/// supplied by the caller: a wrapped view knows them from its own page.
+pub(super) fn status_at(view: &Workspace, zoom: u32, position: Option<(u64, Option<u64>)>) -> (String, Vec<Segment>) {
     let segment = |text: String, command, warn| Segment { text, command, warn };
     let mut segments = Vec::new();
     if let Some(recovery) = view.recovery_notice() {
         segments.push(segment(recovery.to_owned(), None, true));
     }
     if let Some(badge) = view.editor().and_then(|editor| editor.document().compression.badge()) {
-        segments.push(segment(format!("{badge} · decoded text"), None, false));
+        segments.push(segment(badge.into(), None, false));
     }
     if zoom != 100 {
         segments.push(segment(format!("Zoom {zoom}%"), Some("view.zoomReset"), false));
@@ -423,14 +418,15 @@ pub(super) fn status(view: &Workspace, zoom: u32) -> (String, Vec<Segment>) {
         segments.push(segment(format!("Indexing {percent}%"), None, false));
     } else if let Some(lines) = view.line_count() {
         let unit = if lines == 1 { "line" } else { "lines" };
-        segments.push(segment(format!("{lines} {unit}"), None, false));
+        segments.push(segment(format!("{} {unit}", compare_ui::grouped(lines as usize)), None, false));
     }
-    if let Some((row, column)) = view.status_position() {
-        let text = format!("Ln {}, Col {}", row.saturating_add(1), column.saturating_add(1));
-        segments.push(segment(text, Some("navigation.goToLine"), false));
+    if let Some(position) = position {
+        segments.push(segment(position_text(view.editor(), position), Some("navigation.goToLine"), false));
     }
-    segments.extend(line_ending_segment(view));
-    (view.notice().to_owned(), segments)
+    segments.extend(format_segments(view));
+    // The prompt card already shows what is being typed; errors still show here.
+    let notice = if view.notice_echoes_prompt() { String::new() } else { view.notice().to_owned() };
+    (notice, segments)
 }
 
 /// Window title: name, folder and dirty marker; the full path lives here
@@ -512,7 +508,7 @@ pub(super) fn draw_status(
     let div_color = mix(bg, border, 0x90);
     let mut right = area.x + area.width.saturating_sub(m.md / 2);
     for (drawn, (index, segment)) in segments.iter().enumerate().rev().enumerate() {
-        let dropdown = matches!(segment.command, Some("file.setType" | "file.setLineEnding"));
+        let dropdown = matches!(segment.command, Some("file.setType" | "file.setLineEnding" | "file.setEncoding"));
         let arrow = if dropdown { m.dip(tok::LG) } else { 0 };
         let width = font.width(&segment.text) + 2 * field_pad + arrow;
         let sep_extra = if drawn > 0 { m.line } else { 0 };
@@ -691,9 +687,64 @@ mod tests {
             let (notice, segments) = status(&workspace, 100);
             assert_eq!(notice, text, "the whole notice stays a notice");
             let fields: Vec<&str> = segments.iter().map(|s| s.text.as_str()).collect();
-            assert_eq!(fields, ["1 line", "Ln 1, Col 2", "LF"], "fields reflect the document only");
+            assert_eq!(
+                fields,
+                ["1 line", "Ln 1, Col 2", "Spaces: 4", "UTF-8", "LF"],
+                "fields reflect the document only"
+            );
             assert!(segments.iter().all(|s| !s.warn), "no forged recovery warning");
         }
+    }
+
+    #[test]
+    fn an_open_prompt_hides_its_echo_but_never_its_errors() {
+        let mut workspace = workspace(1);
+        workspace.file_command("file.openFolder").unwrap();
+        assert!(!workspace.notice().is_empty() && status(&workspace, 100).0.is_empty(), "the card shows the prompt");
+        workspace.file_prompt_mut().unwrap().text = "relative/path".into();
+        let error = workspace.submit_file_prompt().unwrap_err().to_string();
+        workspace.set_notice(error.clone());
+        assert!(workspace.file_prompt().is_some(), "the prompt stays open for a correction");
+        assert_eq!(status(&workspace, 100).0, error);
+    }
+
+    #[test]
+    fn far_into_a_long_line_of_a_file_the_line_is_right_and_the_column_left_out() {
+        let path = std::env::temp_dir().join(format!("kwil-status-long-line-{}.txt", std::process::id()));
+        std::fs::write(&path, format!("short\n{}\n", "x".repeat(200 << 10))).unwrap();
+        let file = kwil_core_workspace::open_for_editing(&path).unwrap();
+        file.build_index(1).unwrap();
+        let mut workspace = Workspace::new(View::new(Some((path.clone(), file)))).unwrap();
+        let caret = kwil_view_model::Cursor::caret(150 << 10);
+        workspace.editor_mut().unwrap().set_cursors(vec![caret], 0).unwrap();
+        let (_, segments) = status(&workspace, 100);
+        let position = segments.iter().find(|s| s.command == Some("navigation.goToLine")).unwrap();
+        assert_eq!(position.text, "Ln 2");
+        drop(workspace);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn position_field_counts_selected_text_and_cursors() {
+        let mut workspace = workspace(1);
+        let text = "Grüße\r\n日本語\r\nend";
+        workspace.execute("edit.insert", &CommandArgs { text: Some(text.into()), ..Default::default() }, 1).unwrap();
+        let field = |workspace: &Workspace| {
+            let (_, segments) = status(workspace, 100);
+            segments.into_iter().find(|s| s.command == Some("navigation.goToLine")).unwrap().text
+        };
+        let cursor = |anchor, head| kwil_view_model::Cursor { anchor, head, desired_column: None };
+        let first_line = "Grüße\r\n".len() as u64;
+        workspace.editor_mut().unwrap().set_cursors(vec![cursor(0, first_line)], 0).unwrap();
+        assert_eq!(field(&workspace), "Ln 2, Col 1 (6 selected)", "characters, with a line break as one");
+        workspace.editor_mut().unwrap().set_cursors(vec![cursor(0, 1), cursor(first_line, first_line + 3)], 0).unwrap();
+        assert_eq!(field(&workspace), "2 cursors (2 selected)");
+        let big = "x".repeat(2 << 20);
+        workspace.execute("edit.selectAll", &CommandArgs::default(), 1).unwrap();
+        workspace.execute("edit.insert", &CommandArgs { text: Some(big), ..Default::default() }, 1).unwrap();
+        workspace.execute("edit.selectAll", &CommandArgs::default(), 1).unwrap();
+        assert_eq!(field(&workspace), "Ln 1 (2 MB selected)", "neither the far column nor the characters are counted");
+        assert_eq!(position_text(None, (6, None)), "Ln 7", "an unknown column is left out, not invented");
     }
 
     #[test]
@@ -721,18 +772,5 @@ mod tests {
         let top_inset = slot.close.y - slot.area.y;
         assert_eq!(right_inset, close_inset(&m, slot.area.height));
         assert_eq!(top_inset, (slot.area.height - slot.close.height) / 2);
-    }
-
-    #[test]
-    fn display_language_labels_are_properly_cased() {
-        assert_eq!(display_language_label("rust"), "Rust");
-        assert_eq!(display_language_label("javascript"), "JavaScript");
-        assert_eq!(display_language_label("typescript"), "TypeScript");
-        assert_eq!(display_language_label("c-sharp"), "C#");
-        assert_eq!(display_language_label("cpp"), "C++");
-        assert_eq!(display_language_label("json"), "JSON");
-        assert_eq!(display_language_label("plaintext"), "Plain Text");
-        assert_eq!(display_language_label("Automatic"), "Automatic");
-        assert_eq!(display_language_label("elixir"), "Elixir");
     }
 }

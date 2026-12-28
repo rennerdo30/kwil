@@ -121,6 +121,8 @@ pub(crate) enum Step {
     RemoteOn,
     RemoteOff,
     MenuOpen,
+    MenuShow(usize),
+    ViewToggled(bool),
     MenuClose,
     ZoomIn,
     InputOwnership,
@@ -651,6 +653,40 @@ pub(crate) fn start(proxy: super::HostProxy) {
             (4000, Step::FormatSaved),
             (2000, Step::End),
         ];
+        let menus = [
+            (1800, Step::DismissSetup),
+            (200, Step::Idle),
+            (100, Step::Command("edit.selectWord")),
+            (150, Step::MenuShow(0)),
+            (200, Step::UsabilityCapture("menu-file.bmp")),
+            (150, Step::MenuShow(1)),
+            (200, Step::UsabilityCapture("menu-edit.bmp")),
+            (150, Step::MenuShow(2)),
+            (200, Step::UsabilityCapture("menu-search.bmp")),
+            (150, Step::MenuShow(3)),
+            (200, Step::UsabilityCapture("menu-view.bmp")),
+            (150, Step::MenuShow(4)),
+            (200, Step::UsabilityCapture("menu-format.bmp")),
+            (150, Step::MenuShow(5)),
+            (200, Step::UsabilityCapture("menu-tools.bmp")),
+            (150, Step::MenuShow(6)),
+            (200, Step::UsabilityCapture("menu-help.bmp")),
+            (100, Step::MenuClose),
+            (100, Step::ViewToggled(false)),
+            (100, Step::Command("view.toggleWordWrap")),
+            (700, Step::Command("view.toggleWhitespace")),
+            (700, Step::ViewToggled(true)),
+            (150, Step::MenuShow(3)),
+            (200, Step::UsabilityCapture("menu-view-on.bmp")),
+            (100, Step::MenuClose),
+            (100, Step::Command("view.toggleWordWrap")),
+            (700, Step::Command("view.toggleWhitespace")),
+            (700, Step::ViewToggled(false)),
+            (100, Step::ContextProbe),
+            (300, Step::UsabilityCapture("context-menu.bmp")),
+            (100, Step::ContextClose),
+            (100, Step::End),
+        ];
         let tab_menu = [
             (1800, Step::DismissSetup),
             (300, Step::TabContextProbe),
@@ -752,6 +788,8 @@ pub(crate) fn start(proxy: super::HostProxy) {
             folder_replace.as_slice()
         } else if std::env::var_os("KWIL_TAB_MENU_PROBE").is_some() {
             tab_menu.as_slice()
+        } else if std::env::var_os("KWIL_MENUS_PROBE").is_some() {
+            menus.as_slice()
         } else if std::env::var_os("KWIL_POLISH_PROBE").is_some() {
             polish.as_slice()
         } else if std::env::var_os("KWIL_FORMAT_PROBE").is_some() {
@@ -2216,6 +2254,15 @@ fn step_inner(app: &mut App, el: &ActiveEventLoop, step: Step) {
             let available = app.menu_available();
             app.menu_set(super::menu::State::open(0, &|id| super::menu::enabled(&available, id)), true);
         }
+        Step::MenuShow(menu) => {
+            let available = app.menu_available();
+            app.menu_set(super::menu::State::open(menu, &|id| super::menu::enabled(&available, id)), true);
+        }
+        Step::ViewToggled(on) => {
+            assert_eq!(app.settings.editor.word_wrap, on, "Word Wrap reaches the renderer's settings");
+            assert_eq!(app.settings.editor.show_whitespace, on, "Show Whitespace reaches the renderer's settings");
+            assert_eq!(app.wrap_owns_text(), on, "the text is wrapped exactly when the menu says so");
+        }
         Step::InputOwnershipMenu => input_ownership_menu(app, el, dir.as_deref()),
         Step::InputOwnership => {
             let result =
@@ -2723,7 +2770,8 @@ fn input_ownership_menu(app: &mut App, el: &ActiveEventLoop, dir: Option<&Path>)
     let before = app.view.editor().map(|editor| (editor.document().revision(), editor.cursors().to_vec()));
     // Find is now enabled: the menu must retain click ownership through cancelled preedit.
     assert!(super::menu::enabled(&app.menu_available(), "search.find"));
-    app.menu_set(super::menu::State::Open { menu: 4, item: None, keyboard: false }, true);
+    let search = super::menu::title_for('s').expect("Search menu");
+    app.menu_set(super::menu::State::Open { menu: search, item: None, keyboard: false }, true);
     assert!(app.render());
     let row = app.menu.dropdown.as_ref().unwrap().rows[0].1;
     app.window_event(el, window, WindowEvent::Ime(Ime::Preedit("日本語".into(), None)));

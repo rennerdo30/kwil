@@ -50,7 +50,7 @@ impl Category {
             Self::Files => "Files and file types",
             Self::Search => "Search",
             Self::Updates => "Updates",
-            Self::Remote => "Remote mode",
+            Self::Remote => "Remote desktop",
             Self::Advanced => "Advanced",
         }
     }
@@ -128,9 +128,9 @@ macro_rules! spec {
 pub const SCHEMA: &[SettingSpec] = &[
     spec!(
         "tabs.layout",
-        "Tabs layout",
+        "Tab position",
         Appearance,
-        "Arrange visible file tabs horizontally at the top or vertically on the left.",
+        "Show file tabs at the top (horizontal) or in a list on the left (vertical).",
         SettingKind::Choice(&["horizontal", "vertical"]),
         |s| SettingValue::Text(
             match s.tabs.layout {
@@ -142,17 +142,17 @@ pub const SCHEMA: &[SettingSpec] = &[
     ),
     spec!(
         "bindings",
-        "Custom bindings",
+        "Your own shortcuts",
         Keymap,
-        "Capture keys to rebind commands. Conflicts include active exact and prefix shortcuts; former keys receive explicit unbinds.",
+        "Change the keys of any command. Kwil warns when a shortcut is already in use.",
         SettingKind::Bindings,
         |s| SettingValue::Bindings(s.bindings.clone())
     ),
     spec!(
         "file_types",
-        "Extension mappings",
+        "Languages by file name",
         Files,
-        "Map an extension or glob to a language. Defaults use automatic detection. OS registration accepts extensions only.",
+        "Choose the language for an extension or a pattern such as *.conf. Other files are detected automatically.",
         SettingKind::StringMap,
         |_| SettingValue::StringMap(BTreeMap::new())
     ),
@@ -160,15 +160,15 @@ pub const SCHEMA: &[SettingSpec] = &[
         "formatters",
         "External formatters",
         Advanced,
-        "Per-language executable, argument list and positive timeout in milliseconds. Add an executable first; edit fields individually.",
+        "Use your own program to format a language: its path, arguments and time limit in milliseconds.",
         SettingKind::Formatters,
         |s| SettingValue::Formatters(s.formatters.clone())
     ),
     spec!(
         "keymap.preset",
-        "Preset",
+        "Keyboard shortcuts",
         Keymap,
-        "Choose VS Code, Notepad++ or Vim shortcuts. Custom bindings remain in effect.",
+        "Use the shortcuts of VS Code, Notepad++ or Vim. Your own shortcuts stay as they are.",
         SettingKind::Choice(&["vscode", "notepad++", "vim"]),
         |s| SettingValue::Text(
             match s.keymap {
@@ -179,40 +179,65 @@ pub const SCHEMA: &[SettingSpec] = &[
             .into()
         )
     ),
-    spec!("editor.word_wrap", "Word wrap", Editor, "Wrap long lines to the viewport.", SettingKind::Bool, |s| {
-        SettingValue::Bool(s.editor.word_wrap)
-    }),
-    spec!("editor.tab_size", "Tab size", Editor, "Indent width in columns (1 to 255).", SettingKind::Integer, |s| {
+    spec!(
+        "editor.word_wrap",
+        "Word wrap",
+        Editor,
+        "Continue long lines on the next row instead of scrolling sideways.",
+        SettingKind::Bool,
+        |s| { SettingValue::Bool(s.editor.word_wrap) }
+    ),
+    spec!("editor.tab_size", "Tab size", Editor, "Indent width in characters (1 to 255).", SettingKind::Integer, |s| {
         SettingValue::Integer(s.editor.tab_size.into())
     }),
-    spec!("editor.insert_spaces", "Insert spaces", Editor, "Use spaces when indenting.", SettingKind::Bool, |s| {
-        SettingValue::Bool(s.editor.insert_spaces)
-    }),
-    spec!("editor.auto_indent", "Auto indent", Editor, "Continue indentation on a new line.", SettingKind::Bool, |s| {
-        SettingValue::Bool(s.editor.auto_indent)
-    }),
-    spec!("editor.show_whitespace", "Whitespace", Editor, "Show spaces and tabs.", SettingKind::Bool, |s| {
-        SettingValue::Bool(s.editor.show_whitespace)
-    }),
+    spec!(
+        "editor.insert_spaces",
+        "Indent with spaces",
+        Editor,
+        "The Tab key inserts spaces instead of a tab character.",
+        SettingKind::Bool,
+        |s| { SettingValue::Bool(s.editor.insert_spaces) }
+    ),
+    spec!(
+        "editor.auto_indent",
+        "Auto indent",
+        Editor,
+        "A new line starts at the same indent as the line above.",
+        SettingKind::Bool,
+        |s| { SettingValue::Bool(s.editor.auto_indent) }
+    ),
+    spec!(
+        "editor.show_whitespace",
+        "Show whitespace",
+        Editor,
+        "Mark spaces and tabs in the text.",
+        SettingKind::Bool,
+        |s| { SettingValue::Bool(s.editor.show_whitespace) }
+    ),
     spec!(
         "editor.trim_trailing_whitespace_on_save",
-        "Trim on save",
+        "Trim spaces on save",
         Editor,
-        "Remove trailing whitespace when saving.",
+        "Remove spaces and tabs at the end of lines when saving.",
         SettingKind::Bool,
         |s| SettingValue::Bool(s.editor.trim_trailing_whitespace_on_save)
     ),
-    spec!("font.family", "Font family", Appearance, "Nonempty font family name.", SettingKind::Text, |s| {
-        SettingValue::Text(s.font.family.clone())
-    }),
-    spec!("font.size", "Font size", Appearance, "Font size from 6 to 96 points.", SettingKind::Float, |s| {
+    spec!(
+        "font.family",
+        "Font family",
+        Appearance,
+        "An installed font with fixed-width characters, for example Cascadia Mono. monospace picks one for you.",
+        SettingKind::Text,
+        |s| { SettingValue::Text(s.font.family.clone()) }
+    ),
+    spec!("font.size", "Font size", Appearance, "Size of the text, from 6 to 96.", SettingKind::Float, |s| {
         SettingValue::Float(s.font.size.into())
     }),
     spec!(
         "font.line_height",
         "Line height",
         Appearance,
-        "GUI line height from 1 to 3 times the font size. Applies live.",
+        "Space per line, from 1 to 3 times the font size.",
         SettingKind::Float,
         |s| SettingValue::Float(s.font.line_height.into())
     ),
@@ -220,7 +245,7 @@ pub const SCHEMA: &[SettingSpec] = &[
         "font.ligatures",
         "Ligatures",
         Appearance,
-        "Enable GUI font ligatures. Terminal typography belongs to the terminal.",
+        "Join characters such as -> and != into one sign when the font supports it.",
         SettingKind::Bool,
         |s| { SettingValue::Bool(s.font.ligatures) }
     ),
@@ -228,7 +253,7 @@ pub const SCHEMA: &[SettingSpec] = &[
         "theme.name",
         "Theme",
         Appearance,
-        "Choose the appearance of the editor and desktop windows.",
+        "Colours of the window and the text.",
         SettingKind::Choice(&["dark", "light"]),
         |s| SettingValue::Text(s.theme.name.clone())
     ),
@@ -236,42 +261,47 @@ pub const SCHEMA: &[SettingSpec] = &[
         "theme.follow_os",
         "Follow system theme",
         Appearance,
-        "Follow operating system light and dark preference.",
+        "Switch between light and dark together with the system.",
         SettingKind::Bool,
         |s| SettingValue::Bool(s.theme.follow_os)
     ),
     spec!(
         "theme.colors",
-        "Colour overrides",
+        "Your own colours",
         Appearance,
-        "Named colour overrides. Edit one entry at a time.",
+        "Replace single colours of the theme.",
         SettingKind::StringMap,
         |s| SettingValue::StringMap(s.theme.colors.clone())
     ),
     spec!(
         "files.small_file_threshold_bytes",
-        "Small file threshold",
+        "Load into memory up to",
         Files,
-        "Resident limit from 0 B to 64 MB. Applies on next open.",
+        "Files up to this size, from 0 B to 64 MB, are read completely when opened. Larger files are read as needed.",
         SettingKind::Bytes { min: 0, max: 64 << 20 },
         |s| SettingValue::Integer(s.files.small_file_threshold_bytes.min(i64::MAX as u64) as i64)
     ),
-    spec!("files.backup", "Backup", Files, "Keep a backup when saving.", SettingKind::Bool, |s| SettingValue::Bool(
-        s.files.backup
-    )),
+    spec!(
+        "files.backup",
+        "Keep a backup",
+        Files,
+        "Keep the previous version of a file when saving.",
+        SettingKind::Bool,
+        |s| SettingValue::Bool(s.files.backup)
+    ),
     spec!(
         "files.restore_session",
-        "Restore session",
+        "Reopen files",
         Files,
-        "Restore the previous editing session.",
+        "Open the tabs from last time when Kwil starts.",
         SettingKind::Bool,
         |s| SettingValue::Bool(s.files.restore_session)
     ),
     spec!(
         "files.journal_interval_seconds",
-        "Journal interval",
+        "Protect unsaved text every",
         Files,
-        "Recovery interval from 1 to 300 seconds. Applies to the next workspace.",
+        "Seconds between safety copies of unsaved text (1 to 300). Used from the next start.",
         SettingKind::Integer,
         |s| SettingValue::Integer(s.files.journal_interval_seconds.into())
     ),
@@ -279,53 +309,53 @@ pub const SCHEMA: &[SettingSpec] = &[
         "search.regex",
         "Regular expressions",
         Search,
-        "Interpret search input as a regular expression.",
+        "Start searches with regular expressions on.",
         SettingKind::Bool,
         |s| SettingValue::Bool(s.search.regex)
     ),
-    spec!("search.case_sensitive", "Case sensitive", Search, "Match letter case.", SettingKind::Bool, |s| {
-        SettingValue::Bool(s.search.case_sensitive)
-    }),
-    spec!("search.whole_word", "Whole word", Search, "Match complete words.", SettingKind::Bool, |s| {
+    spec!(
+        "search.case_sensitive",
+        "Match case",
+        Search,
+        "Tell capital and small letters apart.",
+        SettingKind::Bool,
+        |s| { SettingValue::Bool(s.search.case_sensitive) }
+    ),
+    spec!("search.whole_word", "Whole word", Search, "Find whole words only.", SettingKind::Bool, |s| {
         SettingValue::Bool(s.search.whole_word)
     }),
     spec!(
         "search.in_selection",
         "In selection",
         Search,
-        "Search within the current selection.",
+        "Search only inside the selected text.",
         SettingKind::Bool,
         |s| SettingValue::Bool(s.search.in_selection)
     ),
     spec!(
         "search.include",
-        "Include globs",
+        "Search only in",
         Search,
-        "Include file patterns in folder search.",
+        "File patterns for Find in Files, for example *.txt.",
         SettingKind::Strings,
         |s| SettingValue::Strings(s.search.include.clone())
     ),
     spec!(
         "search.exclude",
-        "Exclude globs",
+        "Skip in search",
         Search,
-        "Exclude file patterns from folder search.",
+        "File patterns that Find in Files leaves out.",
         SettingKind::Strings,
         |s| SettingValue::Strings(s.search.exclude.clone())
     ),
-    spec!(
-        "update.check",
-        "Check for updates",
-        Updates,
-        "Check for updates on a background worker.",
-        SettingKind::Bool,
-        |s| SettingValue::Bool(s.update.check)
-    ),
+    spec!("update.check", "Check for updates", Updates, "Look for a new version once a day.", SettingKind::Bool, |s| {
+        SettingValue::Bool(s.update.check)
+    }),
     spec!(
         "update.channel",
         "Update channel",
         Updates,
-        "Beta builds default to prerelease updates; stable builds default to stable. Choose stable to receive only stable releases.",
+        "Stable gets finished versions only. Prerelease also gets betas.",
         SettingKind::Choice(&["stable", "prerelease"]),
         |s| SettingValue::Text(
             match s.update.channel {
@@ -337,9 +367,9 @@ pub const SCHEMA: &[SettingSpec] = &[
     ),
     spec!(
         "render.remote",
-        "Remote mode",
+        "Remote desktop mode",
         Remote,
-        "Auto detect, force on or force off remote desktop rendering.",
+        "Draw in a way that suits RDP and VNC. Auto turns it on when a remote session is detected.",
         SettingKind::Choice(&["auto", "on", "off"]),
         |s| SettingValue::Text(
             match s.render.remote {
@@ -354,7 +384,7 @@ pub const SCHEMA: &[SettingSpec] = &[
         "render.backend",
         "Renderer",
         Appearance,
-        "Automatic uses a hardware GPU when available. CPU uses the software renderer. Remote sessions keep CPU rendering.",
+        "Auto uses the graphics card when there is one. Remote sessions always use the processor.",
         SettingKind::Choice(&["auto", "cpu", "gpu"]),
         |s| SettingValue::Text(s.render.backend.as_str().into())
     ),
@@ -362,15 +392,15 @@ pub const SCHEMA: &[SettingSpec] = &[
         "render.smooth_scrolling",
         "Smooth scrolling",
         Remote,
-        "Animate scrolling while moving; disabled in remote mode.",
+        "Animate scrolling. Always off in remote desktop mode.",
         SettingKind::Bool,
         |s| SettingValue::Bool(s.render.smooth_scrolling)
     ),
     spec!(
         "render.cursor_blink",
-        "Cursor blink",
+        "Blinking cursor",
         Remote,
-        "Blink the cursor while active; disabled in remote mode.",
+        "Blink the text cursor. Always off in remote desktop mode.",
         SettingKind::Bool,
         |s| SettingValue::Bool(s.render.cursor_blink)
     ),
@@ -378,66 +408,66 @@ pub const SCHEMA: &[SettingSpec] = &[
         "undo.memory_limit_bytes",
         "Undo memory",
         Advanced,
-        "Undo memory from 1 B to 512 MB. Applies live.",
+        "Memory for undo steps, from 1 B to 512 MB. The oldest steps go first.",
         SettingKind::Bytes { min: 1, max: 512 << 20 },
         |s| SettingValue::Integer(s.undo.memory_limit_bytes.min(i64::MAX as u64) as i64)
     ),
     spec!(
         "undo.persist",
-        "Persist undo",
+        "Keep undo history",
         Advanced,
-        "Restore undo history on the next workspace open. Recovery of document text is always enabled.",
+        "Undo still works after a restart. Unsaved text is always kept.",
         SettingKind::Bool,
         |s| { SettingValue::Bool(s.undo.persist) }
     ),
     spec!(
         "compare.ignore_whitespace",
-        "Ignore whitespace",
+        "Compare: ignore whitespace",
         Advanced,
-        "Ignore whitespace during comparison.",
+        "Treat lines that differ only in spaces and tabs as equal.",
         SettingKind::Bool,
         |s| SettingValue::Bool(s.compare.ignore_whitespace)
     ),
     spec!(
         "compare.collapse_unchanged",
-        "Collapse unchanged",
+        "Compare: hide unchanged lines",
         Advanced,
-        "Collapse unchanged comparison regions.",
+        "Fold long stretches of text that are the same on both sides.",
         SettingKind::Bool,
         |s| SettingValue::Bool(s.compare.collapse_unchanged)
     ),
     spec!(
         "compare.context_lines",
-        "Comparison context lines",
+        "Compare: lines around a change",
         Advanced,
-        "Keep this many unchanged lines beside each change when collapsing regions.",
+        "Unchanged lines that stay visible above and below each change.",
         SettingKind::Integer,
         |s| SettingValue::Integer(s.compare.context_lines.into())
     ),
     spec!(
         "syntax.full_parse_limit_bytes",
-        "Full parse limit",
+        "Full syntax colours up to",
         Advanced,
-        "Full parse limit from 0 B to 20 MB. Above it use viewport highlighting. Applies live.",
+        "Larger files get simpler colours, for the visible part only. Set from 0 B to 20 MB.",
         SettingKind::Bytes { min: 0, max: 20 << 20 },
         |s| SettingValue::Integer(s.syntax.full_parse_limit_bytes.min(i64::MAX as u64) as i64)
     ),
-    spec!("log.follow", "Follow log", Advanced, "Follow appended log output.", SettingKind::Bool, |s| {
+    spec!("log.follow", "Log: follow", Advanced, "Scroll along when a log file grows.", SettingKind::Bool, |s| {
         SettingValue::Bool(s.log.follow)
     }),
     spec!(
         "log.detect_levels",
-        "Detect log levels",
+        "Log: detect levels",
         Advanced,
-        "Detect common log severity levels.",
+        "Recognise levels such as INFO, WARN and ERROR.",
         SettingKind::Bool,
         |s| SettingValue::Bool(s.log.detect_levels)
     ),
     spec!(
         "log.highlight_rules",
-        "Log highlights",
+        "Log: highlight rules",
         Advanced,
-        "Regex patterns to #RRGGBB colours. Up to 64 rules of 1024 bytes each. Applies live to visible log rows.",
+        "Colour log lines that match a regular expression, for example timeout = #FF8080. Up to 64 rules.",
         SettingKind::StringMap,
         |s| SettingValue::StringMap(s.log.highlight_rules.clone())
     ),

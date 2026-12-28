@@ -300,6 +300,15 @@ impl Cursor {
     }
 }
 
+/// How much text all selections cover together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionSize {
+    Characters(u64),
+    /// Too large to count characters while drawing.
+    Bytes(u64),
+}
+const COUNTED_SELECTION_BYTES: u64 = 16 << 10;
+
 /// Snapshot-backed clipboard payload. Frontends stream write_to to their OS
 /// clipboard or spill file; large selections never need a contiguous String.
 #[derive(Clone)]
@@ -674,6 +683,29 @@ impl Editor {
     }
     pub fn line_range(&self, row: u64) -> io::Result<Range<u64>> {
         text::line(&self.document.snapshot(), row)
+    }
+    /// None without a selection. A line break counts as one character.
+    pub fn selection_size(&self) -> Option<SelectionSize> {
+        let ranges = || self.cursors.iter().map(Cursor::selection).filter(|range| range.start < range.end);
+        let bytes = ranges().map(|range| range.end - range.start).sum();
+        if bytes == 0 {
+            return None;
+        }
+        if bytes > COUNTED_SELECTION_BYTES {
+            return Some(SelectionSize::Bytes(bytes));
+        }
+        let snapshot = self.document.snapshot();
+        let mut characters = 0;
+        for range in ranges() {
+            let Ok(text) = text::read(&snapshot, range, COUNTED_SELECTION_BYTES) else {
+                return Some(SelectionSize::Bytes(bytes));
+            };
+            let continuation = |byte: u8| byte & 0xc0 == 0x80;
+            let starts = text.iter().filter(|byte| !continuation(**byte)).count();
+            let pairs = text.windows(2).filter(|pair| *pair == b"\r\n").count();
+            characters += (starts - pairs) as u64;
+        }
+        Some(SelectionSize::Characters(characters))
     }
     /// Absolute byte ranges clipped to a line. Frontends intersect these with
     /// their horizontal window; the returned count is bounded by cursor count.
