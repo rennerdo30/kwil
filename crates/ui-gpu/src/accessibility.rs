@@ -94,7 +94,7 @@ mod tests {
         let prompt = app.accessibility_snapshot(false);
         assert_eq!(prompt.nodes[&OVERLAY].label(), Some("Change Line Endings"));
         assert_eq!(prompt.focus, Some(QUERY));
-        assert_eq!(prompt.nodes[&NodeId(ITEM)].label(), Some("LF"));
+        assert_eq!(prompt.nodes[&NodeId(ITEM)].label(), Some("LF (Linux, macOS)"));
         app.view.cancel_file_prompt();
         let after = app.accessibility_snapshot(false);
         let update = after.delta(Some(&prompt)).unwrap();
@@ -696,6 +696,13 @@ impl App {
                                     menu::text(label),
                                     Some(Target::Command(command)),
                                 );
+                                if let Some(on) = menu::checked(&available, command) {
+                                    node.set_toggled(if on {
+                                        accesskit::Toggled::True
+                                    } else {
+                                        accesskit::Toggled::False
+                                    });
+                                }
                                 if !menu::enabled(&available, command) {
                                     node.set_disabled();
                                 }
@@ -874,7 +881,7 @@ impl App {
                 }
             }
             let (notice, mut segments) = if self.view.hex_active() {
-                (self.hex_status(), vec![chrome::Segment { text: "Physical bytes".into(), command: None, warn: false }])
+                (self.hex_status(), vec![chrome::Segment { text: "Hex".into(), command: None, warn: false }])
             } else if self.wrap_owns_text() || self.view.wrap_input_blocked() {
                 self.wrap_status()
             } else {

@@ -211,7 +211,7 @@ pub(super) fn layout(
     (Some(bar), kwil_view_model::TabArea { y: source.y + height, height: source.height - height, ..source })
 }
 
-fn grouped(n: usize) -> String {
+pub(super) fn grouped(n: usize) -> String {
     kwil_view_model::search_session::grouped(n as u64)
 }
 
@@ -227,7 +227,7 @@ pub(super) fn count_label(changes: usize) -> String {
 /// which version of it this pane shows.
 pub(super) fn side_labels<'a>(session: &'a Session, left: &'a str) -> [(&'a str, &'static str); 2] {
     let right = session.page.as_ref().map_or("", |page| page.right_title.as_str());
-    [(left, "Editor"), (right, if session.against_saved { "Saved on disk" } else { "On disk" })]
+    if session.against_saved { [(right, "Saved"), (left, "Editor")] } else { [(left, "Editor"), (right, "On disk")] }
 }
 
 /// Paints the header into `area` when what it shows changed (or `force`),
@@ -620,7 +620,11 @@ mod tests {
         session.page.as_mut().unwrap().right_title = "sample.rs".into();
         assert_eq!(side_labels(&session, "sample.rs"), [("sample.rs", "Editor"), ("sample.rs", "On disk")]);
         session.against_saved = true;
-        assert_eq!(side_labels(&session, "sample.rs"), [("sample.rs", "Editor"), ("sample.rs", "Saved on disk")]);
+        assert_eq!(
+            side_labels(&session, "sample.rs"),
+            [("sample.rs", "Saved"), ("sample.rs", "Editor")],
+            "the older text is on the left"
+        );
 
         let m = Metrics::new(1.0);
         let theme = theme_ui::chrome();

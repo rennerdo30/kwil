@@ -27,7 +27,23 @@ struct Item {
     label: String,
     action: Action,
     enabled: bool,
-    icon: icons::Icon,
+    icon: Option<icons::Icon>,
+    /// First item of a group: a separator line is drawn above it.
+    group: bool,
+}
+impl Item {
+    /// The registered command this item runs, for its shortcut label.
+    fn command(&self) -> Option<&'static str> {
+        match self.action {
+            Action::Command(command) => Some(command),
+            Action::Tab(TabCommand::Close) => Some("file.close"),
+            Action::Tab(TabCommand::CloseAll) => Some("file.closeAll"),
+            Action::Tab(TabCommand::Save) => Some("file.save"),
+            Action::Tab(TabCommand::Reload) => Some("file.reload"),
+            Action::Tab(TabCommand::CompareSaved) => Some("compare.saved"),
+            Action::Tab(_) | Action::Level(_) => None,
+        }
+    }
 }
 #[derive(Default)]
 pub(super) struct Context {
@@ -116,23 +132,22 @@ impl App {
         let available = self.menu_available();
         let preview = self.markdown_mode() == markdown_ui::Mode::Preview;
         let mut items = Vec::with_capacity(9);
-        for (label, command, enabled) in [
-            ("Undo", "edit.undo", !preview),
-            ("Redo", "edit.redo", !preview),
-            ("Cut", "edit.cut", available.selection && !preview),
-            ("Copy", "edit.copy", available.selection),
-            ("Paste", "edit.paste", !preview),
-            ("Select All", "edit.selectAll", !preview),
+        for (label, command, icon, group) in [
+            ("Undo", "edit.undo", icons::Icon::Undo, false),
+            ("Redo", "edit.redo", icons::Icon::Redo, false),
+            ("Cut", "edit.cut", icons::Icon::Cut, true),
+            ("Copy", "edit.copy", icons::Icon::Copy, false),
+            ("Paste", "edit.paste", icons::Icon::Paste, false),
+            ("Select All", "edit.selectAll", icons::Icon::SelectAll, true),
         ] {
-            let icon = match command {
-                "edit.undo" => icons::Icon::Undo,
-                "edit.redo" => icons::Icon::Redo,
-                "edit.cut" => icons::Icon::Cut,
-                "edit.copy" => icons::Icon::Copy,
-                "edit.paste" => icons::Icon::Paste,
-                _ => icons::Icon::SelectAll,
-            };
-            items.push(Item { label: label.into(), action: Action::Command(command), enabled, icon });
+            let enabled = menu::enabled(&available, command) && (!preview || command == "edit.copy");
+            items.push(Item {
+                label: label.into(),
+                action: Action::Command(command),
+                enabled,
+                icon: Some(icon),
+                group,
+            });
         }
         let row = self.pointer.1.saturating_sub(self.body_area().y) / self.ch().max(1);
         let level = self
@@ -147,7 +162,8 @@ impl App {
                 label: format!("Filter log: {}", level.label()),
                 action: Action::Level(Some(level)),
                 enabled: true,
-                icon: icons::Icon::Filter,
+                icon: Some(icons::Icon::Filter),
+                group: true,
             });
         }
         if self.is_log_document() {
@@ -155,7 +171,8 @@ impl App {
                 label: "Show all log levels".into(),
                 action: Action::Level(None),
                 enabled: true,
-                icon: icons::Icon::Filter,
+                icon: None,
+                group: level.is_none(),
             });
         }
         if self.is_markdown_document() {
@@ -164,7 +181,9 @@ impl App {
                 ("Markdown: Preview", "view.markdownPreview", icons::Icon::Markdown),
                 ("Markdown: Split", "view.markdownSplit", icons::Icon::Split),
             ] {
-                items.push(Item { label: label.into(), action: Action::Command(command), enabled: true, icon });
+                let group = command == "view.markdownText";
+                let (action, icon) = (Action::Command(command), Some(icon));
+                items.push(Item { label: label.into(), action, enabled: true, icon, group });
             }
         }
         self.show_context(source, None, items);
@@ -177,19 +196,21 @@ impl App {
         let path = self.view.tab_path(document);
         let file = path.is_some();
         let mut items = Vec::with_capacity(10);
+        let saved = ids.iter().any(|id| !self.view.tab_dirty(*id));
         for (label, command, enabled, icon) in [
-            ("Close", TabCommand::Close, true, icons::Icon::Close),
-            ("Close Others", TabCommand::CloseOthers, ids.len() > 1, icons::Icon::Filter),
-            ("Close to the Right", TabCommand::CloseToRight, at + 1 < ids.len(), icons::Icon::Forward),
-            ("Close Saved", TabCommand::CloseSaved, ids.iter().any(|id| !self.view.tab_dirty(*id)), icons::Icon::Check),
-            ("Close All", TabCommand::CloseAll, true, icons::Icon::SelectAll),
-            ("Save", TabCommand::Save, self.view.tab_dirty(document), icons::Icon::Save),
-            ("Reload from Disk", TabCommand::Reload, file, icons::Icon::Undo),
-            ("Compare with Saved", TabCommand::CompareSaved, file, icons::Icon::Split),
-            ("Copy Path", TabCommand::CopyPath, file, icons::Icon::Copy),
-            (REVEAL_LABEL, TabCommand::Reveal, file, icons::Icon::Open),
+            ("Close", TabCommand::Close, true, Some(icons::Icon::Close)),
+            ("Close Others", TabCommand::CloseOthers, ids.len() > 1, None),
+            ("Close to the Right", TabCommand::CloseToRight, at + 1 < ids.len(), None),
+            ("Close Saved", TabCommand::CloseSaved, saved, None),
+            ("Close All", TabCommand::CloseAll, true, None),
+            ("Save", TabCommand::Save, self.view.tab_dirty(document), Some(icons::Icon::Save)),
+            ("Reload from Disk", TabCommand::Reload, file, Some(icons::Icon::Refresh)),
+            ("Compare with Saved", TabCommand::CompareSaved, file, Some(icons::Icon::Split)),
+            ("Copy Path", TabCommand::CopyPath, file, Some(icons::Icon::Copy)),
+            (REVEAL_LABEL, TabCommand::Reveal, file, Some(icons::Icon::Open)),
         ] {
-            items.push(Item { label: label.into(), action: Action::Tab(command), enabled, icon });
+            let group = matches!(command, TabCommand::Save | TabCommand::CopyPath);
+            items.push(Item { label: label.into(), action: Action::Tab(command), enabled, icon, group });
         }
         self.show_context((document, 0, 0), Some(document), items);
     }
@@ -200,7 +221,10 @@ impl App {
         items: Vec<Item>,
     ) {
         self.menu_set(menu::State::Closed, false);
-        let selected = step_enabled(&items, None, true);
+        let mode = self.keys.as_ref().map_or(kwil_core_commands::Mode::Insert, |keys| keys.mode());
+        self.menu.refresh_labels(self.settings.keymap, &self.settings.bindings, mode);
+        // Opened with the pointer: nothing is highlighted until it or a key moves.
+        let selected = None;
         self.context =
             Context { source: Some(source), anchor: self.pointer, items, selected, tab, ..Default::default() };
         self.drag = None;
@@ -212,6 +236,12 @@ impl App {
         }
         self.menu_dirty = true;
         self.request_frame();
+    }
+    /// After opening from the keyboard, Enter runs the highlighted item.
+    pub(super) fn context_select_first(&mut self) {
+        if self.context.is_open() {
+            self.context.selected = step_enabled(&self.context.items, None, true);
+        }
     }
     fn context_activate(&mut self, index: usize) {
         let tab = self.context.tab;
@@ -450,6 +480,7 @@ const WIDTH_DIP: f64 = 280.0;
 
 pub(super) fn draw(
     context: &mut Context,
+    labels: &std::collections::HashMap<&'static str, String>,
     pixels: &mut [u32],
     size: (usize, usize),
     font: &mut font::UiFont,
@@ -463,9 +494,24 @@ pub(super) fn draw(
     let sizes = desktop::Sizes::new(ui);
     // Rows sit `xs` inside the popup frame, like the menu bar's dropdown.
     let (row, frame, pad) = (sizes.menu_item, sizes.xs, sizes.sm);
-    let width = ui.dip(WIDTH_DIP).min(size.0);
+    let edge = sizes.check.min(row);
+    let keys = |item: &Item| item.command().and_then(|command| labels.get(command));
+    let content = context
+        .items
+        .iter()
+        .map(|item| {
+            let caps = keys(item).map_or(0, |keys| sizes.xl + desktop::keycaps_width(font, keys, &sizes, usize::MAX));
+            font.width(&item.label) + caps
+        })
+        .max()
+        .unwrap_or(0);
+    let width = (2 * frame + edge + 3 * pad + content + pad).max(ui.dip(WIDTH_DIP)).min(size.0);
+    let groups = context.items.iter().skip(1).filter(|item| item.group).count();
     let full = context.items.len() * row + 2 * frame;
-    let overflow = full > size.1;
+    let overflow = full + groups * ui.separator > size.1;
+    // A list that has to scroll keeps uniform rows and drops the separators.
+    let separator = if overflow { 0 } else { ui.separator };
+    let full = full + groups * separator;
     let arrow = if overflow { ui.dip(chrome::tok::LG) } else { 0 };
     let height = full.min(size.1);
     let visible = height.saturating_sub(2 * frame + 2 * arrow).checked_div(row).unwrap_or(0);
@@ -491,30 +537,34 @@ pub(super) fn draw(
     let mut y = area.y + frame + arrow;
     let mut last = context.scroll;
     for (index, item) in context.items.iter().enumerate().skip(context.scroll) {
+        if item.group && index > 0 && separator > 0 {
+            let line =
+                Rect { x: area.x + frame + pad, y: y + separator / 2, w: inner_w.saturating_sub(2 * pad), h: ui.line };
+            Canvas::new(pixels, size.0).fill(line, chrome::mix(colors.surface, colors.border, 0xc0));
+            y += separator;
+        }
         if y + row > bottom {
             break;
         }
         let rect = Rect { x: area.x + frame, y, w: inner_w, h: row };
         let chosen = context.selected == Some(index) && item.enabled;
         desktop::row(pixels, size.0, rect, desktop::RowState::new(chosen, false), &colors, &sizes);
-        let edge = sizes.check.min(rect.h);
-        icons::draw(
-            pixels,
-            size.0,
-            item.icon,
-            ((rect.x + pad + edge / 2) as f32, (rect.y + rect.h / 2) as f32),
-            edge,
-            if item.enabled { colors.fg } else { colors.disabled },
-        );
-        let text_rect = Rect { x: rect.x + edge + 2 * pad, w: rect.w.saturating_sub(edge + 2 * pad), ..rect };
-        desktop::label(
-            pixels,
-            size.0,
-            font,
-            desktop::inset(text_rect, pad / 2),
-            &item.label,
-            if item.enabled { colors.fg } else { colors.disabled },
-        );
+        let color = if item.enabled { colors.fg } else { colors.disabled };
+        if let Some(icon) = item.icon {
+            let center = ((rect.x + pad + edge / 2) as f32, (rect.y + rect.h / 2) as f32);
+            icons::draw(pixels, size.0, icon, center, edge, color);
+        }
+        let mut text_rect = Rect { x: rect.x + edge + 2 * pad, w: rect.w.saturating_sub(edge + 2 * pad), ..rect };
+        if let Some(keys) = keys(item) {
+            // The same keycaps as the menu bar: a disabled item dims them.
+            let fill = if item.enabled { colors.control } else { colors.surface };
+            let caps = desktop::Colors { fg: color, control: fill, ..colors };
+            let caps_w = desktop::keycaps_width(font, keys, &sizes, rect.w / 2);
+            let at = Rect { x: (rect.x + rect.w).saturating_sub(pad + caps_w), w: caps_w, ..rect };
+            desktop::keycaps(pixels, size.0, font, at, at.x, keys, &caps, &sizes);
+            text_rect.w = at.x.saturating_sub(text_rect.x);
+        }
+        desktop::label(pixels, size.0, font, desktop::inset(text_rect, pad / 2), &item.label, color);
         context.rows.push((index, rect));
         last = index;
         y += row;
@@ -567,7 +617,7 @@ mod tests {
             let mut bar = menu::MenuBar::default();
             bar.refresh_labels(kwil_core_commands::Preset::VsCode, &[], kwil_core_commands::Mode::Insert);
             bar.state = menu::State::Open { menu: edit, item: Some(1), keyboard: false };
-            let available = menu::Available { editor: true, ..Default::default() };
+            let available = menu::Available { editor: true, undo: true, redo: true, ..Default::default() };
             let title = kwil_view_model::TabArea { x: m.dip(60.0), y: 0, width: m.dip(60.0), height: m.menu };
             let list = menu::dropdown(edit, title, (w, h), &m, &mut font, &bar.labels, 0);
             let mut dropdown_pixels = vec![c.backdrop; w * h];
@@ -581,13 +631,14 @@ mod tests {
                         label: format!("Item {i}"),
                         action: Action::Command("edit.undo"),
                         enabled: true,
-                        icon: icons::Icon::Undo,
+                        icon: Some(icons::Icon::Undo),
+                        group: false,
                     })
                     .collect(),
                 ..Default::default()
             };
             let mut context_pixels = vec![c.backdrop; w * h];
-            let area = draw(&mut context, &mut context_pixels, (w, h), &mut font, &m, &theme).unwrap();
+            let area = draw(&mut context, &bar.labels, &mut context_pixels, (w, h), &mut font, &m, &theme).unwrap();
             assert!(list.rows.len() > 2 && context.rows.len() == 4, "both menus laid out rows at {scale}");
             for row in list.rows.iter().map(|(_, row)| row).chain(context.rows.iter().map(|(_, row)| row)) {
                 assert_eq!(row.h, s.menu_item, "item height at {scale}");
@@ -659,13 +710,20 @@ mod tests {
         let (mut app, _events) = crate::search_ui::host_dispatch_tests::host("first");
         let first = app.view.active_id();
         app.open_tab_context(first);
-        let close_icons: Vec<_> = app.context.items.iter().take(5).map(|item| item.icon).collect();
-        for (i, a) in close_icons.iter().enumerate() {
-            for b in &close_icons[i + 1..] {
-                assert_ne!(a, b, "tab close actions must have distinct icons");
+        let icons: Vec<_> = app.context.items.iter().filter_map(|item| item.icon).collect();
+        for (i, a) in icons.iter().enumerate() {
+            for b in &icons[i + 1..] {
+                assert_ne!(a, b, "an icon stands for one action");
             }
         }
+        let groups: Vec<_> = app.context.items.iter().filter(|item| item.group).map(|item| &*item.label).collect();
+        assert_eq!(groups, ["Save", "Copy Path"], "closing, the file and its place are separate groups");
         // Only Close (0), Close All (4), and Save (5, dirty) are enabled on a single dirty untitled tab.
+        assert_eq!(app.context.selected, None, "opening with the pointer highlights nothing");
+        app.context_select_first();
+        assert_eq!(app.context.selected, Some(0), "opening with the keyboard highlights the first item");
+        app.context.selected = None;
+        app.context_key(&HostKey { logical_key: Key::Named(NamedKey::ArrowDown), text: None, repeat: false });
         assert_eq!(app.context.selected, Some(0));
         app.context_key(&HostKey { logical_key: Key::Named(NamedKey::ArrowDown), text: None, repeat: false });
         assert_eq!(app.context.selected, Some(4), "ArrowDown skips disabled Close Others/Right/Saved");

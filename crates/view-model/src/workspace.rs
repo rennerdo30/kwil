@@ -1701,23 +1701,26 @@ impl Workspace {
         self.files.save_all.clear();
         self.cancel_close_intent();
     }
+    /// The open prompt as one status line, for frontends without a prompt card.
+    fn prompt_echo(&self) -> Option<String> {
+        self.files.prompt.as_ref().map(|p| {
+            let label = match p.kind {
+                FilePromptKind::Open => "Open",
+                FilePromptKind::SaveAs => "Save as",
+                FilePromptKind::SaveUncompressedAs => "Save uncompressed as",
+                FilePromptKind::Recent => "Recent (number)",
+                _ => p.kind.title(),
+            };
+            format!("{label}: {}  (Enter to submit, Esc to cancel)", p.text)
+        })
+    }
     pub fn prompt_notice(&mut self) -> Damage {
-        let notice = self
-            .files
-            .prompt
-            .as_ref()
-            .map(|p| {
-                let label = match p.kind {
-                    FilePromptKind::Open => "Open",
-                    FilePromptKind::SaveAs => "Save as",
-                    FilePromptKind::SaveUncompressedAs => "Save uncompressed as",
-                    FilePromptKind::Recent => "Recent (number)",
-                    _ => p.kind.title(),
-                };
-                format!("{label}: {}  (Enter to submit, Esc to cancel)", p.text)
-            })
-            .unwrap_or_default();
+        let notice = self.prompt_echo().unwrap_or_default();
         self.set_notice(notice)
+    }
+    /// The notice only repeats the open prompt; an error about it does not.
+    pub fn notice_echoes_prompt(&self) -> bool {
+        self.prompt_echo().is_some_and(|echo| echo == self.notice())
     }
     pub fn submit_file_prompt(&mut self) -> io::Result<()> {
         // Blank submissions retain the prompt, destination and close intent.

@@ -56,7 +56,7 @@ use super::*;
 use crate::canvas::Canvas;
 use crate::input::{Clip, clip_shortcut};
 use chrome::Metrics;
-use desktop::{Colors, Field, Hits, Icon, Paint, Sizes, Style, Surface, inset};
+use desktop::{Colors, Field, Hits, Icon, Paint, Sizes, Style, Surface};
 use kwil_core_commands::theme::Theme;
 use kwil_core_syntax::logs::parse_timestamp;
 use kwil_view_model::Clipboard;
@@ -113,14 +113,18 @@ enum Target {
     Level(usize), // 0 = All, 1..=6 = Level::ALL
     Field(FieldId),
     Unknown,
+    Regex,
     Apply,
     Clear,
     Results,
     Hit(usize),
     Close,
 }
-const ORDER: [Target; 15] = [
+const ORDER: [Target; 16] = [
     Target::Field(FieldId::Query),
+    Target::Regex,
+    Target::Apply,
+    Target::Clear,
     Target::Level(0),
     Target::Level(1),
     Target::Level(2),
@@ -128,11 +132,9 @@ const ORDER: [Target; 15] = [
     Target::Level(4),
     Target::Level(5),
     Target::Level(6),
+    Target::Unknown,
     Target::Field(FieldId::From),
     Target::Field(FieldId::To),
-    Target::Unknown,
-    Target::Apply,
-    Target::Clear,
     Target::Results,
     Target::Close,
 ];
@@ -333,7 +335,7 @@ impl Default for Host {
             selected: 0,
             scroll: 0,
             visible: 1,
-            focus: Target::Field(FieldId::From),
+            focus: Target::Field(FieldId::Query),
             hover: None,
             geometry: Hits::default(),
             geometry_epoch: 0,
@@ -435,6 +437,9 @@ impl Host {
     }
     pub fn is_open(&self) -> bool {
         self.open
+    }
+    pub fn is_following(&self) -> bool {
+        self.following
     }
     pub fn blocks_copy(&self) -> bool {
         self.open || self.area.is_some() || self.restore.is_some()
@@ -816,32 +821,28 @@ impl Host {
         self.want = self.open && !self.draft;
     }
     fn status(&self) -> String {
-        if let Some(error) = &self.error {
-            return format!("Filter view · read-only · {error}");
-        }
-        if let Some(notice) = &self.notice {
-            return format!("Filter view · read-only · {notice}");
+        if let Some(message) = self.error.as_ref().or(self.notice.as_ref()) {
+            return message.clone();
         }
         if self.source.is_none() {
-            return "Filter view · read-only · Waiting for a text document".into();
+            return "Open a log file to filter it".into();
         }
         if self.draft {
-            return "Filter view · read-only · Filter changed — Apply".into();
+            return "Press Enter to apply the filter".into();
         }
         if self.want {
-            return "Filter view · read-only · Waiting for log worker…".into();
+            return "Filtering…".into();
         }
+        let count = compare_ui::grouped(self.total as usize);
         if self.busy {
-            return format!("Filter view · read-only · {}+ rows · indexing… · click/Enter opens original", self.total);
+            return format!("{count} matching lines so far…");
         }
-        if self.exact {
-            return format!(
-                "Filter view · read-only · {} rows · {} · click/Enter opens original · Esc closes",
-                self.total,
-                if self.following { "Following · scroll up to pause" } else { "Follow paused" }
-            );
+        if !self.exact {
+            return "Set a filter and press Enter".into();
         }
-        "Filter view · read-only · Apply to show matching lines".into()
+        let found = if self.total == 1 { "1 matching line".into() } else { format!("{count} matching lines") };
+        let follow = if self.following { " · Following new lines, scroll up to pause" } else { "" };
+        format!("{found}{follow} · Click a line to open it in the file")
     }
 }
 
@@ -937,7 +938,7 @@ impl App {
         }
         if command == "log.pause" || command == "log.toggleFollow" && self.logs.following {
             self.logs.following = false;
-            self.logs.notice = Some("Follow paused · Resume Follow to tail again".into());
+            self.logs.notice = Some("Follow paused. Choose Follow Log to continue".into());
             let damage = self.view.set_notice("Log follow paused".into());
             self.apply(damage);
             self.logs_repaint();
@@ -1082,7 +1083,7 @@ impl App {
         if self.logs.session.is_none() && self.logs.open && self.logs.want {
             let Some(limit) = self.logs.index_limit else {
                 self.logs.want = false;
-                self.logs.error = Some("Filter view · read-only · Log index disk budget was not admitted".into());
+                self.logs.error = Some("Not enough free disk space to filter this log".into());
                 self.logs_repaint();
                 return;
             };
@@ -1230,11 +1231,17 @@ impl App {
             Target::Level(index) => {
                 self.logs.focus(target);
                 self.logs.toggle_level(index);
+                self.logs.apply();
             }
             Target::Unknown => {
                 self.logs.focus(target);
                 self.logs.keep_unknown = !self.logs.keep_unknown;
-                self.logs.changed();
+                self.logs.apply();
+            }
+            Target::Regex => {
+                self.logs.focus(target);
+                self.logs.regex = !self.logs.regex;
+                self.logs.apply();
             }
             Target::Apply => {
                 self.logs.focus(target);
@@ -1558,19 +1565,19 @@ pub(super) struct Layout {
     pub bar: Option<Rect>,
     pub body: kwil_view_model::TabArea,
 }
+/// From this width the time range fits beside the levels.
+const WIDE_DIP: f64 = 1000.0;
+/// Control rows: the filter text, the levels, and in a narrow window the time
+/// range on its own row. One status line follows.
+fn bar_rows(width: usize, m: &Metrics) -> usize {
+    if width >= m.dip(WIDE_DIP) { 2 } else { 3 }
+}
 pub(super) fn layout(source: kwil_view_model::TabArea, m: &Metrics, open: bool) -> Layout {
     if !open || source.width == 0 || source.height == 0 {
         return Layout { bar: None, body: source };
     }
-    let rows = if source.width >= m.dip(1200.0) {
-        1
-    } else if source.width >= m.dip(800.0) {
-        2
-    } else {
-        3
-    };
-    let s = Sizes::new(m);
-    let height = ((rows + 1) * s.control + (rows + 3) * s.xs + s.text).min(source.height);
+    let (rows, s) = (bar_rows(source.width, m), Sizes::new(m));
+    let height = (rows * s.control + (rows + 2) * s.sm + s.text).min(source.height);
     Layout {
         bar: Some(Rect { x: source.x, y: source.y, w: source.width, h: height }),
         body: kwil_view_model::TabArea { y: source.y.saturating_add(height), height: source.height - height, ..source },
@@ -1629,151 +1636,72 @@ pub(super) fn draw(
     host.surface = Surface::new(size, m);
     host.geometry_epoch = host.input_epoch;
     let c = Colors::new(theme);
-    // A denser filter bar: the tight end of the spacing scale.
     let s = Sizes::new(m);
-    let s = Sizes { gap: s.xs, inner: s.xs, ..s };
     Canvas::new(pixels, size.0).fill(r, c.sidebar);
-    let inner = inset(r, s.gap);
-    let rows = if width >= m.dip(1200.0) {
-        1
-    } else if width >= m.dip(800.0) {
-        2
-    } else {
-        3
-    };
+    desktop::hline(pixels, size.0, r.x, (r.y + r.h).saturating_sub(s.hairline), r.w, &c, &s);
+    let inner = Rect { x: r.x + s.md, y: r.y + s.sm, w: r.w.saturating_sub(2 * s.md), h: r.h.saturating_sub(2 * s.sm) };
     if inner.w < m.dip(320.0) || inner.h < s.control + s.text {
-        desktop::label(
-            pixels,
-            size.0,
-            font,
-            inner,
-            "Filter view · read-only · enlarge window for controls · Esc closes",
-            c.muted,
-        );
+        desktop::label(pixels, size.0, font, inner, "Enlarge the window to filter. Esc closes.", c.muted);
         return Some(r);
     }
-    let level_labels = ["All", "Trace", "Debug", "Info", "Warn", "Error", "Fatal"];
-    let chip_widths: [usize; 7] = level_labels.map(|text| font.measure(text, 200) + 2 * s.inner);
-    let natural_total = chip_widths.iter().sum::<usize>() + 6 * s.gap;
-    let max_chips = if rows == 3 {
-        inner.w.saturating_sub(s.control + s.gap)
-    } else if rows == 2 {
-        inner.w.saturating_sub(m.dip(260.0) + s.control + 2 * s.gap)
-    } else {
-        inner.w.saturating_sub(m.dip(420.0))
-    };
-    let use_natural = natural_total <= max_chips;
-    let chip_cap = if use_natural { natural_total } else { max_chips };
-    let mut cx = inner.x;
-    for (index, &label) in level_labels.iter().enumerate() {
-        let chip_w = if use_natural { chip_widths[index] } else { (chip_cap.saturating_sub(6 * s.gap) / 7).max(1) };
-        let rect = Rect { x: cx, y: inner.y, w: chip_w, h: s.control };
-        let chosen =
-            if index == 0 { host.levels == all_levels() } else { host.levels & Level::ALL[index - 1].bit() != 0 };
-        draw_button(host, pixels, size.0, font, rect, label, Target::Level(index), chosen, true, &c, &s);
-        cx += chip_w + s.gap;
-    }
-    let chip_total = cx.saturating_sub(inner.x + s.gap);
-    let close = Rect { x: inner.x + inner.w - s.control, y: inner.y, w: s.control, h: s.control };
+    let rows = bar_rows(r.w, m);
+    let row_y = |row: usize| inner.y + row * (s.control + s.sm);
+
+    // 1. The filter text and what to do with it.
+    let mut right = inner.x + inner.w;
+    let close = Rect { x: right - s.control, y: inner.y, w: s.control, h: s.control };
     desktop::icon_button(pixels, size.0, close, Icon::Close, host.hover == Some(Target::Close), true, &c, &s);
     host.geometry.push(close, Target::Close);
-    let actions_y = inner.y + if rows == 3 { 2 * (s.control + s.gap) } else { 0 };
-    let actions_x = if rows == 3 { inner.x } else { inner.x + inner.w - m.dip(260.0) - s.control - s.gap };
-    let unknown = Rect { x: actions_x, y: actions_y, w: m.dip(112.0), h: s.control };
-    desktop::checkbox(
-        pixels,
-        size.0,
-        font,
-        unknown,
-        "Unknown",
-        host.keep_unknown,
-        host.hover == Some(Target::Unknown),
-        host.focus == Target::Unknown,
-        true,
-        &c,
-        &s,
-    );
+    right = close.x - s.sm;
+    for (target, text, style, w) in [
+        (Target::Clear, "Clear", Style::Secondary, desktop::button_width(font, "Clear", &s)),
+        (Target::Apply, "Apply", Style::Primary, desktop::button_width(font, "Apply", &s)),
+        (Target::Regex, ".*", if host.regex { Style::On } else { Style::Secondary }, s.control + s.sm),
+    ] {
+        right = right.saturating_sub(w);
+        let rect = Rect { x: right, y: inner.y, w, h: s.control };
+        draw_button(host, pixels, size.0, font, rect, text, target, style, &c, &s);
+        right = right.saturating_sub(s.sm);
+    }
+    let query = Rect { x: inner.x, y: inner.y, w: right.saturating_sub(inner.x), h: s.control };
+    let hint = if host.regex { "Regular expression" } else { "Filter lines, for example: error AND NOT timeout" };
+    draw_field(host, pixels, size.0, font, query, FieldId::Query, hint, &c, &s);
+
+    // 2. Levels. A quiet tint marks the ones that are shown.
+    let level_labels = ["All", "Trace", "Debug", "Info", "Warn", "Error", "Fatal"];
+    let gaps = (level_labels.len() - 1) * s.xs;
+    let widths: [usize; 7] = level_labels.map(|text| font.measure(text, 200) + 2 * s.inner);
+    let unknown_w = s.check + s.gap + font.measure(OTHER_LINES, 400);
+    let time_w = if rows == 2 { m.dip(TIME_RANGE_DIP) } else { 0 };
+    let room = inner.w.saturating_sub(unknown_w + s.lg + if time_w > 0 { time_w + s.lg } else { 0 });
+    let natural = widths.iter().sum::<usize>() + gaps <= room;
+    let mut x = inner.x;
+    for (index, label) in level_labels.into_iter().enumerate() {
+        let w = if natural { widths[index] } else { (room.saturating_sub(gaps) / level_labels.len()).max(1) };
+        let on = if index == 0 { host.levels == all_levels() } else { host.levels & Level::ALL[index - 1].bit() != 0 };
+        let rect = Rect { x, y: row_y(1), w, h: s.control };
+        let style = if on { Style::On } else { Style::Secondary };
+        draw_button(host, pixels, size.0, font, rect, label, Target::Level(index), style, &c, &s);
+        x += w + s.xs;
+    }
+    let unknown = Rect { x: x - s.xs + s.lg, y: row_y(1), w: unknown_w, h: s.control };
+    let (hovered, focused) = (host.hover == Some(Target::Unknown), host.focus == Target::Unknown);
+    desktop::checkbox(pixels, size.0, font, unknown, OTHER_LINES, host.keep_unknown, hovered, focused, true, &c, &s);
     host.geometry.push(unknown, Target::Unknown);
-    for (index, (target, text)) in [(Target::Apply, "Apply"), (Target::Clear, "Clear")].into_iter().enumerate() {
-        let rect = Rect {
-            x: unknown.x + unknown.w + s.gap + index * (m.dip(64.0) + s.gap),
-            y: actions_y,
-            w: m.dip(64.0),
-            h: s.control,
-        };
-        draw_button(host, pixels, size.0, font, rect, text, target, target == Target::Apply, true, &c, &s);
-    }
-    let fields_x = if rows == 1 { inner.x + chip_total + s.gap } else { inner.x };
-    let fields_y = inner.y + if rows == 1 { 0 } else { s.control + s.gap };
-    let fields_w = if rows == 1 { actions_x.saturating_sub(fields_x + s.gap) } else { inner.w };
-    let field_w = fields_w.saturating_sub(s.gap) / 2;
+
+    // 3. The time range, at the right of the levels or on its own row.
+    let (time_x, time_y, time_w) =
+        if rows == 2 { (inner.x + inner.w - time_w, row_y(1), time_w) } else { (inner.x, row_y(2), inner.w) };
+    let half = time_w.saturating_sub(s.md) / 2;
     for (index, (field, label)) in [(FieldId::From, "From"), (FieldId::To, "To")].into_iter().enumerate() {
-        let x = fields_x + index * (field_w + s.gap);
-        let label_w = m.dip(36.0);
-        desktop::label(pixels, size.0, font, Rect { x, y: fields_y, w: label_w, h: s.control }, label, c.muted);
-        let rect = Rect { x: x + label_w, y: fields_y, w: field_w.saturating_sub(label_w), h: s.control };
-        let edit = match field {
-            FieldId::Query => &host.query,
-            FieldId::From => &host.from,
-            FieldId::To => &host.to,
-        };
-        let focused = host.focus == Target::Field(field);
-        let caret = desktop::text_field(
-            pixels,
-            size.0,
-            font,
-            rect,
-            Field {
-                text: &edit.text,
-                cursor: edit.cursor,
-                placeholder: "Any time",
-                focused,
-                hovered: host.hover == Some(Target::Field(field)),
-                search: false,
-                clear: false,
-            },
-            &c,
-            &s,
-        );
-        if focused {
-            host.caret = caret;
-        }
-        host.geometry.push(rect, Target::Field(field));
+        let x = time_x + index * (half + s.md);
+        let label_w = font.measure(label, half) + s.sm;
+        desktop::label(pixels, size.0, font, Rect { x, y: time_y, w: label_w, h: s.control }, label, c.muted);
+        let rect = Rect { x: x + label_w, y: time_y, w: half.saturating_sub(label_w), h: s.control };
+        draw_field(host, pixels, size.0, font, rect, field, "Any time", &c, &s);
     }
-    let query_y = inner.y + rows * (s.control + s.gap);
-    let label_w = m.dip(120.0).min(inner.w);
-    desktop::label(
-        pixels,
-        size.0,
-        font,
-        Rect { x: inner.x, y: query_y, w: label_w, h: s.control },
-        if host.regex { "Filter · regex" } else { "Filter · literal" },
-        c.muted,
-    );
-    let rect = Rect { x: inner.x + label_w, y: query_y, w: inner.w.saturating_sub(label_w), h: s.control };
-    let focused = host.focus == Target::Field(FieldId::Query);
-    let caret = desktop::text_field(
-        pixels,
-        size.0,
-        font,
-        rect,
-        Field {
-            text: &host.query.text,
-            cursor: host.query.cursor,
-            placeholder: "Text · AND / OR / NOT · Enter applies",
-            focused,
-            hovered: host.hover == Some(Target::Field(FieldId::Query)),
-            search: true,
-            clear: false,
-        },
-        &c,
-        &s,
-    );
-    if focused {
-        host.caret = caret;
-    }
-    host.geometry.push(rect, Target::Field(FieldId::Query));
-    let status = clipped_row(inner, query_y + s.control + s.gap, s.text);
+    let query_y = row_y(rows - 1);
+    let status = clipped_row(inner, query_y + s.control + s.sm, s.text);
     desktop::label(pixels, size.0, font, status, &host.status(), if host.error.is_some() { c.error } else { c.muted });
     Some(r)
 }
@@ -1899,6 +1827,11 @@ fn copy_row(row: &ViewportRow) -> std::io::Result<kwil_view_model::ClipboardData
     }
     kwil_view_model::ClipboardData::text(&row.bytes)
 }
+/// Lines without a recognised level, such as stack traces.
+const OTHER_LINES: &str = "Other lines";
+/// Both time fields with their labels, beside the levels.
+const TIME_RANGE_DIP: f64 = 380.0;
+
 #[allow(clippy::too_many_arguments)]
 fn draw_button(
     host: &mut Host,
@@ -1908,26 +1841,47 @@ fn draw_button(
     rect: Rect,
     text: &str,
     target: Target,
-    primary: bool,
-    enabled: bool,
+    style: Style,
     c: &Colors,
     s: &Sizes,
 ) {
-    desktop::button(
-        pixels,
-        stride,
-        font,
-        rect,
-        text,
-        if primary { Style::Primary } else { Style::Secondary },
-        enabled && host.hover == Some(target),
-        host.focus == target,
-        c,
-        s,
-    );
-    if enabled {
-        host.geometry.push(rect, target);
+    let (hovered, focused) = (host.hover == Some(target), host.focus == target);
+    desktop::button(pixels, stride, font, rect, text, style, hovered, focused, c, s);
+    host.geometry.push(rect, target);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_field(
+    host: &mut Host,
+    pixels: &mut [u32],
+    stride: usize,
+    font: &mut font::UiFont,
+    rect: Rect,
+    field: FieldId,
+    placeholder: &str,
+    c: &Colors,
+    s: &Sizes,
+) {
+    let edit = match field {
+        FieldId::Query => &host.query,
+        FieldId::From => &host.from,
+        FieldId::To => &host.to,
+    };
+    let focused = host.focus == Target::Field(field);
+    let state = Field {
+        text: &edit.text,
+        cursor: edit.cursor,
+        placeholder,
+        focused,
+        hovered: host.hover == Some(Target::Field(field)),
+        search: field == FieldId::Query,
+        clear: false,
+    };
+    let caret = desktop::text_field(pixels, stride, font, rect, state, c, s);
+    if focused {
+        host.caret = caret;
     }
+    host.geometry.push(rect, Target::Field(field));
 }
 
 /// Formatting only, never a second parser. Gregorian UTC, full nanosecond
@@ -2128,15 +2082,57 @@ mod tests {
                 assert_eq!(layout(source, &Metrics::new(scale), false).body, source);
             }
         }
-        for error in [None, Some("Quota refused".into())] {
-            host.error = error;
-            assert!(host.status().contains("read-only"));
-        }
+        host.error = Some("Quota refused".into());
+        assert_eq!(host.status(), "Quota refused", "an error is shown as it is");
+        host.error = None;
         host.body_paint.take();
         host.paint.take();
         host.hover = Some(Target::Apply);
         host.paint.request();
         assert!(!host.body_paint.pending(), "bar hover must not dirty the main text viewport");
+    }
+    #[test]
+    fn filter_bar_controls_fit_their_rows_without_overlapping() {
+        let theme = theme_ui::chrome();
+        for (scale, width) in [(1.0, 640), (1.0, 1000), (1.0, 1600), (1.5, 960), (1.5, 1898), (2.0, 1400)] {
+            let m = Metrics::new(scale);
+            let Some(mut font) = font::UiFont::load((15.0 * scale) as f32) else { return };
+            let size = (width, m.dip(700.0));
+            let mut host = Host { source_width: width, body_top: m.dip(60.0), ..host() };
+            let mut pixels = vec![0; size.0 * size.1];
+            let area = draw(&mut host, &mut pixels, size, &mut font, &theme, &m).expect("an open bar");
+            let rects: Vec<Rect> = host.geometry.iter().map(|(rect, _)| *rect).collect();
+            assert_eq!(rects.len(), ORDER.len() - 1, "every control except the result rows at {scale}x{width}");
+            for (rect, target) in host.geometry.iter() {
+                if let Target::Level(index) = target {
+                    let label = ["All", "Trace", "Debug", "Info", "Warn", "Error", "Fatal"][*index];
+                    let room = desktop::button_clip(*rect, Sizes::new(&m).inner).w;
+                    assert!(font.measure(label, 400) <= room, "{label} is cut off at {scale}x{width}");
+                }
+            }
+            for (index, a) in rects.iter().enumerate() {
+                assert!(a.w > 0 && a.x >= area.x && a.x + a.w <= area.x + area.w, "{a:?} at {scale}x{width}");
+                assert!(a.y >= area.y && a.y + a.h <= area.y + area.h, "{a:?} at {scale}x{width}");
+                for b in &rects[index + 1..] {
+                    let apart = a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y;
+                    assert!(apart, "{a:?} overlaps {b:?} at {scale}x{width}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn status_says_what_happened_in_plain_words() {
+        let mut host = Host { source: Some(SOURCE), exact: true, total: 1, ..host() };
+        host.draft = false;
+        host.want = false;
+        host.busy = false;
+        assert_eq!(host.status(), "1 matching line · Click a line to open it in the file");
+        host.total = 3481;
+        host.following = true;
+        assert!(host.status().starts_with("3,481 matching lines · Following new lines"));
+        host.draft = true;
+        assert_eq!(host.status(), "Press Enter to apply the filter");
     }
     fn host() -> Host {
         let mut host = Host { open: true, ..Host::default() };
@@ -2237,6 +2233,8 @@ mod tests {
     #[test]
     fn unicode_fields_edit_graphemes_and_ime_tokens_are_typed_and_single_use() {
         let mut host = host();
+        assert_eq!(host.field(), Some(FieldId::Query), "the filter text comes first");
+        host.focus(Target::Field(FieldId::From));
         let token = host.destination().unwrap();
         assert!(host.commit(token, "界e\u{301}👩\u{200d}💻"));
         assert!(!host.commit(token, "duplicate"));

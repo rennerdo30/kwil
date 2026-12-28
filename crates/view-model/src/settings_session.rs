@@ -479,6 +479,24 @@ impl SettingsSession {
         }
         self.edit_document(|doc| doc.edit("keymap.preset", SettingValue::Text(preset.as_str().into())))
     }
+    /// Flips an on/off setting from a command, with the same save path as the
+    /// settings screen. Returns the new value.
+    pub fn toggle(&mut self, id: &'static str) -> Result<bool, String> {
+        if self.panel_has_draft() || self.editing.is_some() || self.has_conflict() {
+            return Err("Finish the current settings edit first".into());
+        }
+        let Some(menu) = &self.menu else {
+            return Err(match &self.error {
+                Some(error) => format!("The settings file has a mistake. Open it to fix: {error}"),
+                None => "Settings are starting; try again shortly".into(),
+            });
+        };
+        let Ok(SettingValue::Bool(current)) = menu.document().current_value(id) else {
+            return Err(format!("{id} is not an on/off setting"));
+        };
+        self.edit_document(|doc| doc.edit(id, SettingValue::Bool(!current)))?;
+        Ok(!current)
+    }
     pub fn open_log_highlights(&mut self) -> Result<(), String> {
         self.open();
         if self.panel_has_draft() || self.editing.is_some() {
@@ -1141,6 +1159,21 @@ mod tests {
     fn saved(session: &mut SettingsSession, request: &(u64, Option<String>, String)) {
         session.events.push(SettingsWorkerEvent::Saved { request: request.0, source: request.2.clone() }, &|| {});
         session.worker_ready();
+    }
+
+    #[test]
+    fn toggle_flips_the_saved_setting_and_says_why_when_it_cannot() {
+        let (mut session, _requests) = fixture(Some("# mine\n[editor]\nword_wrap = false # why\n"));
+        assert_eq!(session.toggle("editor.word_wrap"), Ok(true));
+        let source = session.document().unwrap().source().to_owned();
+        assert!(source.contains("word_wrap = true") && source.contains("# mine"), "{source}");
+        assert!(session.is_saving(), "the change goes to the file");
+        assert!(session.toggle("editor.tab_size").unwrap_err().contains("not an on/off setting"));
+        session.menu = None;
+        assert!(session.toggle("editor.word_wrap").unwrap_err().contains("starting"));
+        session.error = Some("line 3: expected a value".into());
+        let error = session.toggle("editor.word_wrap").unwrap_err();
+        assert!(error.contains("mistake") && error.contains("line 3"), "{error}");
     }
 
     #[test]

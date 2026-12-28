@@ -46,6 +46,9 @@ use std::{io, ops::Range};
 pub const MAX_PAGE_BYTES: usize = MAX_ROWS * BYTES_PER_ROW as usize;
 pub const MAX_EDIT_BYTES: usize = MAX_PAGE_BYTES;
 
+/// Keys worth showing where there is room and nothing else to say.
+pub const KEY_HINTS: &str = "Tab: bytes or text  Ctrl+G: offset  Ctrl+F: find  Ctrl+C: copy as hex";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Representation {
     /// Explicit worker-confirmed physical file bytes, including BOM/transport.
@@ -325,9 +328,13 @@ impl Session {
         let index = wanted.checked_sub(page.request.top)?;
         page.rows.get(usize::try_from(index).ok()?)
     }
+    /// A result or a question is on the status line; key hints would hide it.
+    pub fn has_message(&self) -> bool {
+        self.prompt.is_some() || !self.message.is_empty()
+    }
     pub fn status(&self) -> String {
         let Some(source) = self.source else {
-            return "Raw byte reopen required".into();
+            return "Reopen the file to edit its bytes".into();
         };
         if let Some((find, text)) = &self.prompt {
             return format!(
@@ -337,18 +344,15 @@ impl Session {
             );
         }
         format!(
-            "HEX {} {}  {:016X} / {:016X}{}{}  {}",
-            if self.view.insert_mode() { "INS" } else { "OVR" },
-            if self.ascii { "ASCII" } else { "BYTES" },
+            "Offset 0x{:X} of 0x{:X}  |  {} {}{}{}{}{}",
             self.view.cursor(),
             source.len,
-            if self.busy() { "  Editing..." } else { "" },
-            self.view.pending_high_nibble().map_or(String::new(), |n| format!("  {n:X}_")),
-            if self.message.is_empty() {
-                "Tab: column  Ctrl+G: offset  Ctrl+F: find  Ctrl+C: hex copy"
-            } else {
-                &self.message
-            }
+            if self.view.insert_mode() { "Insert" } else { "Overwrite" },
+            if self.ascii { "text" } else { "bytes" },
+            self.view.pending_high_nibble().map_or(String::new(), |n| format!("  |  {n:X}_")),
+            if self.busy() { "  |  Editing…" } else { "" },
+            if self.message.is_empty() { "" } else { "  |  " },
+            self.message
         )
     }
     /// Input must carry the captured origin identity/epoch, including IME/paste.

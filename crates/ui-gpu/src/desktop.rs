@@ -469,6 +469,8 @@ pub(super) enum Style {
     Secondary,
     Subtle,
     Danger,
+    /// A toggle that is on: tinted like a selected row, with an accent frame.
+    On,
     /// An inline action that reads as a link: accent text, no frame at rest.
     Link,
 }
@@ -501,6 +503,7 @@ pub(super) fn button(
         Style::Primary => (if hovered { c.accent_hover } else { c.accent }, c.on_accent, None),
         Style::Secondary => (if hovered { c.control_hover } else { c.control }, c.fg, Some(c.border)),
         Style::Danger => (if hovered { c.control_hover } else { c.control }, c.error, Some(c.border)),
+        Style::On => (if hovered { chrome::hover_color(c.selected, c.fg) } else { c.selected }, c.fg, Some(c.accent)),
         Style::Subtle => (if hovered { c.hover } else { c.surface }, c.fg, None),
         Style::Link => (if hovered { c.hover } else { c.surface }, c.accent, None),
     };
