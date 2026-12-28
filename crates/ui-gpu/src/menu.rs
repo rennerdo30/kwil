@@ -1024,7 +1024,8 @@ impl App {
 
     /// IME destination for a new composition or an uncaptured commit.
     pub(super) fn ime_capture(&self) -> ime::Destination {
-        ime_target(self.menu.state.is_open() || self.folder_has_keys(), || self.capture_input_destination())
+        let nowhere = self.menu.state.is_open() || self.folder_has_keys();
+        ime_target(nowhere, || self.capture_input_destination())
     }
 
     /// Accepted settings changed: an open list shows the new effective keymap

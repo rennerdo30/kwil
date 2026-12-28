@@ -2319,6 +2319,10 @@ impl App {
             self.update_file_prompt();
             return;
         }
+        // Before everything that is shown in place of the text.
+        if self.folder_key(ev) {
+            return;
+        }
         if self.compare_key(ev) {
             return;
         }
@@ -2402,9 +2406,6 @@ impl App {
         if self.menu_key(el, ev) {
             return;
         }
-        if self.folder_key(ev) {
-            return;
-        }
         if matches!(ev.logical_key, Key::Named(NamedKey::Escape)) && self.wrap_cancel() {
             return;
         }
@@ -2441,10 +2442,10 @@ impl App {
                 match keys.feed_with_selection(chord) {
                     VimResult::Pending => return,
                     VimResult::Command(call) => {
-                        if self.dispatch_hex(call.id) {
+                        if !self.folder_admits(call.id, true) || self.dispatch_hex(call.id) {
                             return;
                         }
-                        if (self.logs.owns_body() || self.folder_has_keys()) && call.id.starts_with("edit.") {
+                        if self.logs.owns_body() && call.id.starts_with("edit.") {
                             return;
                         }
                         if self.dispatch_logs(call.id)
@@ -2597,7 +2598,8 @@ impl App {
         if self.file_modal() || self.language_owns_input() {
             return;
         }
-        if self.hex_edit(&action) {
+        let id = if let input::Action::Command(id) = action { id } else { "edit.insert" };
+        if !self.folder_admits(id, true) || self.hex_edit(&action) {
             return;
         }
         let (id, text) = match action {
@@ -2919,6 +2921,8 @@ impl App {
             self.folder.painted = folder;
             self.pending.full = true;
         }
+        // Without a list on the screen there is nothing to paint.
+        self.folder.dirty &= folder.is_some();
         let rows = self.text_rows();
         let view_rows = self.content_rows();
         if view_rows != self.view.rows() {
@@ -3503,6 +3507,7 @@ impl App {
         if let (Some(palette), Some(ui_font)) =
             (self.palette.as_ref().filter(|palette| palette.model().is_open()), self.ui_font.as_mut())
         {
+            self.palette_view.scanning = palette.is_scanning();
             self.palette_area = palette_view::draw(
                 palette.model(),
                 pixels,
@@ -3568,6 +3573,7 @@ impl App {
             spawn_ui_fallback(&self.proxy, id, ui_font.needs_symbols());
         }
         if let (Some(prompt), Some(ui_font)) = (self.goto.as_ref(), self.ui_font.as_mut()) {
+            self.palette_view.scanning = false;
             self.palette_area = palette_view::draw(
                 &prompt.model,
                 pixels,
@@ -5007,15 +5013,17 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PaletteReady => {
                 let mut notice = false;
                 if let Some(palette) = &mut self.palette {
-                    let changed = palette.worker_ready();
-                    if let Some(report) = palette.take_discovery_report()
-                        && (report.errors > 0 || report.end != kwil_core_workspace::catalogue::WalkEnd::Complete)
-                    {
-                        notice = true;
-                        self.view.set_notice(format!(
-                            "File catalogue: {} files, {} skipped; {:?}",
-                            report.files, report.errors, report.end
-                        ));
+                    let mut changed = palette.worker_ready();
+                    if let Some(report) = palette.take_discovery_report() {
+                        // An empty list says "No matches" from now on.
+                        changed |= palette.model().is_open();
+                        if report.errors > 0 || report.end != kwil_core_workspace::catalogue::WalkEnd::Complete {
+                            notice = true;
+                            self.view.set_notice(format!(
+                                "File catalogue: {} files, {} skipped; {:?}",
+                                report.files, report.errors, report.end
+                            ));
+                        }
                     }
                     if changed {
                         self.palette_redraw();
@@ -5244,6 +5252,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 self.search_settings_ready();
+                self.folder_sync();
                 self.view.set_editor_settings(&self.settings);
                 self.view.set_session_restore(self.settings.files.restore_session);
                 if layout_changed {
@@ -5549,6 +5558,7 @@ impl ApplicationHandler<UserEvent> for App {
                 {
                     if *state == ElementState::Pressed && *button == MouseButton::Left {
                         self.search_unfocus();
+                        self.folder_focus(false);
                         self.compare_click();
                     }
                     return;

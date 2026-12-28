@@ -258,6 +258,8 @@ struct FolderClosed {
 struct FileFlow {
     save_folder: Option<PathBuf>,
     folder: Option<PathBuf>,
+    /// The user opened a folder, other than one that came back with the session.
+    folder_opened: bool,
     live_document_metadata: Option<crate::visual_rows::MetadataReservation>,
     document_budget: Option<crate::visual_rows::AllocationBudget>,
     // Bound shutdown keeps the actual sender alive, but ordinary pumps must
@@ -2453,6 +2455,7 @@ impl Workspace {
                         self.set_open_folder(Some(OpenFolder { root: root.clone(), expanded: Vec::new() }));
                     }
                     self.files.folder = Some(root);
+                    self.files.folder_opened = true;
                 }
                 Err(error) => {
                     self.set_notice(format!("The folder was not opened: {error}"));
@@ -3594,12 +3597,18 @@ impl Workspace {
                 // This exact flight was never accepted, and the scalar receipt
                 // proves its physical source retired on the worker. Removing
                 // its placeholder must not evict legitimate closed history.
+                let active = self.session.active() == Some(id);
                 assert!(self.session.cancel_open(id));
+                // What was opened from this tab goes back to where it came from.
+                for later in self.binary.flights.values_mut().filter(|later| later.return_to == Some(id)) {
+                    later.return_to = flight.return_to;
+                }
                 self.waits.settle(&self.session);
                 self.views.remove(&id);
                 self.files.failed_opens.remove(&id);
                 self.input_epoch = self.input_epoch.wrapping_add(1);
-                if let Some(previous) = flight.return_to {
+                // Another tab that became active meanwhile stays active.
+                if let Some(previous) = flight.return_to.filter(|_| active) {
                     self.session.activate(previous);
                 }
                 if self.views.is_empty() {

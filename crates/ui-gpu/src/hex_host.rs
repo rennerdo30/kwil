@@ -590,6 +590,7 @@ impl App {
             || self.settings_open()
             || self.palette_open()
             || self.search_focused()
+            || self.folder_has_keys()
             || self.menu.state.is_open()
             || self.context.is_open()
             || self.language_owns_input()

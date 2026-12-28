@@ -291,6 +291,7 @@ impl App {
         use kwil_core_commands::palette::PaletteAction;
         match action {
             PaletteAction::Command(command) => {
+                self.folder_admits(command, false);
                 if self.dispatch_compare(command) {
                     return;
                 }

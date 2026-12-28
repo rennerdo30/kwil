@@ -441,6 +441,7 @@ fn known(path: &str) -> &'static [&'static str] {
             "theme",
             "editor",
             "files",
+            "folder",
             "undo",
             "search",
             "compare",
@@ -450,7 +451,7 @@ fn known(path: &str) -> &'static [&'static str] {
             "file_types",
             "tabs",
         ],
-        "render" => &["remote", "smooth_scrolling", "cursor_blink"],
+        "render" => &["backend", "remote", "smooth_scrolling", "cursor_blink"],
         "tabs" => &["layout"],
         "update" => &["check", "channel"],
         "font" => &["family", "size", "line_height", "ligatures"],
@@ -464,6 +465,7 @@ fn known(path: &str) -> &'static [&'static str] {
             "trim_trailing_whitespace_on_save",
         ],
         "files" => &["small_file_threshold_bytes", "backup", "restore_session", "journal_interval_seconds"],
+        "folder" => &["show_list"],
         "undo" => &["memory_limit_bytes", "persist"],
         "search" => &["regex", "case_sensitive", "whole_word", "in_selection", "include", "exclude"],
         "compare" => &["ignore_whitespace", "collapse_unchanged", "context_lines"],
@@ -852,6 +854,20 @@ impl SettingsWorker {
 impl Drop for SettingsWorker {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod known_key_tests {
+    /// A setting that is missing there would be reported as a mistake.
+    #[test]
+    fn every_setting_of_the_settings_page_is_a_known_key() {
+        let missing = |id: &&str| {
+            let (group, key) = id.rsplit_once('.').unwrap_or(("", id));
+            !super::known(group).contains(&key) || !group.is_empty() && !super::known("").contains(&group)
+        };
+        let ids = crate::settings_ui::SCHEMA.iter().map(|spec| spec.id);
+        assert_eq!(ids.filter(missing).collect::<Vec<_>>(), [""; 0]);
     }
 }
 

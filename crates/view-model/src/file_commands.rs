@@ -80,6 +80,11 @@ impl Workspace {
     pub fn take_workspace_folder(&mut self) -> Option<PathBuf> {
         self.files.folder.take()
     }
+    /// True once after the user opened a folder, also the one that is open
+    /// already; not for a folder that came back with the session.
+    pub fn take_folder_opened(&mut self) -> bool {
+        std::mem::take(&mut self.files.folder_opened)
+    }
     /// The open folder, saved and restored with the session.
     pub fn open_folder_state(&self) -> Option<&OpenFolder> {
         self.session.folder()
@@ -100,6 +105,7 @@ impl Workspace {
             self.set_open_folder(Some(OpenFolder { root, expanded }));
         }
     }
+
     pub(super) fn set_open_folder(&mut self, folder: Option<OpenFolder>) {
         if let Err(error) = self.session.set_folder(folder) {
             self.set_notice(format!("The folder is not remembered: {error}"));
@@ -479,6 +485,24 @@ mod tests {
         choose(&mut workspace, root.to_str().unwrap());
         drive(&mut workspace, &rx, |w| w.files.folder.is_some());
         assert_eq!(workspace.take_workspace_folder(), Some(root.clone()));
+        assert!(workspace.take_folder_opened() && !workspace.take_folder_opened(), "the user opened it, said once");
+        workspace.set_expanded_folders(vec![root.join("state")]);
+        drive(&mut workspace, &rx, |w| !w.files.persist_inflight && !w.files.persist_pending);
+        drop(workspace);
+        while !matches!(rx.recv_timeout(Duration::from_secs(15)).unwrap(), DocumentResult::Stopped(Ok(()))) {}
+        // The next start brings the folder back, which is not opening one.
+        let (tx, rx) = mpsc::channel();
+        let mut workspace = Workspace::new(View::new(None)).unwrap();
+        workspace
+            .start_document_worker_at(Some(root.join("state")), move |result| {
+                tx.send(result).unwrap();
+            })
+            .unwrap();
+        drive(&mut workspace, &rx, Workspace::recovery_ready);
+        let folder = OpenFolder { root: root.clone(), expanded: vec![root.join("state")] };
+        assert_eq!(workspace.open_folder_state(), Some(&folder));
+        assert_eq!(workspace.take_workspace_folder(), Some(root.clone()));
+        assert!(!workspace.take_folder_opened());
         drop(workspace);
         while !matches!(rx.recv_timeout(Duration::from_secs(15)).unwrap(), DocumentResult::Stopped(Ok(()))) {}
         std::fs::remove_dir_all(root).unwrap();

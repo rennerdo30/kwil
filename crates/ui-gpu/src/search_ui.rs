@@ -1350,6 +1350,8 @@ pub(crate) mod host_dispatch_tests {
             }
             UserEvent::WrapReady => app.wrap_ready(),
             UserEvent::FolderReady => app.folder_ready(),
+            UserEvent::MarkdownReady(completion) => app.markdown_ready(*completion),
+            UserEvent::LogReady => app.logs_ready(),
             UserEvent::PaletteRoot(Ok(root)) => app.set_search_root(root),
             _ => panic!("unexpected headless event"),
         }
@@ -2476,6 +2478,28 @@ pub(crate) mod host_dispatch_tests {
         // The next search shows results again.
         app.search_input(SearchInput::ToggleCase);
         finish(&mut app, &rx);
+        assert!(results(&app).row_count() > 0);
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn another_search_folder_during_the_last_file_keeps_what_the_replacement_says() {
+        let files = [("a.txt", "needle\n"), ("b.txt", "needle\n"), ("c.txt", "needle\n")];
+        let (mut app, rx, root, folder) = previewed(&files);
+        std::fs::write(folder.join("a.txt"), "needle changed outside\n").unwrap();
+        app.search_input(SearchInput::ReplaceAll);
+        until(&mut app, &rx, |app| app.search_panel.status().contains("file 3 of 3"));
+        app.set_search_root(root.clone());
+        finish(&mut app, &rx);
+        app.search_ready();
+        assert!(!app.search_panel.is_pending(), "no search of its own starts");
+        let status = app.search_panel.status();
+        assert!(status.contains("Replacement complete: 2 files applied, 1 skipped"), "{status}");
+        assert!(app.search_panel.results()[0].label.starts_with("Skipped a.txt: "));
+        // The next search is one in the new folder.
+        app.search_input(SearchInput::ToggleCase);
+        finish(&mut app, &rx);
+        assert_eq!(app.search_panel.text(SearchField::Root).0, root.to_string_lossy());
         assert!(results(&app).row_count() > 0);
         worker_stop(app, rx, root);
     }

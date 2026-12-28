@@ -3,6 +3,7 @@
 //! caches, never from a document read or a selection-sized allocation.
 use super::*;
 use accesskit::{Action, ActionData, Node, NodeId, Role, TextPosition, TextSelection, TreeInfo, TreeUpdate};
+use kwil_view_model::folder_list::RowKind;
 use std::collections::BTreeMap;
 
 const ROOT: NodeId = NodeId(1);
@@ -107,6 +108,37 @@ mod tests {
         assert!(!after.nodes.contains_key(&OVERLAY));
         assert!(update.nodes.iter().any(|(id, _)| *id == ROOT));
         document_ui::fixtures::settle_app(app);
+    }
+
+    #[test]
+    fn list_entries_tell_their_level_place_and_number_also_when_the_folder_is_scrolled_away() {
+        use crate::search_ui::host_dispatch_tests::{until, worker_host, worker_stop};
+        let (mut app, rx, root) = worker_host("");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        for file in ["src/a.rs", "src/b.rs", "src/c.rs", "z.txt"] {
+            std::fs::write(project.join(file), "").unwrap();
+        }
+        app.view.open_folder(project).unwrap();
+        until(&mut app, &rx, |app| app.folder.list.rows().len() == 2);
+        app.folder.painted = app.folder_area();
+        app.folder_press(0);
+        until(&mut app, &rx, |app| app.folder.list.rows().len() == 5);
+        // Rows: src, a.rs, b.rs, c.rs, z.txt. The first two are scrolled away.
+        app.folder_wheel_for_test(2, 3);
+        let snapshot = app.accessibility_snapshot(false);
+        let place = |row: u64| {
+            let id = NodeId(ENTRY + row);
+            let node = &snapshot.nodes[&id];
+            let (around, _) = snapshot.nodes.iter().find(|(_, other)| other.children().contains(&id)).unwrap();
+            (*around, node.level(), node.position_in_set(), snapshot.nodes[around].size_of_set())
+        };
+        assert_eq!(place(0), (FOLDER, Some(0), Some(0), Some(2)));
+        assert_eq!(place(2), (NodeId(ENTRY), Some(1), Some(1), Some(3)));
+        assert_eq!(place(4), (FOLDER, Some(0), Some(1), Some(2)));
+        assert!(!snapshot.nodes.contains_key(&NodeId(ENTRY + 1)), "other hidden rows cost nothing");
+        assert_eq!(snapshot.focus, Some(NodeId(ENTRY)), "the keyboard is still on the folder");
+        worker_stop(app, rx, root);
     }
 
     #[test]
@@ -934,20 +966,29 @@ impl App {
             root.extend([MENU, TABS, NEW_TAB]);
             if self.folder_shown() {
                 tree.insert(FOLDER, Role::Tree, self.folder.list.title(), None);
-                let mut rows = Vec::new();
-                for (index, name, open, selected) in self.folder_rows() {
-                    let id = NodeId(ENTRY + index as u64);
-                    let node = tree.insert(id, Role::TreeItem, name, Some(Target::FolderRow(index)));
+                let entry = |row: usize| NodeId(ENTRY + row as u64);
+                let mut levels: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+                for (index, row) in self.folder_rows() {
+                    let (id, selected) = (entry(index), index == self.folder.list.selected());
+                    let node = tree.insert(id, Role::TreeItem, folder_ui::label(row), Some(Target::FolderRow(index)));
                     node.set_selected(selected);
-                    if let Some(open) = open {
+                    // Both count from 0. The size of the set is read from the
+                    // node around it, so every folder contains its entries.
+                    node.set_level(row.depth);
+                    node.set_position_in_set(row.position);
+                    if let RowKind::Folder { open } = row.kind {
                         node.set_expanded(open);
                     }
-                    if selected && self.folder.focused && !self.menu.state.is_open() {
+                    if selected && self.folder_has_keys() {
                         tree.focus = Some(id);
                     }
-                    rows.push(id);
+                    let level = row.parent.map_or(FOLDER, entry);
+                    tree.nodes.get_mut(&level).unwrap().set_size_of_set(row.siblings);
+                    levels.entry(level).or_default().push(id);
                 }
-                tree.children(FOLDER, rows);
+                for (level, rows) in levels {
+                    tree.children(level, rows);
+                }
                 root.push(FOLDER);
             }
             root.push(EDITOR);
@@ -1348,6 +1389,8 @@ impl App {
                         Target::FolderRow(row) => {
                             if request.action == Action::Click {
                                 self.folder_press(row);
+                            } else {
+                                self.folder_select(row);
                             }
                         }
                         Target::Search(target) => {
@@ -1466,6 +1509,7 @@ impl App {
                         }
                         Target::Editor => {
                             self.menu_set(menu::State::Closed, false);
+                            self.folder_focus(false);
                         }
                     }
                     if request.action == Action::Focus {

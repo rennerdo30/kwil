@@ -372,15 +372,16 @@ fn run_workspace_with_terminal_init(
                             let mut changed = false;
                             if let Some(host) = &mut palette {
                                 changed |= host.worker_ready();
-                                if let Some(report) = host.take_discovery_report()
-                                    && (report.errors > 0
-                                        || report.end != kwil_core_workspace::catalogue::WalkEnd::Complete)
-                                {
-                                    view.set_notice(format!(
-                                        "File catalogue: {} files, {} skipped; {:?}",
-                                        report.files, report.errors, report.end
-                                    ));
+                                if let Some(report) = host.take_discovery_report() {
                                     changed = true;
+                                    if report.errors > 0
+                                        || report.end != kwil_core_workspace::catalogue::WalkEnd::Complete
+                                    {
+                                        view.set_notice(format!(
+                                            "File catalogue: {} files, {} skipped; {:?}",
+                                            report.files, report.errors, report.end
+                                        ));
+                                    }
                                 }
                             }
                             changed
@@ -1160,7 +1161,7 @@ fn run_workspace_with_terminal_init(
                         prepared,
                     );
                     if let Some(host) = &palette {
-                        palette_ui::draw(f, host.model(), &keys);
+                        palette_ui::draw(f, host.model(), host.is_scanning(), &keys);
                     }
                     if let Some(menu) = &language_menu {
                         draw_language(f, menu);

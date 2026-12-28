@@ -469,21 +469,9 @@ mod tests {
         }
     }
 
-    /// WCAG relative contrast of two colours.
-    fn contrast(a: u32, b: u32) -> f64 {
-        let luminance = |rgb: u32| {
-            let part = |shift: u32| {
-                let c = f64::from((rgb >> shift) & 0xff) / 255.0;
-                if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0)
-        };
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
-
     #[test]
     fn the_active_tab_stands_out_and_all_tab_and_menu_text_is_readable_in_both_themes() {
+        use chrome::contrast;
         use kwil_core_commands::theme::{Scheme, Theme, UiRole};
         let mut workspace = Workspace::new(View::new(None)).unwrap();
         workspace.file_command("file.new").unwrap();

@@ -33,6 +33,8 @@ pub(super) struct View {
     surface: Option<Surface>,
     /// Card-only repaint (hover).
     pub paint: Paint,
+    /// The folder is still being scanned: more files may appear.
+    pub scanning: bool,
 }
 
 impl View {
@@ -155,8 +157,9 @@ pub(super) fn draw(
     }
     view.first = view.first.min(rows.len().saturating_sub(visible));
     let list = Rect { x: inner.x + s.gap / 2, y: list_top + s.gap / 2, w: inner.w - s.gap, h: visible * row_h };
+    let complete = palette.results_are_fresh() && !view.scanning;
     if rows.is_empty() {
-        let text = if palette.results_are_fresh() { "No matches" } else { "Searching…" };
+        let text = if complete { "No matches" } else { "Searching…" };
         let r = Rect { x: list.x + s.pad, y: list.y, w: list.w, h: row_h };
         desktop::label(pixels, stride, font, r, text, c.muted);
     }
@@ -189,11 +192,7 @@ pub(super) fn draw(
     );
     let footer =
         Rect { x: inner.x + s.pad, y: list.y + list.h + s.gap / 2, w: inner.w - 2 * s.pad, h: s.footer - s.gap };
-    let hint = if palette.results_are_fresh() {
-        "↑↓  Navigate     Enter  Open     Esc  Close"
-    } else {
-        "Searching…     Esc  Close"
-    };
+    let hint = if complete { "↑↓  Navigate     Enter  Open     Esc  Close" } else { "Searching…     Esc  Close" };
     desktop::label(pixels, stride, font.small(), footer, hint, c.faint);
     Some(area)
 }
