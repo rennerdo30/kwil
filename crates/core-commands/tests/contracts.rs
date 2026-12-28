@@ -249,6 +249,10 @@ fn reviewed_presets_match_windows_shortcuts() {
         ("f1", "view.commandPalette"),
         ("ctrl+alt+up", "edit.addCursorAbove"),
         ("ctrl+alt+down", "edit.addCursorBelow"),
+        ("ctrl+pageUp", "file.previousTab"),
+        ("ctrl+pageDown", "file.nextTab"),
+        ("ctrl+shift+pageUp", "file.moveTabLeft"),
+        ("ctrl+shift+pageDown", "file.moveTabRight"),
     ];
     let notepad = [
         ("ctrl+shift+s", "file.saveAll"),

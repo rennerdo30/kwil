@@ -2553,6 +2553,8 @@ fn invoke(
             | "file.recent"
             | "file.nextTab"
             | "file.previousTab"
+            | "file.moveTabLeft"
+            | "file.moveTabRight"
             | "file.restoreSession"
     ) {
         return KeyResult::File(call.id);
@@ -3730,6 +3732,8 @@ mod tests {
             "file.recent",
             "file.nextTab",
             "file.previousTab",
+            "file.moveTabLeft",
+            "file.moveTabRight",
             "file.restoreSession",
         ] {
             let mut view = View::new(None);
