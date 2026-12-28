@@ -137,6 +137,12 @@ command = "file.nextTab"
 keys = "ctrl+pageUp"
 command = "file.previousTab"
 [[bindings]]
+keys = "ctrl+shift+pageUp"
+command = "file.moveTabLeft"
+[[bindings]]
+keys = "ctrl+shift+pageDown"
+command = "file.moveTabRight"
+[[bindings]]
 keys = "ctrl+shift+z"
 command = "edit.redo"
 context = "editor"

@@ -238,7 +238,13 @@ impl App {
         self.drag = None;
         self.selecting = false;
         self.sync_file_ui();
-        self.apply(Damage { full: true, status: true, ..Default::default() });
+        // A moved tab changes the strip and the status bar, never the text.
+        let strip_only = matches!(command, "file.moveTabLeft" | "file.moveTabRight");
+        if strip_only {
+            self.chrome_dirty = true;
+            self.update_hover();
+        }
+        self.apply(Damage { full: !strip_only, status: true, ..Default::default() });
         true
     }
 

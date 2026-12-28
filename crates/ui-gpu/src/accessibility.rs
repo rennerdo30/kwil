@@ -104,6 +104,23 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_tab_tells_its_place_and_leaves_the_text_alone() {
+        let mut app = start("text");
+        assert!(app.dispatch_file("file.new"));
+        let moved = app.view.active_id();
+        app.pending = Damage::default();
+        assert!(app.dispatch_file("file.moveTabLeft"));
+        assert!(!app.pending.full && app.chrome_dirty, "only the strip and the status bar change");
+        let snapshot = app.accessibility_snapshot(false);
+        let tab = |at: usize| &snapshot.nodes[&snapshot.nodes[&TABS].children()[at]];
+        assert_eq!(snapshot.nodes[&TABS].size_of_set(), Some(2));
+        assert_eq!((tab(0).position_in_set(), tab(1).position_in_set()), (Some(0), Some(1)));
+        assert_eq!((tab(0).is_selected(), app.view.active_id()), (Some(true), moved));
+        assert!(snapshot.nodes[&STATUS].label().unwrap().contains("Tab 1 of 2"));
+        document_ui::fixtures::settle_app(app);
+    }
+
+    #[test]
     fn pending_prepared_page_keeps_the_editor_text_provider_present() {
         let mut app = start("text awaiting layout");
         app.view.set_body_policy(kwil_view_model::ViewBodyPolicy::Prepared);
@@ -716,7 +733,8 @@ impl App {
                 }
             }
             tree.children(MENU, titles);
-            tree.insert(TABS, Role::TabList, "Documents", None);
+            let total = self.view.session().tabs().len();
+            tree.insert(TABS, Role::TabList, "Documents", None).set_size_of_set(total);
             let mut tabs = Vec::new();
             let old_tabs: BTreeMap<_, _> = previous
                 .into_iter()
@@ -727,7 +745,7 @@ impl App {
                     },
                 )
                 .collect();
-            for tab in self.view.session().tabs() {
+            for (index, tab) in self.view.session().tabs().iter().enumerate() {
                 // Session document IDs may span u64. Allocate accessibility
                 // identities independently and never reuse a retired tab ID.
                 let id = old_tabs.get(&tab.id.0).copied().unwrap_or_else(|| {
@@ -736,13 +754,14 @@ impl App {
                     id
                 });
                 let dirty = if self.view.tab_dirty(tab.id) { ", unsaved changes" } else { "" };
-                tree.insert(
+                let node = tree.insert(
                     id,
                     Role::Tab,
                     format!("{}{dirty}", self.view.tab_title(tab.id)),
                     Some(Target::Tab(tab.id)),
-                )
-                .set_selected(tab.id == self.view.active_id());
+                );
+                node.set_selected(tab.id == self.view.active_id());
+                node.set_position_in_set(index);
                 tabs.push(id);
             }
             tree.children(TABS, tabs);
