@@ -17,10 +17,12 @@ const WINDOW_BUTTONS: [NodeId; 3] = [NodeId(9), NodeId(10), NodeId(11)];
 const TAB_PLACE: NodeId = NodeId(12);
 const SEARCH: NodeId = NodeId(13);
 const SEARCH_STATUS: NodeId = NodeId(14);
+const FOLDER: NodeId = NodeId(15);
 const ROW: u64 = 1 << 32;
 const TAB: u64 = 2 << 32;
 const ITEM: u64 = 3 << 32;
 const FIND: u64 = 4 << 32;
+const ENTRY: u64 = 5 << 32;
 
 struct Handler {
     window: WindowId,
@@ -490,6 +492,7 @@ enum Target {
     Prompt(String),
     Query,
     Search(search_view::Target),
+    FolderRow(usize),
 }
 
 fn push_mapped_span(text: &mut String, positions: &mut Vec<u64>, span: &str, start: u64, end: u64, exact: bool) {
@@ -928,7 +931,26 @@ impl App {
                 .collect::<Vec<_>>()
                 .join("; ");
             tree.insert(STATUS, Role::Status, status, None).set_live(accesskit::Live::Polite);
-            root.extend([MENU, TABS, NEW_TAB, EDITOR]);
+            root.extend([MENU, TABS, NEW_TAB]);
+            if self.folder_shown() {
+                tree.insert(FOLDER, Role::Tree, self.folder.list.title(), None);
+                let mut rows = Vec::new();
+                for (index, name, open, selected) in self.folder_rows() {
+                    let id = NodeId(ENTRY + index as u64);
+                    let node = tree.insert(id, Role::TreeItem, name, Some(Target::FolderRow(index)));
+                    node.set_selected(selected);
+                    if let Some(open) = open {
+                        node.set_expanded(open);
+                    }
+                    if selected && self.folder.focused && !self.menu.state.is_open() {
+                        tree.focus = Some(id);
+                    }
+                    rows.push(id);
+                }
+                tree.children(FOLDER, rows);
+                root.push(FOLDER);
+            }
+            root.push(EDITOR);
             if self.search_panel.is_open() {
                 self.search_nodes(&mut tree);
                 root.push(SEARCH);
@@ -1321,6 +1343,11 @@ impl App {
                                     .position(|entry| matches!(entry, menu::Entry::Item(_, command) if *command == id))
                             {
                                 self.menu_set(menu::State::Open { menu, item: Some(item), keyboard: true }, true);
+                            }
+                        }
+                        Target::FolderRow(row) => {
+                            if request.action == Action::Click {
+                                self.folder_press(row);
                             }
                         }
                         Target::Search(target) => {

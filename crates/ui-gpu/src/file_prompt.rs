@@ -265,6 +265,7 @@ impl App {
         if let Some(root) = self.view.take_workspace_folder() {
             let _ = self.proxy.send_event(UserEvent::PaletteRoot(Ok(root)));
         }
+        self.folder_sync();
         self.sync_binary_input();
         if let Some(palette) = self.palette.as_mut().filter(|palette| palette.model().is_open()) {
             match palette.refresh_tabs(&self.view) {

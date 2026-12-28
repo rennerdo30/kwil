@@ -2,7 +2,7 @@
 //! completions address a document ID, never whichever tab happens to be active.
 use crate::document_worker::{DocumentRequest, DocumentResult, DocumentWorker};
 use crate::{CommandStatus, Damage, Editor, View, ViewBodyPolicy};
-use kwil_core_workspace::session::{DocumentId, Session};
+use kwil_core_workspace::session::{DocumentId, OpenFolder, Session};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
@@ -1352,6 +1352,7 @@ impl Workspace {
             tab.first_visible_line.hash(&mut hasher);
             tab.first_byte_column.hash(&mut hasher);
         }
+        self.session.folder().hash(&mut hasher);
         self.session.recent().len().hash(&mut hasher);
         for path in self.session.recent() {
             path.hash(&mut hasher);
@@ -2446,11 +2447,15 @@ impl Workspace {
         match result {
             DocumentResult::FolderReady(result) => match result {
                 Ok(root) => {
-                    self.set_notice(format!("Workspace folder: {}", root.display()));
+                    self.set_notice(String::new());
+                    // The same folder again keeps what is expanded in it.
+                    if self.session.folder().is_none_or(|folder| folder.root != root) {
+                        self.set_open_folder(Some(OpenFolder { root: root.clone(), expanded: Vec::new() }));
+                    }
                     self.files.folder = Some(root);
                 }
                 Err(error) => {
-                    self.set_notice(format!("Open Folder: {error}"));
+                    self.set_notice(format!("The folder was not opened: {error}"));
                 }
             },
             DocumentResult::SourceBarrier(_) => {
@@ -3098,12 +3103,18 @@ impl Workspace {
         }
         let old_tabs = self.session.tabs().to_vec();
         let old_active = self.active_id();
+        let open_folder = self.session.folder().cloned();
         let mut old_views = std::mem::take(&mut self.views);
         // Only bounded display state is discarded. Editor/backing ownership
         // remains in old_views while document identities are remapped below.
         self.hex = HexFlow::default();
         self.input_epoch = self.input_epoch.wrapping_add(1);
         self.session = prepared.session;
+        // A folder opened while the session was loading wins over the saved one.
+        match open_folder {
+            Some(folder) => self.set_open_folder(Some(folder)),
+            None => self.files.folder = self.session.folder().map(|folder| folder.root.clone()),
+        }
         for (id, document) in prepared.documents {
             let tab = self.session.tabs().iter().find(|t| t.id == id).unwrap().clone();
             let mut view = View::new(None);
@@ -3567,8 +3578,12 @@ impl Workspace {
             }
             return std::ops::ControlFlow::Continue(Damage::default());
         }
+        // An opening flight ends without a document when its path is a folder.
         if matches!(&result, Ok(None))
-            && !matches!(self.binary.flights[&id].phase, BinaryPhase::Resolving(BinaryChoice::Cancel))
+            && !matches!(
+                self.binary.flights[&id].phase,
+                BinaryPhase::Opening | BinaryPhase::Resolving(BinaryChoice::Cancel)
+            )
         {
             return std::ops::ControlFlow::Continue(Damage::default());
         }
@@ -5597,7 +5612,10 @@ impl Workspace {
     /// Capture only native-chooser prompt kinds. TUI's String path stays intact.
     pub fn native_file_prompt(&self) -> Option<NativeFilePrompt> {
         let prompt = self.files.prompt.as_ref()?;
-        if !matches!(prompt.kind, FilePromptKind::Open | FilePromptKind::SaveAs | FilePromptKind::SaveUncompressedAs) {
+        if !matches!(
+            prompt.kind,
+            FilePromptKind::Open | FilePromptKind::Folder | FilePromptKind::SaveAs | FilePromptKind::SaveUncompressedAs
+        ) {
             return None;
         }
         Some(NativeFilePrompt {
@@ -5638,7 +5656,9 @@ impl Workspace {
             self.cancel_native_file_prompt(ticket);
             return Err(io::Error::other("Document or file action changed while choosing a path; retry"));
         }
-        if !path.is_absolute() || path.file_name().is_none() {
+        // A drive root is a folder without a name of its own.
+        let folder = ticket.kind == FilePromptKind::Folder;
+        if !path.is_absolute() || (path.file_name().is_none() && !folder) {
             self.cancel_native_file_prompt(ticket);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -5646,6 +5666,9 @@ impl Workspace {
             ));
         }
         self.files.prompt = None;
+        if folder {
+            return self.open_folder(path);
+        }
         let hex = std::mem::take(&mut self.hex.prompt);
         let compare = std::mem::take(&mut self.compare.prompt);
         let folder_path = path.clone();

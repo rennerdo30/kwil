@@ -306,6 +306,14 @@ pub const SCHEMA: &[SettingSpec] = &[
         |s| SettingValue::Integer(s.files.journal_interval_seconds.into())
     ),
     spec!(
+        "folder.show_list",
+        "Folder list",
+        Files,
+        "Show the files of the open folder beside the text.",
+        SettingKind::Bool,
+        |s| SettingValue::Bool(s.folder.show_list)
+    ),
+    spec!(
         "search.regex",
         "Regular expressions",
         Search,

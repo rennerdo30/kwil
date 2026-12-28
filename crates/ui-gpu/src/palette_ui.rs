@@ -324,6 +324,7 @@ impl App {
                 self.close_language();
                 if self.dispatch_format(command)
                     || self.dispatch_language(command)
+                    || self.dispatch_folder(command)
                     || self.dispatch_logs(command)
                     || self.dispatch_markdown(command)
                     || self.dispatch_search(command)

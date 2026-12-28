@@ -3,6 +3,9 @@
 //! Run `walk` on a parent-owned worker, streaming each path directly into the
 //! palette's bounded feed. Returning `ControlFlow::Break` stops discovery; the
 //! cancellation token is also checked before each iterator advance and callback.
+use std::collections::BinaryHeap;
+use std::ffi::OsString;
+use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -69,16 +72,8 @@ pub fn walk(
         report.end = WalkEnd::Cancelled;
         return report;
     }
-    let mut walker = ignore::WalkBuilder::new(root);
-    walker
-        .hidden(false)
-        .follow_links(false)
-        .parents(true)
-        .git_global(false)
-        .require_git(false)
-        .max_depth(Some(limits.max_depth));
     // This iterator is single-threaded: the caller owns the worker budget.
-    let mut entries = walker.build();
+    let mut entries = walker(root, limits.max_depth).build();
     loop {
         if cancel.is_cancelled() {
             report.end = WalkEnd::Cancelled;
@@ -122,6 +117,59 @@ pub fn walk(
         }
     }
     report
+}
+
+/// The ignore rules every view of a folder shares.
+fn walker(root: &Path, max_depth: usize) -> ignore::WalkBuilder {
+    let mut walker = ignore::WalkBuilder::new(root);
+    walker
+        .hidden(false)
+        .follow_links(false)
+        .parents(true)
+        .git_global(false)
+        .require_git(false)
+        .max_depth(Some(max_depth));
+    walker
+}
+
+/// One level of a folder, each part sorted by name without regard to case.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listing {
+    pub folders: Vec<OsString>,
+    pub files: Vec<OsString>,
+    /// Entries beyond the limit exist.
+    pub more: bool,
+}
+
+/// Reads one level for display, folders before files, with the same ignore
+/// rules as `walk` and without `.git`. Keeps only the first `limit` entries in
+/// that order while reading, so a huge folder costs time but no memory.
+pub fn list(folder: &Path, limit: usize, cancel: &Cancellation) -> io::Result<Listing> {
+    // The walker reports an unreadable root as one of its entries; ask first.
+    drop(std::fs::read_dir(folder)?);
+    let mut first = BinaryHeap::with_capacity(limit.min(1024) + 1);
+    let mut more = false;
+    for entry in walker(folder, 1).build() {
+        if cancel.is_cancelled() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        let Ok(entry) = entry else { continue };
+        let Some(kind) = entry.file_type().filter(|_| entry.depth() == 1) else { continue };
+        let name = entry.file_name();
+        if !(kind.is_dir() && name != ".git" || kind.is_file()) {
+            continue;
+        }
+        first.push((kind.is_file(), name.to_string_lossy().to_lowercase(), name.to_owned()));
+        if first.len() > limit {
+            first.pop();
+            more = true;
+        }
+    }
+    let mut listing = Listing { more, ..Listing::default() };
+    for (file, _, name) in first.into_sorted_vec() {
+        if file { &mut listing.files } else { &mut listing.folders }.push(name);
+    }
+    Ok(listing)
 }
 
 #[cfg(test)]
@@ -177,6 +225,31 @@ mod tests {
             ControlFlow::Continue(())
         });
         assert!(!nested.contains(&f.0.join("nested/hidden.tmp")), "parent .gitignore applies to nested root");
+    }
+
+    #[test]
+    fn listing_shows_one_sorted_level_with_the_catalogue_rules() {
+        let f = Fixture::new();
+        for folder in ["beta", "Alpha", ".git", "build", "nested"] {
+            fs::create_dir(f.0.join(folder)).unwrap();
+        }
+        fs::write(f.0.join(".gitignore"), "build/\n*.tmp\n").unwrap();
+        for name in ["b.txt", "A.txt", "x.tmp", "nested/deep.txt", "nested/y.tmp", "beta/z"] {
+            fs::write(f.0.join(name), "").unwrap();
+        }
+        let cancel = Cancellation::default();
+        let names = |list: &[OsString]| list.iter().map(|name| name.to_str().unwrap().to_owned()).collect::<Vec<_>>();
+        let all = list(&f.0, 100, &cancel).unwrap();
+        assert_eq!(names(&all.folders), ["Alpha", "beta", "nested"]);
+        assert_eq!(names(&all.files), [".gitignore", "A.txt", "b.txt"]);
+        assert!(!all.more);
+        let few = list(&f.0, 4, &cancel).unwrap();
+        assert_eq!((few.folders, names(&few.files), few.more), (all.folders, vec![".gitignore".to_owned()], true));
+        let nested = list(&f.0.join("nested"), 100, &cancel).unwrap();
+        assert_eq!(names(&nested.files), ["deep.txt"], "ignore files of parent folders apply");
+        assert!(list(&f.0.join("missing"), 100, &cancel).is_err());
+        cancel.cancel();
+        assert!(list(&f.0, 100, &cancel).is_err());
     }
 
     #[test]

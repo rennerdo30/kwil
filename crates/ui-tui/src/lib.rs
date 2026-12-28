@@ -2520,6 +2520,10 @@ fn invoke(
     if call.id == "view.retryWrap" {
         return KeyResult::RetryWrap;
     }
+    if call.id == "view.toggleFolderList" {
+        view.set_notice("The folder list is part of the window; use Find File here".into());
+        return KeyResult::Changed(true);
+    }
     if matches!(call.id, "view.zoomIn" | "view.zoomOut" | "view.zoomReset") {
         view.set_notice("Terminal font size is controlled by your terminal; use its zoom shortcuts".into());
         return KeyResult::Changed(true);
@@ -2537,6 +2541,7 @@ fn invoke(
         call.id,
         "file.new"
             | "file.openFolder"
+            | "file.closeFolder"
             | "file.setEncoding"
             | "file.setLineEnding"
             | "file.reload"
@@ -3722,6 +3727,7 @@ mod tests {
             "file.reload",
             "file.keepChanges",
             "file.openFolder",
+            "file.closeFolder",
             "file.new",
             "file.open",
             "file.saveAs",

@@ -1196,6 +1196,7 @@ impl DocumentWorker {
                             complete(DocumentResult::CapacityAvailable);
                         }
                         DocumentRequest::OpenChecked { ticket, path, file } => {
+                            let opened = path.clone();
                             let detected = if storage.is_some() {
                                 {
                                     binary.threshold = preferences.threshold;
@@ -1209,6 +1210,12 @@ impl DocumentWorker {
                             match detected {
                                 Ok(binary_offer::Detection::Offer(offer)) => {
                                     complete(DocumentResult::BinaryOffer(offer))
+                                }
+                                // `kwil <folder>` and a dropped folder arrive as
+                                // paths to open; only this worker can tell.
+                                Err(_) if opened.is_dir() => {
+                                    complete(DocumentResult::FolderReady(Ok(opened)));
+                                    complete(DocumentResult::CheckedOpened { ticket, result: Ok(None) });
                                 }
                                 other => {
                                     let result = other.and_then(|detected| {

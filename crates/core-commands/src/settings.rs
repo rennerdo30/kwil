@@ -111,6 +111,7 @@ group!(FilesSettings {
     restore_session: bool = true,
     journal_interval_seconds: u32 = 3
 });
+group!(FolderSettings { show_list: bool = true });
 group!(UndoSettings { memory_limit_bytes: u64 = 64 * 1024 * 1024, persist: bool = false });
 group!(SearchSettings { regex: bool = false, case_sensitive: bool = false, whole_word: bool = false,
     in_selection: bool = false, include: Vec<String> = Vec::new(), exclude: Vec<String> = Vec::new() });
@@ -145,6 +146,7 @@ group!(Settings {
     render: RenderSettings = RenderSettings::default(), update: UpdateSettings = UpdateSettings::default(),
     font: FontSettings = FontSettings::default(), theme: ThemeSettings = ThemeSettings::default(),
     editor: EditorSettings = EditorSettings::default(), files: FilesSettings = FilesSettings::default(),
+    folder: FolderSettings = FolderSettings::default(),
     undo: UndoSettings = UndoSettings::default(), search: SearchSettings = SearchSettings::default(),
     compare: CompareSettings = CompareSettings::default(), syntax: SyntaxSettings = SyntaxSettings::default(),
     log: LogSettings = LogSettings::default(), formatters: BTreeMap<String, Formatter> = BTreeMap::new()

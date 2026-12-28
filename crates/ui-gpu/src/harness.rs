@@ -131,7 +131,7 @@ pub(crate) enum Step {
     InputOwnership,
     InputOwnershipMenu,
     UsabilityCapture(&'static str),
-    /// One state of the search surfaces (see `search_step`).
+    /// One state of the search surfaces or the folder list (see `search_step`).
     Search(&'static str),
     /// Click and wheel on a palette that lies over the Apply button.
     CoveredApply,
@@ -488,6 +488,34 @@ pub(crate) fn start(proxy: super::HostProxy) {
             (900, Step::UsabilityCapture("search-find-100.bmp")),
             (100, Step::Search("files")),
             (900, Step::UsabilityCapture("search-dock-100.bmp")),
+            (100, Step::End),
+        ];
+        let folder = [
+            (1800, Step::DismissSetup),
+            (200, Step::Search("open-folder")),
+            (600, Step::Search("expand")),
+            (500, Step::UsabilityCapture("folder-list.bmp")),
+            (100, Step::Search("files")),
+            (600, Step::Search("next-result")),
+            (500, Step::UsabilityCapture("folder-list-search.bmp")),
+            (100, Step::Search("vertical")),
+            (500, Step::UsabilityCapture("folder-list-vertical-search.bmp")),
+            (100, Step::Search("close-search")),
+            (400, Step::UsabilityCapture("folder-list-vertical.bmp")),
+            (100, Step::Search("800")),
+            (700, Step::UsabilityCapture("folder-list-vertical-800.bmp")),
+            (100, Step::Search("horizontal")),
+            (400, Step::UsabilityCapture("folder-list-800.bmp")),
+            (100, Step::Search("narrow")),
+            (700, Step::UsabilityCapture("folder-list-narrow.bmp")),
+            (100, Step::Search("scale")),
+            (900, Step::UsabilityCapture("folder-list-100.bmp")),
+            (100, Step::Command("view.toggleFolderList")),
+            (700, Step::Search("list-hidden")),
+            (100, Step::Command("view.toggleFolderList")),
+            (700, Step::Search("list-shown")),
+            (100, Step::Command("file.closeFolder")),
+            (400, Step::UsabilityCapture("folder-closed.bmp")),
             (100, Step::End),
         ];
         let placement =
@@ -861,6 +889,8 @@ pub(crate) fn start(proxy: super::HostProxy) {
             find.as_slice()
         } else if std::env::var_os("KWIL_SEARCH_PROBE").is_some() {
             search.as_slice()
+        } else if std::env::var_os("KWIL_FOLDER_PROBE").is_some() {
+            folder.as_slice()
         } else if std::env::var_os("KWIL_DESKTOP_WINDOW_PROBE").is_some() {
             desktop.as_slice()
         } else if std::env::var_os("KWIL_HANDBACK_PROBE").is_some() {
@@ -3046,6 +3076,16 @@ fn covered_apply(app: &mut App, el: &ActiveEventLoop) {
 /// Brings the search surfaces into one state worth a capture.
 fn search_step(app: &mut App, state: &str) {
     use kwil_view_model::search_panel::{SearchField, SearchInput};
+    // The fixture opens <project>/src/count.rs.
+    let project = |app: &App| {
+        let path = app.view.tab_path(app.view.active_id()).expect("an open file");
+        path.ancestors().find(|folder| folder.join("Cargo.toml").exists()).expect("the project folder").to_owned()
+    };
+    let tabs = |app: &mut App, layout| {
+        app.settings.tabs.layout = layout;
+        app.chrome_dirty = true;
+        app.apply(Damage { full: true, status: true, ..Default::default() });
+    };
     let query = |app: &mut App| {
         app.search_input(SearchInput::Focus(SearchField::Query));
         app.search_input(SearchInput::SelectAll);
@@ -3065,9 +3105,29 @@ fn search_step(app: &mut App, state: &str) {
             app.search_input(SearchInput::Text("tokens"));
         }
         "files" => {
-            app.set_search_root(PathBuf::from(std::env::var_os("KWIL_WORKSPACE_ROOT").unwrap()));
+            let root = project(app);
+            app.set_search_root(root);
             assert!(app.dispatch_search("search.findInFiles"));
             query(app);
+        }
+        "open-folder" => {
+            let root = project(app);
+            app.view.open_folder(root).unwrap();
+        }
+        "expand" => {
+            let source = project(app).join("src");
+            let row = app.folder.list.rows().iter().position(|row| row.path == source).expect("listed folder");
+            app.folder_press(row);
+        }
+        // The command saves the setting; the list follows the saved value.
+        "list-hidden" => assert!(!app.settings.folder.show_list && app.folder_area().is_none()),
+        "list-shown" => assert!(app.settings.folder.show_list && app.folder_area().is_some()),
+        "close-search" => app.search_input(SearchInput::Cancel),
+        "vertical" => tabs(app, kwil_core_commands::settings::TabLayout::Vertical),
+        "horizontal" => tabs(app, kwil_core_commands::settings::TabLayout::Horizontal),
+        "800" => {
+            let window = &app.gfx.as_ref().unwrap().window;
+            let _ = window.request_inner_size(winit::dpi::LogicalSize::new(800.0, 600.0));
         }
         "next-result" => {
             assert!(app.dispatch_search("search.nextResult"));

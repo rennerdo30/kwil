@@ -304,17 +304,26 @@ pub(super) struct Composition {
 }
 
 impl App {
-    /// Window regions, with the docked search panel taken off the body.
-    pub(super) fn layout(&self) -> chrome::Layout {
+    /// Window regions: the folder list comes off the left of the body, then the
+    /// docked search panel off its bottom.
+    fn regions(&self) -> (chrome::Layout, Option<Rect>, Option<Rect>) {
         let mut layout = chrome::layout(self.size, &self.ui, self.settings.tabs.layout);
-        if let Some(dock) = self.search_dock_area() {
+        let folder = self.folder_split(&mut layout);
+        let height = self.search_view.dock.height;
+        let dock = search_dock::area(&self.search_panel, layout.body, &self.ui, self.ch(), height);
+        if let Some(dock) = dock {
             layout.body.height -= dock.h;
         }
-        layout
+        (layout, folder, dock)
+    }
+    pub(super) fn layout(&self) -> chrome::Layout {
+        self.regions().0
+    }
+    pub(super) fn folder_area(&self) -> Option<Rect> {
+        self.regions().1
     }
     pub(super) fn search_dock_area(&self) -> Option<Rect> {
-        let body = chrome::layout(self.size, &self.ui, self.settings.tabs.layout).body;
-        search_dock::area(&self.search_panel, body, &self.ui, self.ch(), self.search_view.dock.height)
+        self.regions().2
     }
     /// The control under the pointer, unless something lies over it.
     pub(super) fn search_hover(&mut self) {
@@ -352,6 +361,7 @@ impl App {
     pub(super) fn chrome_font_changed(&mut self) {
         self.chrome_dirty = true;
         self.menu_dirty = true;
+        self.folder.dirty |= self.folder_shown();
         self.search_dirty |= self.search_panel.is_open();
     }
     /// The Find card lies over the text; the docked panel never does.
@@ -522,6 +532,7 @@ impl App {
             let _ = palette.input(kwil_view_model::palette_session::PaletteInput::Cancel);
         }
         self.menu_set(menu::State::Closed, false);
+        self.folder_focus(false);
         self.search_unfocused = false;
         self.search_origin = Origin::capture(&self.view);
         if self.search.is_none() {
@@ -1111,6 +1122,7 @@ impl App {
         }
     }
     fn search_focus(&mut self) {
+        self.folder_focus(false);
         if std::mem::take(&mut self.search_unfocused) {
             self.search_dirty = true;
         }
@@ -1198,6 +1210,7 @@ pub(crate) mod host_dispatch_tests {
                 last_cursor_row: None,
                 last_bracket_rows: None,
                 search_view: Default::default(),
+                folder: folder_ui::Host::new(&HostProxy::Test(tx.clone())),
                 goto: None,
                 goto_epoch: 0,
                 goto_reveal: None,
@@ -1303,14 +1316,14 @@ pub(crate) mod host_dispatch_tests {
             rx,
         )
     }
-    fn press(app: &mut App, key: Key, text: Option<&str>, mods: ModifiersState) {
+    pub(crate) fn press(app: &mut App, key: Key, text: Option<&str>, mods: ModifiersState) {
         app.mods = mods;
         app.key_after_settings(None, &HostKey { logical_key: key, text, repeat: false });
     }
     fn ctrl(app: &mut App, c: &str) {
         press(app, Key::Character(c.into()), None, ModifiersState::CONTROL);
     }
-    fn named(app: &mut App, key: NamedKey, shift: bool) {
+    pub(crate) fn named(app: &mut App, key: NamedKey, shift: bool) {
         press(app, Key::Named(key), None, if shift { ModifiersState::SHIFT } else { ModifiersState::empty() });
     }
     pub(crate) fn text(app: &mut App, value: &str) {
@@ -1336,10 +1349,12 @@ pub(crate) mod host_dispatch_tests {
                 crate::document_ui::fixtures::publish(app);
             }
             UserEvent::WrapReady => app.wrap_ready(),
+            UserEvent::FolderReady => app.folder_ready(),
+            UserEvent::PaletteRoot(Ok(root)) => app.set_search_root(root),
             _ => panic!("unexpected headless event"),
         }
     }
-    fn until(app: &mut App, rx: &Receiver<UserEvent>, ready: impl Fn(&App) -> bool) {
+    pub(crate) fn until(app: &mut App, rx: &Receiver<UserEvent>, ready: impl Fn(&App) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !ready(app) {
             let event = rx
@@ -1348,7 +1363,7 @@ pub(crate) mod host_dispatch_tests {
             dispatch(app, event);
         }
     }
-    fn worker_host(value: &str) -> (App, Receiver<UserEvent>, std::path::PathBuf) {
+    pub(crate) fn worker_host(value: &str) -> (App, Receiver<UserEvent>, std::path::PathBuf) {
         let (mut app, rx) = host("");
         let root = crate::test_support::directory("kwil-replace-host").unwrap();
         app.start_document_at(Some(root.clone()));
@@ -1362,7 +1377,7 @@ pub(crate) mod host_dispatch_tests {
         app.start_search();
         (app, rx, root)
     }
-    fn worker_stop(mut app: App, rx: Receiver<UserEvent>, root: std::path::PathBuf) {
+    pub(crate) fn worker_stop(mut app: App, rx: Receiver<UserEvent>, root: std::path::PathBuf) {
         until(&mut app, &rx, |app| {
             !app.view.search_replacement_pending()
                 && app.view.editor().is_none_or(|editor| !editor.has_pending_edit_receipt())

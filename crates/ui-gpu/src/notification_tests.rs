@@ -274,6 +274,7 @@ fn every_approved_value_intent_and_private_wake_is_explicitly_classified() {
         UserEvent::WrapReady,
         UserEvent::StartupFontReady,
         UserEvent::SearchReady,
+        UserEvent::FolderReady,
         UserEvent::PaletteReady,
         UserEvent::SettingsPanelReady,
         UserEvent::WelcomeReady,

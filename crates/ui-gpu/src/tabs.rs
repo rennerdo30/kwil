@@ -140,7 +140,7 @@ pub(super) fn ids(view: &Workspace) -> Vec<kwil_view_model::SessionDocumentId> {
 #[allow(clippy::too_many_arguments)]
 pub(super) fn frame(
     view: &Workspace,
-    size: (usize, usize),
+    layout: chrome::Layout,
     m: &Metrics,
     ch: usize,
     kind: TabLayout,
@@ -148,7 +148,6 @@ pub(super) fn frame(
     hover: Hover,
     title: titlebar::State,
 ) -> Frame {
-    let layout = chrome::layout(size, m, kind);
     let tabs = view.session().tabs();
     // Same dirty rule as the workspace title, so the dot never disagrees with it.
     let dirty: Vec<bool> = tabs
@@ -503,8 +502,8 @@ mod tests {
                 assert!(contrast(bg, fg) >= 4.5, "{scheme:?} {kind:?} menu text {:.2}", contrast(bg, fg));
             }
             // The drawn tab has both: the accent line, then the active surface.
-            let frame =
-                frame(&workspace, (800, 600), &m, 18, TabLayout::Horizontal, None, Hover::None, Default::default());
+            let layout = chrome::layout((800, 600), &m, TabLayout::Horizontal);
+            let frame = frame(&workspace, layout, &m, 18, TabLayout::Horizontal, None, Hover::None, Default::default());
             let mut pixels = vec![0; 800 * 600];
             draw(&frame, &mut pixels, 800, None, &theme, &m);
             let slot = frame.geometry.slots.iter().find(|slot| slot.active).unwrap().area;
@@ -519,8 +518,8 @@ mod tests {
         workspace.file_command("file.new").unwrap();
         workspace.execute("edit.insert", &CommandArgs { text: Some("x".into()), ..Default::default() }, 1).unwrap();
         let m = Metrics::new(1.0);
-        let frame =
-            frame(&workspace, (1000, 700), &m, 18, TabLayout::Horizontal, None, Hover::None, Default::default());
+        let layout = chrome::layout((1000, 700), &m, TabLayout::Horizontal);
+        let frame = frame(&workspace, layout, &m, 18, TabLayout::Horizontal, None, Hover::None, Default::default());
         assert_eq!(frame.titles.len(), 2);
         assert!(frame.dirty[1] && !frame.titles[1].starts_with('*'), "dirty state is a dot, not a '* ' prefix");
         assert!(frame.titles.iter().all(|title| !title.contains("[x]")));
@@ -548,7 +547,8 @@ mod tests {
             let m = Metrics::new(scale);
             for kind in [TabLayout::Horizontal, TabLayout::Vertical] {
                 let size = (m.dip(1200.0), m.dip(700.0));
-                let mut frame = frame(&workspace, size, &m, 18, kind, None, Hover::None, Default::default());
+                let layout = chrome::layout(size, &m, kind);
+                let mut frame = frame(&workspace, layout, &m, 18, kind, None, Hover::None, Default::default());
                 let slots: Vec<_> = frame.geometry.slots.iter().map(|slot| slot.area).collect();
                 let press = (slots[1].x + 10, slots[1].y + 5);
                 let mut drag = Drag::new(ids[1], press);
@@ -589,7 +589,8 @@ mod tests {
         for kind in [TabLayout::Horizontal, TabLayout::Vertical] {
             workspace.activate(ids[10]);
             let shown = |workspace: &Workspace| {
-                frame(workspace, (600, 320), &m, 18, kind, None, Hover::None, Default::default())
+                let layout = chrome::layout((600, 320), &m, kind);
+                frame(workspace, layout, &m, 18, kind, None, Hover::None, Default::default())
             };
             let before = shown(&workspace);
             let g = &before.geometry;

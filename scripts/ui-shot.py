@@ -129,8 +129,9 @@ def sample_smoke(output):
 
 
 def sample_folder(output):
-    # A small project: a few files that share words, one level of folders.
-    workspace = output / "workspace"
+    # A small project: a few files that share words, one level of folders. It
+    # is not the workspace root, where the hidden run keeps its recovery files.
+    workspace = output / "word-tools"
     source = workspace / "src"
     source.mkdir(parents=True)
     (workspace / "logs").mkdir()
@@ -147,6 +148,8 @@ def sample_folder(output):
 # name: (environment, fixture, settings, what it captures)
 PROBES = {
     "search": ({"KWIL_SEARCH_PROBE": "1"}, sample_folder, SETTINGS_DEFAULT, "find card, replace, docked folder search, preview, narrow and 100%"),
+    "folder": ({"KWIL_FOLDER_PROBE": "1"}, sample_folder, SETTINGS_DEFAULT, "folder list with search, vertical tabs, 800 px, narrow, 100%"),
+    "folder-light": ({"KWIL_FOLDER_PROBE": "1"}, sample_folder, SETTINGS_LIGHT, "the folder probe in the light theme"),
     "search-light": ({"KWIL_SEARCH_PROBE": "1"}, sample_folder, SETTINGS_LIGHT, "the search probe in the light theme"),
     "usability": ({"KWIL_UI_USABILITY_CAPTURE": "1"}, sample_code, SETTINGS_DEFAULT, "menu, zoom, settings, keymap, palette"),
     "menus": ({"KWIL_MENUS_PROBE": "1"}, sample_code, SETTINGS_DEFAULT, "every menu, word wrap and whitespace toggles, context menu"),

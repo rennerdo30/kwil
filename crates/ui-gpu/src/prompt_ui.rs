@@ -161,7 +161,10 @@ pub(super) fn draw(
         prompt.kind.choices().iter().map(Path::new).collect()
     };
     let native_dialog = native_dialog
-        && matches!(prompt.kind, FilePromptKind::Open | FilePromptKind::SaveAs | FilePromptKind::SaveUncompressedAs);
+        && matches!(
+            prompt.kind,
+            FilePromptKind::Open | FilePromptKind::Folder | FilePromptKind::SaveAs | FilePromptKind::SaveUncompressedAs
+        );
     draw_card(prompt.kind, prompt.generation, &recent, text, pixels, size, font, theme, m, native_dialog, view)
 }
 
