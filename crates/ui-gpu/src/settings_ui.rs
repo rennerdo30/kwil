@@ -2458,6 +2458,7 @@ impl App {
                 Some(panel) => panel.toggle(setting).map(drop),
                 None => Err("Settings are starting; try again shortly".into()),
             };
+            self.settings_toggle_pending = result.is_ok();
             if let Err(error) = result {
                 let damage = self.view.set_notice(error);
                 self.apply(damage);
@@ -2512,6 +2513,18 @@ impl App {
         }
         self.palette_redraw();
         true
+    }
+
+    /// The settings window shows its own errors; a menu toggle has only the
+    /// status bar to say that the change could not be saved.
+    pub(super) fn setting_toggle_saved(&mut self) {
+        let Some(panel) = self.settings_panel.as_ref().filter(|_| self.settings_toggle_pending) else { return };
+        let error = panel.last_error().map(|error| format!("Couldn't save the setting: {error}"));
+        self.settings_toggle_pending = error.is_none() && panel.is_saving();
+        if let Some(error) = error {
+            let damage = self.view.set_notice(error);
+            self.apply(damage);
+        }
     }
 
     pub(super) fn settings_input(&mut self, input: SettingsInput<'_>) {

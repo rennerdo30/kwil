@@ -445,7 +445,7 @@ pub(super) struct MenuBar {
     pub reveal: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Tool {
     pub rect: Rect,
     pub icon: icons::Icon,
@@ -1554,6 +1554,22 @@ mod tests {
         let m = Metrics::new(1.0);
         assert!(check_width(title_for('v').unwrap(), &m) > 0);
         assert_eq!(check_width(title_for('f').unwrap(), &m), 0, "menus without toggles stay flush left");
+    }
+
+    #[test]
+    fn undo_and_redo_follow_the_document_history() {
+        let (mut app, _events) = crate::search_ui::host_dispatch_tests::host("");
+        let state = |app: &App| {
+            let available = app.menu_available();
+            (enabled(&available, "edit.undo"), enabled(&available, "edit.redo"))
+        };
+        assert_eq!(state(&app), (false, false), "an untouched document has nothing to undo");
+        app.edit(input::Action::Text("text".into()));
+        assert_eq!(state(&app), (true, false));
+        app.edit(input::Action::Command("edit.undo"));
+        assert_eq!(state(&app), (false, true));
+        app.edit(input::Action::Command("edit.redo"));
+        assert_eq!(state(&app), (true, false));
     }
 
     #[test]

@@ -984,6 +984,24 @@ mod tests {
         }
     }
     #[test]
+    fn the_saved_command_shows_the_file_left_and_the_editor_right() {
+        let fixture = Fixture::new(b"one\ntwo\n");
+        let file = kwil_core_workspace::open_for_editing(&fixture.0).unwrap();
+        file.build_index(1).unwrap();
+        let mut view = Workspace::new(View::new(Some((fixture.0.clone(), file)))).unwrap();
+        let (tx, rx) = mpsc::channel();
+        view.compare.set_wake(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        view.execute("edit.insert", &CommandArgs { text: Some("new\n".into()), ..Default::default() }, 1).unwrap();
+        assert!(view.compare_command("compare.saved"));
+        rx.recv_timeout(std::time::Duration::from_secs(60)).unwrap();
+        assert!(view.poll_compare() && view.compare.against_saved);
+        let page = view.compare.page.as_ref().unwrap();
+        let added = page.rows.iter().find(|row| row.text[1] == b"new").expect("typed text is on the right");
+        assert_eq!((added.kind, added.left, added.right), (Kind::Insert, None, Some(0)));
+    }
+    #[test]
     fn compare_open_prompt_preserves_tab_and_discards_closed_completion() {
         let fixture = Fixture::new(b"disk\n");
         let mut view = workspace("buffer\n");

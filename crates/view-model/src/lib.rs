@@ -812,12 +812,13 @@ impl View {
         &self.notice
     }
 
-    /// Zero-based caret coordinates.
+    /// Zero-based caret coordinates. None when the column is too far into a
+    /// long line to be counted here; before editing starts, the first line shown.
     pub fn status_position(&self) -> Option<(u64, u64)> {
-        self.editor
-            .as_ref()
-            .and_then(|editor| editor.position_at(editor.primary_cursor().head).ok())
-            .or_else(|| self.file.as_ref().map(|_| (self.top, 0)))
+        match &self.editor {
+            Some(editor) => editor.position_at(editor.primary_cursor().head).ok(),
+            None => self.file.as_ref().map(|_| (self.top, 0)),
+        }
     }
 
     /// Background line-index progress while the line count is still unknown.

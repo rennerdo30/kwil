@@ -196,7 +196,7 @@ impl App {
         if id == "view.retryWrap" {
             if !self.wrap_retry_shutdown() {
                 if let Err(error) = self.wrap_retry() {
-                    self.wrap_notice(format!("Wrapped retry refused: {error}"));
+                    self.wrap_notice(format!("Couldn't wrap the text: {error}"));
                 }
                 self.wrap_lend_source();
             }
@@ -265,7 +265,7 @@ impl App {
             }
         }
         if let Some(error) = failure {
-            let notice = format!("Wrapped syntax unavailable: {error}");
+            let notice = format!("No syntax colours for this view: {error}");
             if self.view.notice() != notice {
                 self.wrap_notice(notice);
             }
@@ -278,7 +278,7 @@ impl App {
             let host = self.wrap.shared.as_ref()?;
             let visual = host.visual_cursors()?.get(host.primary_index()?)?;
             let point = page.source_to_screen(cursor.head, visual.head_affinity)?;
-            Some((page.rows().get(point.row)?.logical_line, logical_column(page, point)))
+            Some((page.rows().get(point.row)?.logical_line, page.logical_column(point)))
         });
         let (notice, mut segments) = chrome::status_at(&self.view, self.zoom.percent(), position);
         if self.view.wrap_settlement_state() == WorkspaceWrapSettlementState::Failed
@@ -330,7 +330,7 @@ impl App {
             }) {
                 Ok(host) => self.wrap.shared = Some(host),
                 Err(error) => {
-                    self.wrap_notice(format!("Wrapped layout unavailable: {error}"));
+                    self.wrap_notice(format!("Couldn't wrap the text: {error}"));
                     return;
                 }
             }
@@ -340,7 +340,7 @@ impl App {
                 match WorkspaceWrapResultCell::new(self.wrap.shared.as_ref().expect("created host")) {
                     Ok(cell) => self.wrap.result_cell = Some(cell),
                     Err(error) => {
-                        self.wrap_notice(format!("Wrapped result admission failed: {error}"));
+                        self.wrap_notice(format!("Couldn't wrap the text: {error}"));
                         return;
                     }
                 }
@@ -348,7 +348,7 @@ impl App {
             match WorkspaceWrap::new(&mut self.view, self.wrap.shared.as_ref().expect("created host")) {
                 Ok(owner) => self.wrap.workspace = Some(owner),
                 Err(error) => {
-                    self.wrap_notice(format!("Wrapped source admission failed: {error}"));
+                    self.wrap_notice(format!("Couldn't wrap the text: {error}"));
                     return;
                 }
             }
@@ -356,7 +356,7 @@ impl App {
         let geometry = match self.wrap_geometry(LayoutGeometry::default()) {
             Ok(geometry) => geometry,
             Err(error) => {
-                self.wrap_notice(format!("Wrapped layout unavailable: {error}"));
+                self.wrap_notice(format!("Couldn't wrap the text: {error}"));
                 return;
             }
         };
@@ -366,7 +366,7 @@ impl App {
         match context.and_then(|context| self.wrap_sync(context)) {
             Ok(_) => {}
             Err(WrapError::Busy) => {} // fixed worker capacity wake owns retry
-            Err(error) => self.wrap_notice(format!("Wrapped layout synchronization failed: {error}")),
+            Err(error) => self.wrap_notice(format!("Couldn't wrap the text: {error}")),
         }
     }
 
@@ -384,7 +384,7 @@ impl App {
         }
         match owner.lend_source(&self.view, context, host) {
             Ok(()) | Err(WrapError::Busy) => {}
-            Err(error) => self.wrap_notice(format!("Wrapped source refused: {error}")),
+            Err(error) => self.wrap_notice(format!("Couldn't wrap the text: {error}")),
         }
     }
 
@@ -411,7 +411,7 @@ impl App {
                 Flow::Break((owner, host)) => {
                     self.wrap.workspace = Some(owner);
                     self.wrap.shared = Some(host);
-                    self.wrap_notice("Wrapped shutdown refused a mismatched owner".into());
+                    self.wrap_notice("Couldn't turn word wrap off. Close and reopen the file".into());
                     return false;
                 }
             }
@@ -460,7 +460,7 @@ impl App {
                 });
                 match self.document.live.transport.as_mut().unwrap().request_wrap_retry(timeout) {
                     Ok(token) => self.document.live.wrap_retry = Some(token),
-                    Err(reason) => self.wrap_notice(format!("Wrapped shutdown retry refused: {reason:?}")),
+                    Err(reason) => self.wrap_notice(format!("Couldn't turn word wrap off: {reason:?}")),
                 }
             }
             return true;
@@ -469,7 +469,7 @@ impl App {
             return false;
         }
         if let Err(error) = self.view.retry_wrap_settlement(std::time::Duration::from_secs(5)) {
-            self.wrap_notice(format!("Wrapped shutdown retry refused: {error}"));
+            self.wrap_notice(format!("Couldn't turn word wrap off: {error}"));
         }
         true
     }
@@ -522,7 +522,7 @@ impl App {
                 }
                 self.wrap.context = None;
                 self.wheel.clear();
-                self.wrap_notice(format!("Wrapped layout unavailable: {error}"));
+                self.wrap_notice(format!("Couldn't wrap the text: {error}"));
                 return Err(error);
             }
         };
@@ -651,7 +651,7 @@ impl App {
             match owner.drain_host(host, if live { self.view.editor_mut() } else { None }) {
                 Ok(update) => Flow::Continue(update),
                 Err(error) => {
-                    self.wrap_notice(format!("Wrapped layout stopped: {error}"));
+                    self.wrap_notice(format!("Word wrap stopped: {error}"));
                     self.wrap_queue_damage(Damage {
                         rows: (0..self.text_rows()).collect(),
                         status: true,
@@ -666,7 +666,7 @@ impl App {
         let update = match result {
             Flow::Continue(update) => update,
             Flow::Break(failure) => {
-                self.wrap_notice(format!("Wrapped layout stopped: {:?}", failure.error));
+                self.wrap_notice(format!("Word wrap stopped: {:?}", failure.error));
                 let failure = match self.wrap.workspace.as_mut() {
                     Some(owner) => match owner.retain_drain_failure(failure) {
                         Flow::Continue(()) => None,
@@ -704,7 +704,7 @@ impl App {
             self.wrap_queue_damage(damage);
         }
         if let Some(error) = update.failure {
-            self.wrap_notice(format!("Wrapped movement failed; retry or Escape: {error}"));
+            self.wrap_notice(format!("The cursor couldn't move there: {error}"));
         } else if let Some(progress) = update.progress {
             if progress.scanned >= SLOW_WRAP_BYTES && self.view.notice() != WRAPPING {
                 self.wrap_notice(WRAPPING.into());
@@ -806,7 +806,7 @@ impl App {
             return true;
         }
         if let Err(error) = self.wrap.shared.as_mut().expect("live host").navigate(motion, count, extend) {
-            self.wrap_notice(format!("Wrapped movement refused: {error:?}"));
+            self.wrap_notice(format!("The cursor couldn't move there: {error:?}"));
         }
         self.wrap_lend_source();
         true
@@ -835,7 +835,7 @@ impl App {
             && !self.mods.shift_key()
             && let Err(error) = self.wrap.shared.as_mut().expect("live host").scroll(vertical)
         {
-            self.wrap_notice(format!("Wrapped scroll refused: {error:?}"));
+            self.wrap_notice(format!("Couldn't scroll there: {error:?}"));
         }
         self.wrap_lend_source();
         true
@@ -891,7 +891,7 @@ impl App {
         let row = (self.pointer.1.saturating_sub(text.y) / ch).min(page.rows().len().saturating_sub(1));
         let cell = (self.pointer.0.saturating_sub(text.x) / cw).min(usize::from(page.key.geometry.columns));
         if let Err(error) = self.wrap.shared.as_mut().expect("live host").hit(row, cell, extend) {
-            self.wrap_notice(format!("Wrapped selection refused: {error}"));
+            self.wrap_notice(format!("Couldn't select that: {error}"));
         }
         self.wrap_lend_source();
         true
@@ -1090,18 +1090,6 @@ impl App {
 const WRAPPING: &str = "Wrapping long lines…";
 /// Wrapping less than this finishes too fast to be worth a message.
 const SLOW_WRAP_BYTES: u64 = 4 << 20;
-
-/// Zero-based column of `point` in its logical line, counted over the wrapped
-/// rows before it; None when the line starts above this page.
-fn logical_column(page: &LayoutPage, point: VisualPoint) -> Option<u64> {
-    let mut row = point.row;
-    let mut column = u64::from(point.cell);
-    while page.rows().get(row)?.continuation {
-        row = row.checked_sub(1)?;
-        column += page.atoms(row).last().map_or(0, |atom| u64::from(atom.cells.end));
-    }
-    Some(column)
-}
 
 fn atom_color(atom: &PaintAtom, spans: &[&kwil_view_model::highlighting::Span], fallback: u32) -> u32 {
     if atom.kind != AtomKind::Normal {
