@@ -117,6 +117,7 @@ mod tests {
         assert_eq!((tab(0).position_in_set(), tab(1).position_in_set()), (Some(0), Some(1)));
         assert_eq!((tab(0).is_selected(), app.view.active_id()), (Some(true), moved));
         assert!(snapshot.nodes[&STATUS].label().unwrap().contains("Tab 1 of 2"));
+        assert_eq!(app.view.notice(), "", "nothing on screen is covered");
         document_ui::fixtures::settle_app(app);
     }
 
@@ -914,8 +915,14 @@ impl App {
             // The compare summary moved from the status bar into the compare
             // header; screen readers still hear it in the live status region.
             let compare = if self.view.compare.open { self.view.compare.header() } else { String::new() };
+            // Sighted users see where the active tab stands; the live region
+            // says it, so moving or switching a tab is heard as well.
+            let place = match self.view.session().tabs().iter().position(|tab| tab.id == self.view.active_id()) {
+                Some(index) if total > 1 => format!("Tab {} of {total}", index + 1),
+                _ => String::new(),
+            };
             let status = std::iter::once(compare)
-                .chain(std::iter::once(notice))
+                .chain([notice, place])
                 .chain(segments.into_iter().map(|s| s.text))
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()

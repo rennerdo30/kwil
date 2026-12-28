@@ -242,7 +242,10 @@ impl App {
         let strip_only = matches!(command, "file.moveTabLeft" | "file.moveTabRight");
         if strip_only {
             self.chrome_dirty = true;
-            self.update_hover();
+            // After the pointer left the window its last place must stay dark.
+            if self.hover != chrome::Hover::None {
+                self.update_hover();
+            }
         }
         self.apply(Damage { full: !strip_only, status: true, ..Default::default() });
         true

@@ -2137,11 +2137,8 @@ impl Workspace {
             "file.moveTabLeft" | "file.moveTabRight" => {
                 let id = self.active_id();
                 let at = self.session.tabs().iter().position(|tab| tab.id == id).unwrap_or(0);
-                let last = self.session.tabs().len() - 1;
-                let to = if command == "file.moveTabLeft" { at.saturating_sub(1) } else { (at + 1).min(last) };
+                let to = if command == "file.moveTabLeft" { at.saturating_sub(1) } else { at + 1 };
                 self.session.move_tab(id, to);
-                // The only feedback for screen readers, and at the ends for everyone.
-                self.set_notice(format!("Tab {} of {}", to + 1, last + 1));
             }
             "file.close" => {
                 self.files.quit = false;
@@ -5392,7 +5389,7 @@ mod tests {
             assert!(workspace.file_command("file.moveTabRight").unwrap());
             assert_eq!(ids(&workspace), expected);
         }
-        assert_eq!(workspace.notice(), "Tab 3 of 3");
+        assert_eq!(workspace.notice(), "", "a move never covers a message or a prompt");
         assert_eq!((workspace.active_id(), workspace.input_epoch()), (c, epoch), "typing goes on undisturbed");
         // A drop writes the new order with the next session checkpoint.
         workspace.files.storage_ready = true;

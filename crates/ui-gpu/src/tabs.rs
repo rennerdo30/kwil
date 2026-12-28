@@ -57,9 +57,10 @@ pub(super) fn landing(from: usize, drop: usize) -> usize {
     if drop > from { drop - 1 } else { drop }
 }
 
-/// Puts the dragged tab, which is the active one, into its marked gap. Behind
-/// the previous-page arrow a wide tab may find no room and would start the page
-/// it came from again, so it moves on until it left the tabs it was shown with.
+/// Puts the dragged tab into its marked gap. Behind the previous-page arrow a
+/// wide tab may find no room and would start the page it came from again, so it
+/// moves on until it left the tabs it was shown with. Pages follow the active
+/// tab; when another one took over during the drag, the gap alone counts.
 pub(super) fn drop_tab(
     view: &mut Workspace,
     document: SessionDocumentId,
@@ -72,6 +73,7 @@ pub(super) fn drop_tab(
     let mut to = landing(from, drop);
     view.tab_action(kwil_view_model::TabAction::Move(document, to), &before)?;
     while drop < before.first
+        && view.active_id() == document
         && to > 0
         && neighbour.is_some_and(|id| shown(view).slots.iter().any(|slot| slot.document == id))
     {
@@ -631,8 +633,16 @@ mod tests {
         let after = shown(&workspace);
         assert!(after.slots.iter().any(|slot| slot.document == wide), "the moved tab stays visible");
         assert!(after.slots.iter().all(|slot| slot.document != stayed[0]), "it is on another page than before");
-        assert!(after.first + after.slots.len() <= before.first + 1, "and no further than the page before");
+        let place = |view: &Workspace| super::ids(view).iter().position(|id| *id == wide).unwrap();
+        assert!((before.first - 2..before.first).contains(&place(&workspace)), "and no further than the page before");
         assert_eq!(super::ids(&workspace).len(), ids.len());
+
+        // Ctrl+Tab during the drag: the pages show another tab, so only the gap counts.
+        workspace.tab_action(kwil_view_model::TabAction::Move(wide, 10), &before).unwrap();
+        workspace.activate(stayed[0]);
+        let before = shown(&workspace);
+        drop_tab(&mut workspace, wide, before.first - 1, shown).unwrap();
+        assert_eq!(place(&workspace), before.first - 1);
     }
 
     #[test]
