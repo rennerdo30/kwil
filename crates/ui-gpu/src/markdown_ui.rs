@@ -852,8 +852,7 @@ impl App {
     }
 }
 pub(super) fn preview_area(app: &App) -> Option<Rect> {
-    let body = chrome::layout(app.size, &app.ui, app.settings.tabs.layout).body;
-    let mut rect = tabs::rect(body);
+    let mut rect = tabs::rect(app.layout().body);
     match app.markdown_mode() {
         Mode::Text => None,
         Mode::Preview => Some(rect),

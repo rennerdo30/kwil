@@ -19,35 +19,58 @@ pub(super) struct Folder {
     cancel: Arc<AtomicBool>,
     pub(super) action: Option<(SearchKey, u64)>,
     closed: Option<(u64, u64)>,
-    last_error: Option<String>,
+    /// Files that were not replaced, with the reason. They stay listed after
+    /// the replacement until the next search or preview.
+    failures: Vec<SearchResultRow>,
+    pub(super) reports_failures: bool,
     files_first: u64,
     files_selected: usize,
 }
+/// Failures listed by name; the count still covers all of them.
+const MAX_FAILURES: usize = 1000;
+
 impl Folder {
     pub(super) fn reset(&mut self) {
         self.cancel.store(true, Ordering::Release);
         *self = Self::default();
     }
 }
+fn failure_row(label: String) -> SearchResultRow {
+    SearchResultRow { label, is_hit: false, included: None }
+}
 impl SearchPanel {
     pub fn folder_failed(&mut self, error: String) {
         let error = if self.folder.applying {
             format!(
-                "Replacement stopped: {} applied, {} skipped; remaining files not applied; {error}{}",
+                "Replacement stopped: {} applied, {} skipped; remaining files not applied; {error}",
                 counted(self.folder.applied, "file", "files"),
                 self.folder.skipped,
-                self.folder.last_error.as_ref().map_or(String::new(), |e| format!("; {e}"))
             )
         } else {
             error
         };
+        let failures = self.take_failures();
         self.folder.reset();
         self.pending = false;
         self.request_key = None;
         self.paint_key = None;
-        self.result_rows.clear();
+        self.report(failures);
         self.advance_epoch();
         self.error = Some(error);
+    }
+    fn take_failures(&mut self) -> Vec<SearchResultRow> {
+        let mut rows = std::mem::take(&mut self.folder.failures);
+        let more = self.folder.skipped.saturating_sub(rows.len() as u64);
+        if more != 0 {
+            rows.push(failure_row(format!("… and {} more", grouped(more))));
+        }
+        rows
+    }
+    /// List what was not replaced; an empty list shows the panel as before.
+    fn report(&mut self, failures: Vec<SearchResultRow>) {
+        self.folder.reports_failures = !failures.is_empty();
+        self.selected = 0;
+        self.result_rows = failures;
     }
     pub fn folder_preview(&self) -> bool {
         self.mode == SearchMode::Files && self.folder.plan.is_some()
@@ -299,7 +322,7 @@ impl SearchPanel {
             self.folder.applying = false;
             self.pending = false;
             self.status = format!(
-                "Replacement {}: {} applied, {} skipped, {} files excluded, {} excluded{}",
+                "Replacement {}: {} applied, {} skipped, {} files excluded, {} excluded",
                 if self.folder.cancel.load(Ordering::Acquire) {
                     "cancelled (remaining files not applied)"
                 } else {
@@ -309,13 +332,13 @@ impl SearchPanel {
                 self.folder.skipped,
                 self.folder.excluded.len(),
                 counted(plan.excluded_match_count() as u64, "match", "matches"),
-                self.folder.last_error.as_ref().map_or(String::new(), |e| format!("; {e}"))
             );
             self.folder.plan = None;
             session.cancel();
             self.request_key = None;
             self.paint_key = None;
-            self.result_rows.clear();
+            let failures = self.take_failures();
+            self.report(failures);
             self.advance_epoch();
             return Ok(());
         }
@@ -338,14 +361,12 @@ impl SearchPanel {
     ) -> Result<(), String> {
         if let Err(error) = result {
             self.folder.skipped += 1;
-            let errors = self.folder.last_error.get_or_insert_with(String::new);
-            if errors.len() < 4096 {
-                if !errors.is_empty() {
-                    errors.push_str("; ");
-                }
-                errors.push_str(&bounded_label(&error, 512));
-            } else if !errors.ends_with("further failures omitted") {
-                errors.push_str("; further failures omitted");
+            if self.folder.failures.len() < MAX_FAILURES {
+                // The error starts with the full path; the panel names the folder.
+                let root = self.result_root.as_ref().map_or(String::new(), |root| root.display().to_string());
+                let error = error.strip_prefix(&root).map_or(&*error, |rest| rest.trim_start_matches(['/', '\\']));
+                let error = error.strip_suffix("; skipped").unwrap_or(error);
+                self.folder.failures.push(failure_row(format!("Skipped {}", bounded_label(error, 512))));
             }
         } else {
             self.folder.applied += 1;

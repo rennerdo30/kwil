@@ -17,7 +17,10 @@ impl SearchPanel {
         session.state().tree.as_ref().filter(|_| self.shows_tree())
     }
     fn shows_tree(&self) -> bool {
-        self.mode == SearchMode::Files && !self.folder_preview() && !self.folder.previewing
+        self.mode == SearchMode::Files
+            && !self.folder_preview()
+            && !self.folder.previewing
+            && !self.folder.reports_failures
     }
     pub(super) fn tree_input(
         &mut self,
@@ -77,7 +80,8 @@ impl SearchPanel {
         self.error = None;
         let action = open.filter(|_| current).and_then(|row| {
             let (path, range, line_number) = tree.target(row)?;
-            Some(SearchAction::OpenFile { key: tree.key()?, path: path.to_owned(), range, line_number })
+            let found = tree.found(row);
+            Some(SearchAction::OpenFile { key: tree.key()?, path: path.to_owned(), range, line_number, found })
         });
         Some(Ok(SearchOutcome { focus_text: focus_text && action.is_some(), action, ..SearchOutcome::panel() }))
     }

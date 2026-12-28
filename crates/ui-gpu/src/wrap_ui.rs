@@ -1159,7 +1159,11 @@ fn paint_row(
     // Collect highlight backgrounds BEFORE drawing glyphs so glyphs keep full contrast.
     let mut bg_spans: Vec<BgSpan> = Vec::new();
     let search_color = crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::SearchMatch), SEARCH_BLEND);
+    // A selection that is exactly a match is the current one (see `frame_match`).
+    let mut selected_match = false;
     for hit in hits {
+        selected_match |=
+            !hit.is_empty() && cursors.iter().any(|c| hit == (c.anchor.min(c.head)..c.anchor.max(c.head)));
         for cells in page.selection_cells(row, hit) {
             let start = usize::from(cells.start).min(columns);
             let end = usize::from(cells.end).min(columns);
@@ -1168,7 +1172,12 @@ fn paint_row(
             }
         }
     }
-    let selection_color = crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::Selection), SELECTION_BLEND);
+    let selections = bg_spans.len();
+    let selection_color = if selected_match {
+        crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::SearchMatch), CURRENT_BLEND)
+    } else {
+        crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::Selection), SELECTION_BLEND)
+    };
     for cursor in cursors {
         for cells in page.selection_cells(row, cursor.anchor.min(cursor.head)..cursor.anchor.max(cursor.head)) {
             let start = usize::from(cells.start).min(columns);
@@ -1258,6 +1267,14 @@ fn paint_row(
                 }
             }
         }
+    }
+    for span in bg_spans[selections..].iter().filter(|_| selected_match) {
+        frame_match(
+            pixels,
+            stride,
+            Rect { x: text_x + span.start * cw, y, w: (span.end - span.start) * cw, h: height },
+            theme,
+        );
     }
     let cursor_color = theme_ui::rgb(theme, UiRole::Cursor);
     let caret_h = height.saturating_sub(2 * caret_ins).max(1);
