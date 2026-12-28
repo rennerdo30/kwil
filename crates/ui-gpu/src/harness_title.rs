@@ -12,8 +12,9 @@ use kwil_core_commands::{
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Title {
-    /// Opens the next fixture file.
-    Open,
+    /// Opens the next fixture file, unless one is still loading or this many
+    /// tabs are open. Repeated with room to spare, so a busy machine is fine.
+    Open(usize),
     /// Activates the tab with this index.
     Activate(usize),
     HoverTab(usize),
@@ -40,10 +41,12 @@ pub(crate) enum Title {
     Scale(f64),
 }
 
-const OPEN: (u64, Step) = (150, Step::Title(Title::Open));
+const FEW_TABS: usize = 4;
+const MANY_TABS: usize = 20;
 
 pub(super) fn steps() -> Vec<(u64, Step)> {
-    [START, &[OPEN; 3], FEW, &[OPEN; 16], MANY].concat()
+    let open = |tabs| (100, Step::Title(Title::Open(tabs)));
+    [START, &[open(FEW_TABS); 9], FEW, &[open(MANY_TABS); 48], MANY].concat()
 }
 
 const START: &[(u64, Step)] = &[
@@ -113,14 +116,16 @@ pub(super) fn step(app: &mut App, el: &ActiveEventLoop, output: Option<&Path>, a
         "a hidden run never takes the focus"
     );
     match action {
-        Title::Open => {
+        Title::Open(tabs) => {
+            let open = app.view.session().tabs().len();
+            if open >= tabs || app.view.document_busy(app.view.active_id()) {
+                return;
+            }
             let root = PathBuf::from(std::env::var_os("KWIL_WORKSPACE_ROOT").expect("isolated workspace"));
             let mut files: Vec<_> =
                 std::fs::read_dir(root.join("files")).unwrap().map(|entry| entry.unwrap().path()).collect();
             files.sort();
-            let open = app.view.session().tabs().len();
             app.user_event(el, UserEvent::DroppedFile(files.swap_remove(open - 1)));
-            assert_eq!(app.view.session().tabs().len(), open + 1, "{}", app.view.status_text());
         }
         Title::Activate(index) => {
             let id = app.view.session().tabs()[index].id;
