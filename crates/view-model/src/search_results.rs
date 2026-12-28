@@ -2,12 +2,15 @@
 //! bounded list. The worker's spool keeps the complete stream and the count
 //! keeps running; this holds only what a person can scroll through, so a broad
 //! query over a large tree cannot fill the memory.
-use crate::{palette_session::display_text, search_session::counted};
+use crate::{
+    palette_session::display_text,
+    search_session::{ResultText, counted},
+};
 use kwil_core_search::{FileEvent, FileHit, worker::SearchKey};
 use std::{collections::HashMap, ops::Range, path::Path, sync::Arc};
 
 /// Matching lines (and unreadable files) the list keeps.
-pub const MAX_RESULTS: usize = 10_000;
+pub const MAX_RESULTS: usize = kwil_core_search::ORDERED_RESULTS;
 /// Highlighted matches per line.
 const MAX_RANGES: usize = 16;
 
@@ -23,6 +26,7 @@ pub struct ResultLine {
     /// First match in original file bytes, the range an open action carries.
     first_match: Range<u64>,
     text: Vec<u8>,
+    whole: bool,
     ranges: Vec<Range<usize>>,
     /// The line has text before the preview.
     cut: bool,
@@ -36,8 +40,13 @@ impl ResultLine {
             first_match: hit.line_offset + first.start as u64..hit.line_offset + first.end as u64,
             ranges: hit.preview_ranges(MAX_RANGES),
             cut: hit.preview_offset != 0,
+            whole: !hit.line_truncated,
             text: hit.line,
         }
+    }
+    /// What the line said when it was found.
+    pub(crate) fn found(&self) -> Option<ResultText> {
+        ResultText::new(&self.text, self.whole)
     }
 
     /// At most `columns` characters around the first match, as display text
@@ -109,6 +118,8 @@ pub struct ResultTree {
     selected: Option<ResultRow>,
     /// The user moved or folded something: the order must not change any more.
     touched: bool,
+    /// The rows were put into their final order.
+    sorted: bool,
 }
 
 impl ResultTree {
@@ -158,13 +169,22 @@ impl ResultTree {
             }
         }
     }
-    /// Parallel workers finish files in any order. Sort the complete list once,
-    /// unless the user already works with it.
-    pub(crate) fn finish(&mut self) {
-        if !self.touched {
-            self.files.sort_by(|a, b| a.path.cmp(&b.path));
-            self.by_path.clear();
+    /// Rows painted before the final order may show other files.
+    pub fn is_sorted(&self) -> bool {
+        self.sorted
+    }
+    /// Parallel workers finish files in any order. Put the complete list into
+    /// the order the search worker sorted, unless the user already works with it.
+    pub(crate) fn finish(&mut self, order: &[u32]) {
+        if self.touched || self.sorted || order.len() != self.files.len() {
+            return;
         }
+        let mut files: Vec<_> = std::mem::take(&mut self.files).into_iter().map(Some).collect();
+        self.files = order.iter().filter_map(|index| files.get_mut(*index as usize)?.take()).collect();
+        // Never lose a file, whatever the order says.
+        self.files.extend(files.into_iter().flatten());
+        self.by_path.clear();
+        self.sorted = true;
     }
     fn file(&mut self, path: &Path) -> &mut ResultFile {
         let index = match self.by_path.get(path) {
@@ -318,6 +338,10 @@ impl ResultTree {
         let line = file.lines.get(line)?;
         Some((&file.path, line.first_match.clone(), line.number))
     }
+    pub(crate) fn found(&self, row: ResultRow) -> Option<ResultText> {
+        let ResultRow::Line { file, line } = row else { return None };
+        self.files.get(file)?.lines.get(line)?.found()
+    }
 }
 
 #[cfg(test)]
@@ -358,11 +382,16 @@ mod tests {
         };
         assert_eq!(shape(&list), [("b".into(), 2), ("a".into(), 1)], "rows of one file stay together");
         assert_eq!(list.matching_files(), 2);
-        list.finish();
+        assert!(!list.is_sorted());
+        list.finish(&[1, 0]);
         assert_eq!(shape(&list), [("a".into(), 1), ("b".into(), 2)], "an untouched complete list is sorted");
+        assert!(list.is_sorted(), "rows painted before are recognised as old");
+        let mut broken = tree(vec![hit("b", 1), hit("a", 1)]);
+        broken.finish(&[1, 1]);
+        assert_eq!(shape(&broken).len(), 2, "an impossible order loses no file");
         let mut used = tree(vec![hit("b", 1), hit("a", 1)]);
         used.step(1);
-        used.finish();
+        used.finish(&[1, 0]);
         assert_eq!(used.selected(), Some(line(0, 0)));
         assert_eq!(&*used.files()[0].path, Path::new("b"), "rows never move under the user's selection");
     }
