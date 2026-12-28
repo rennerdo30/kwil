@@ -33,9 +33,19 @@ pub(super) mod tok {
     pub const LIST_ROW: f64 = 36.0;
     pub const LIST_ROW_TALL: f64 = 44.0;
     pub const MENU_BAR: f64 = 30.0;
-    pub const TAB_STRIP: f64 = 35.0;
+    /// The title row: tabs, or the menus while tabs are vertical.
+    pub const TAB_STRIP: f64 = 36.0;
     pub const STATUS: f64 = 26.0;
-    /// Radii: controls, rows and chips; cards, menus, popups and the tab sheet.
+    /// Free strip that always stays in the title row to drag the window by.
+    pub const GRIP: f64 = 40.0;
+    /// Width of the + button after the last tab.
+    pub const NEW_TAB: f64 = 36.0;
+    /// Space before the first tab: the Kwil logo, or the macOS window buttons.
+    #[cfg(windows)]
+    pub const LOGO_LEAD: f64 = 38.0;
+    #[cfg(target_os = "macos")]
+    pub const TRAFFIC_LIGHTS: f64 = 78.0;
+    /// Radii: controls, rows and chips; cards, menus and popups.
     pub const RADIUS_SM: f64 = 4.0;
     pub const RADIUS_MD: f64 = 8.0;
     /// Accent indicator on a selected row or tab, and the scrollbar thumb inset.
@@ -52,7 +62,7 @@ pub(super) const UI_TEXT_DIP: f64 = tok::BODY;
 /// alike, so light and dark themes get the same hierarchy.
 pub(super) mod ramp {
     pub const HOVER: u8 = 0x18;
-    pub const PRESSED: u8 = 0x1c;
+    pub const PRESSED: u8 = 0x30;
     pub const SELECTED: u8 = 0xa0;
     pub const DISABLED: u8 = 0x66;
     pub const FAINT: u8 = 0x7a;
@@ -74,10 +84,23 @@ pub(super) fn disabled_color(bg: u32, fg: u32) -> u32 {
     mix(bg, fg, ramp::DISABLED)
 }
 
+/// What the window system leaves to the title row, in physical pixels. The
+/// default is a window whose system draws its own title bar (Linux, dialogs).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Caption {
+    /// The title row is the window's title bar, so free space drags the window.
+    pub client: bool,
+    /// Space before the first control: the logo, or the macOS window buttons.
+    pub lead: usize,
+    /// Width of one window button; 0 where the system draws them.
+    pub button: usize,
+}
+
 /// Physical pixel sizes for one monitor scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Metrics {
     pub scale: f64,
+    pub caption: Caption,
     pub menu: usize,
     pub tabs: usize,
     pub status: usize,
@@ -95,6 +118,8 @@ pub(super) struct Metrics {
     pub tab_min: usize,
     pub tab_max: usize,
     pub nav: usize,
+    pub plus: usize,
+    pub grip: usize,
     pub side: usize,
     pub row: usize,
     pub item: usize,
@@ -117,6 +142,7 @@ impl Metrics {
         let d = |dip: f64| ((dip * scale).round() as usize).max(1);
         Self {
             scale,
+            caption: Caption::default(),
             menu: d(tok::MENU_BAR),
             tabs: d(tok::TAB_STRIP),
             status: d(tok::STATUS),
@@ -131,6 +157,8 @@ impl Metrics {
             tab_min: d(96.0),
             tab_max: d(240.0),
             nav: d(28.0),
+            plus: d(tok::NEW_TAB),
+            grip: d(tok::GRIP),
             side: d(220.0),
             row: d(tok::CONTROL),
             item: d(tok::MENU_ITEM),
@@ -152,6 +180,11 @@ impl Metrics {
 /// Window regions in physical pixels. The body holds gutter, text and bars.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Layout {
+    /// The first row across the whole window; it holds the tabs, or the menus
+    /// while tabs are vertical, and the window buttons.
+    pub title: TabArea,
+    /// Minimise, maximise and close; empty where the system draws them.
+    pub buttons: [TabArea; 3],
     pub menu: TabArea,
     pub strip: TabArea,
     pub body: TabArea,
@@ -160,28 +193,48 @@ pub(super) struct Layout {
 
 pub(super) fn layout(size: (usize, usize), m: &Metrics, tabs: TabLayout) -> Layout {
     let (w, h) = size;
-    let menu_h = m.menu.min(h);
-    let status_h = m.status.min(h - menu_h);
-    let content = h - menu_h - status_h;
-    let menu = TabArea { x: 0, y: 0, width: w, height: menu_h };
-    let status = TabArea { x: 0, y: h - status_h, width: w, height: status_h };
-    let (strip, body) = match tabs {
+    let caption = m.caption;
+    // A system title bar needs no taller row for the menus alone.
+    let title_h = if tabs == TabLayout::Vertical && !caption.client { m.menu } else { m.tabs }.min(h);
+    let title = TabArea { x: 0, y: 0, width: w, height: title_h };
+    // Window buttons win over everything else in a very narrow window.
+    let button = caption.button.min(w / 3);
+    let buttons = [3, 2, 1].map(|from_right| TabArea {
+        x: w - from_right * button,
+        y: 0,
+        width: button,
+        height: if button == 0 { 0 } else { title_h },
+    });
+    let lead = caption.lead.min(w - 3 * button);
+    let grip = if caption.client { m.grip } else { 0 };
+    let controls = TabArea { x: lead, width: (w - 3 * button - lead).saturating_sub(grip), ..title };
+    let rest = h - title_h;
+    let (menu, strip, body, status_h) = match tabs {
         TabLayout::Horizontal => {
-            let strip_h = m.tabs.min(content);
+            let menu_h = m.menu.min(rest);
+            let status_h = m.status.min(rest - menu_h);
+            let top = title_h + menu_h;
             (
-                TabArea { x: 0, y: menu_h, width: w, height: strip_h },
-                TabArea { x: 0, y: menu_h + strip_h, width: w, height: content - strip_h },
+                TabArea { x: 0, y: title_h, width: w, height: menu_h },
+                controls,
+                TabArea { x: 0, y: top, width: w, height: h - top - status_h },
+                status_h,
             )
         }
         TabLayout::Vertical => {
             let side = m.side.min(w / 3);
+            let status_h = m.status.min(rest);
+            let content = rest - status_h;
             (
-                TabArea { x: 0, y: menu_h, width: side, height: content },
-                TabArea { x: side, y: menu_h, width: w - side, height: content },
+                controls,
+                TabArea { x: 0, y: title_h, width: side, height: content },
+                TabArea { x: side, y: title_h, width: w - side, height: content },
+                status_h,
             )
         }
     };
-    Layout { menu, strip, body, status }
+    let status = TabArea { x: 0, y: h - status_h, width: w, height: status_h };
+    Layout { title, buttons, menu, strip, body, status }
 }
 
 /// Inset of the close button from the right slot edge, keeping it centred
@@ -193,6 +246,24 @@ fn close_inset(m: &Metrics, height: usize) -> usize {
 /// Natural width of a horizontal tab whose label is `label` pixels wide.
 pub(super) fn tab_width(m: &Metrics, label: usize) -> usize {
     (m.md + label + m.md / 2 + m.close + close_inset(m, m.tabs)).clamp(m.tab_min, m.tab_max)
+}
+
+/// The + button directly after the last visible tab (and its page arrows);
+/// empty when the strip has no room for it.
+pub(super) fn plus_area(geometry: &TabGeometry, m: &Metrics, kind: TabLayout) -> TabArea {
+    let strip = geometry.chrome;
+    let last = geometry.slots.last().map(|slot| slot.area);
+    let area = match kind {
+        TabLayout::Horizontal => {
+            let after = if geometry.next.width > 0 { Some(geometry.next) } else { last };
+            TabArea { x: after.map_or(strip.x, |area| area.x + area.width), width: m.plus, ..strip }
+        }
+        TabLayout::Vertical => {
+            TabArea { y: last.map_or(strip.y, |area| area.y + area.height), height: m.row.max(1), ..strip }
+        }
+    };
+    let fits = area.x + area.width <= strip.x + strip.width && area.y + area.height <= strip.y + strip.height;
+    if fits { area } else { TabArea::default() }
 }
 
 /// Builds the shared tab model from chrome metrics. `labels` holds the UI
@@ -234,8 +305,11 @@ pub(super) fn tab_geometry(
     match kind {
         TabLayout::Horizontal => {
             let natural: Vec<usize> = (0..total).map(|i| tab_width(m, labels.get(i).copied().unwrap_or(0))).collect();
-            let overflow = natural.iter().sum::<usize>() > strip.width;
-            let available = if overflow { strip.width.saturating_sub(2 * m.nav) } else { strip.width };
+            // In a very narrow window the active tab matters more than the + button.
+            let plus = if strip.width < m.tab_min + 2 * m.nav + m.plus { 0 } else { m.plus };
+            let room = strip.width - plus;
+            let overflow = natural.iter().sum::<usize>() > room;
+            let available = if overflow { room.saturating_sub(2 * m.nav) } else { room };
             if available == 0 {
                 return geometry;
             }
@@ -272,17 +346,19 @@ pub(super) fn tab_geometry(
             geometry.first = page.start;
             geometry.capacity = geometry.slots.len();
             if overflow {
-                let right = strip.x + strip.width;
-                let nav = m.nav.min(strip.width / 2);
+                let right = strip.x + room;
+                let nav = m.nav.min(room / 2);
                 geometry.previous = TabArea { x: right - 2 * nav, y: strip.y, width: nav, height: strip.height };
                 geometry.next = TabArea { x: right - nav, y: strip.y, width: nav, height: strip.height };
             }
         }
         TabLayout::Vertical => {
             let row = m.row.max(1);
-            let overflow = total.saturating_mul(row) > strip.height;
-            let nav = if overflow { row.min(strip.height) } else { 0 };
-            let capacity = ((strip.height - nav) / row).min(kwil_core_workspace::session::MAX_TABS);
+            // One row stays free for the + button.
+            let room = strip.height.saturating_sub(row);
+            let overflow = total.saturating_mul(row) > room;
+            let nav = if overflow { row.min(room) } else { 0 };
+            let capacity = ((room - nav) / row).min(kwil_core_workspace::session::MAX_TABS);
             if capacity == 0 {
                 return geometry;
             }
@@ -332,6 +408,7 @@ pub(super) enum Hover {
     Close(usize),
     Previous,
     Next,
+    NewTab,
     Status(usize),
     CompareToggle(compare_ui::Toggle),
     VerticalThumb,
@@ -601,10 +678,13 @@ mod tests {
                 assert!((24.0..=28.0).contains(&dip(lay.status.height)), "status {} at {scale}", lay.status.height);
                 if kind == TabLayout::Horizontal {
                     assert!((32.0..=36.0).contains(&dip(lay.strip.height)), "tabs {} at {scale}", lay.strip.height);
-                    assert_eq!(lay.body.y, lay.strip.y + lay.strip.height);
+                    assert_eq!(lay.menu.y, lay.strip.y + lay.strip.height, "the menu row follows the tabs");
+                    assert_eq!(lay.body.y, lay.menu.y + lay.menu.height);
+                } else {
+                    assert_eq!(lay.body.y, lay.menu.height, "vertical tabs need one row only");
                 }
                 assert_eq!(lay.status.y + lay.status.height, 1000);
-                assert_eq!(lay.menu.y, 0);
+                assert_eq!(lay.title.y, 0);
             }
         }
     }

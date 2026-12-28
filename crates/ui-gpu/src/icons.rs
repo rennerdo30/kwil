@@ -29,6 +29,10 @@ pub(super) enum Icon {
     Keyboard,
     Sliders,
     SelectAll,
+    Plus,
+    Minimize,
+    Maximize,
+    Restore,
     Refresh,
     Monitor,
 }
@@ -59,6 +63,10 @@ const ALL: &[Icon] = &[
     Icon::Keyboard,
     Icon::Sliders,
     Icon::SelectAll,
+    Icon::Plus,
+    Icon::Minimize,
+    Icon::Maximize,
+    Icon::Restore,
     Icon::Refresh,
     Icon::Monitor,
 ];
@@ -180,6 +188,10 @@ mod tests {
             Icon::Keyboard,
             Icon::Sliders,
             Icon::SelectAll,
+            Icon::Plus,
+            Icon::Minimize,
+            Icon::Maximize,
+            Icon::Restore,
             Icon::Refresh,
             Icon::Monitor,
         ] {

@@ -17,6 +17,42 @@ pub(super) struct Frame {
     pub layout: chrome::Layout,
     pub hover: Hover,
     pub kind: TabLayout,
+    /// The + button; empty when there is no room for it.
+    pub plus: TabArea,
+    pub title: titlebar::State,
+}
+
+impl Frame {
+    /// What each point of the title row belongs to, for the native frame.
+    pub fn title_map(&self, menus: &[TabArea], tools: &[Rect]) -> titlebar::Map {
+        let g = &self.geometry;
+        let title = self.layout.title;
+        let controls = g
+            .slots
+            .iter()
+            .map(|slot| slot.area)
+            .chain([g.previous, g.next, self.plus])
+            .chain(menus.iter().copied())
+            .chain(tools.iter().map(|tool| area(*tool)))
+            .filter(|area| area.width > 0 && area.y < title.y + title.height)
+            .collect();
+        titlebar::Map { title, buttons: self.layout.buttons, controls }
+    }
+}
+
+/// Background and text of the menu row: it belongs to the active tab above it,
+/// or to the title row while tabs are vertical.
+pub(super) fn menu_surface(theme: &kwil_core_commands::theme::Theme, kind: TabLayout) -> (u32, u32) {
+    use kwil_core_commands::theme::UiRole;
+    match kind {
+        TabLayout::Horizontal => {
+            let bg = theme_ui::rgb(theme, UiRole::ActiveTabBackground);
+            (bg, chrome::mix(bg, theme_ui::rgb(theme, UiRole::ActiveTabForeground), 0xe0))
+        }
+        TabLayout::Vertical => {
+            (theme_ui::rgb(theme, UiRole::TabBackground), theme_ui::rgb(theme, UiRole::TabForeground))
+        }
+    }
 }
 
 /// Session tab ids in strip order.
@@ -33,6 +69,7 @@ pub(super) fn frame(
     kind: TabLayout,
     mut font: Option<&mut font::UiFont>,
     hover: Hover,
+    title: titlebar::State,
 ) -> Frame {
     let layout = chrome::layout(size, m, kind);
     let tabs = view.session().tabs();
@@ -70,11 +107,25 @@ pub(super) fn frame(
     let active = ids.iter().position(|id| *id == view.active_id());
     let geometry = chrome::tab_geometry(&layout, m, kind, &ids, active, &labels, ch);
     let visible = geometry.first..geometry.first + geometry.slots.len();
-    Frame { titles: names[visible.clone()].to_vec(), dirty: dirty[visible].to_vec(), geometry, layout, hover, kind }
+    let plus = chrome::plus_area(&geometry, m, kind);
+    Frame {
+        titles: names[visible.clone()].to_vec(),
+        dirty: dirty[visible].to_vec(),
+        geometry,
+        layout,
+        hover,
+        kind,
+        plus,
+        title,
+    }
 }
 
 pub(super) fn rect(area: TabArea) -> Rect {
     Rect { x: area.x, y: area.y, w: area.width, h: area.height }
+}
+
+pub(super) fn area(rect: Rect) -> TabArea {
+    TabArea { x: rect.x, y: rect.y, width: rect.w, height: rect.h }
 }
 
 /// Which tab element is under the pointer.
@@ -85,6 +136,9 @@ pub(super) fn hover(frame: &Frame, x: usize, y: usize) -> Hover {
     }
     if g.first + g.capacity < g.total && g.next.contains(x, y) {
         return Hover::Next;
+    }
+    if frame.plus.contains(x, y) {
+        return Hover::NewTab;
     }
     for (index, slot) in g.slots.iter().enumerate() {
         if slot.close.contains(x, y) {
@@ -117,16 +171,26 @@ pub(super) fn draw(
     let (accent, border) = (color(UiRole::Accent), color(UiRole::Border));
     let s = desktop::Sizes::new(m);
     let g = &frame.geometry;
-    let strip = rect(g.chrome);
     let horizontal = frame.kind == TabLayout::Horizontal;
-    Canvas::new(pixels, stride).fill(strip, strip_bg);
-    // Hairline between the strip and the editor; the active tab covers it.
-    let edge = if horizontal {
-        Rect { x: strip.x, y: (strip.y + strip.h).saturating_sub(m.line), w: strip.w, h: m.line.min(strip.h) }
-    } else {
-        Rect { x: (strip.x + strip.w).saturating_sub(m.line), y: strip.y, w: m.line.min(strip.w), h: strip.h }
-    };
-    Canvas::new(pixels, stride).fill(edge, chrome::mix(strip_bg, border, 0xa0));
+    let title = rect(frame.layout.title);
+    Canvas::new(pixels, stride).fill(title, strip_bg);
+    if !horizontal {
+        let strip = rect(g.chrome);
+        let line = m.line.min(strip.w);
+        let mut canvas = Canvas::new(pixels, stride);
+        canvas.fill(strip, strip_bg);
+        canvas.fill(Rect { x: strip.x + strip.w - line, w: line, ..strip }, chrome::mix(strip_bg, border, 0xa0));
+        let line = m.line.min(title.h);
+        canvas.fill(Rect { y: title.y + title.h - line, h: line, ..title }, chrome::mix(strip_bg, border, 0x80));
+    }
+    if m.caption.button > 0 {
+        let edge = m.dip(chrome::tok::TEXT).min(m.caption.lead).min(title.h);
+        let origin = (title.x + (m.caption.lead - edge) / 2, title.y + (title.h - edge) / 2);
+        if origin.0 + edge <= frame.layout.buttons[0].x {
+            desktop::blit_logo(pixels, stride, origin, edge);
+        }
+    }
+    titlebar::draw_buttons(&frame.layout.buttons, frame.title, pixels, stride, strip_bg, fg, m);
     let mut font = font;
     for (index, (slot, title)) in g.slots.iter().zip(&frame.titles).enumerate() {
         let area = rect(slot.area);
@@ -145,42 +209,22 @@ pub(super) fn draw(
         } else {
             chrome::mix(strip_bg, fg, 0xe8)
         };
-        let gap = s.xxs;
-        let content_rect = if horizontal && slot.active {
-            // The active tab is a raised sheet joined to the editor below it:
-            // rounded top corners, square bottom, no hairline underneath.
-            let sheet = Rect { x: area.x + gap, y: area.y + s.xs, w: area.w.saturating_sub(2 * gap), h: 0 };
-            let sheet = Rect { h: (area.y + area.h).saturating_sub(sheet.y), ..sheet };
-            Canvas::new(pixels, stride).top_rounded(sheet, s.card_radius, bg);
-            sheet
-        } else if horizontal && hovered {
-            let inset = s.xs.min(area.h / 4);
-            let pill = Rect {
-                x: area.x + gap,
-                y: area.y + inset,
-                w: area.w.saturating_sub(2 * gap),
-                h: area.h.saturating_sub(2 * inset),
-            };
-            Canvas::new(pixels, stride).round_rect(pill, m.radius, bg);
-            area
-        } else {
-            if slot.active || hovered {
-                let inset = m.inset;
-                let pill = Rect {
-                    x: area.x + inset,
-                    y: area.y + inset / 2,
-                    w: area.w.saturating_sub(2 * inset + m.line),
-                    h: area.h.saturating_sub(inset),
-                };
-                Canvas::new(pixels, stride).round_rect(pill, m.radius, bg);
-                if slot.active {
-                    let h = area.h / 2;
-                    let bar = Rect { x: pill.x, y: area.y + (area.h - h) / 2, w: m.indicator, h };
-                    Canvas::new(pixels, stride).round_rect(bar, s.pill(m.indicator), accent);
-                }
+        if horizontal {
+            // A flat sheet that runs into the menu row below, under an accent
+            // line; hovered tabs lift the same way without the line.
+            Canvas::new(pixels, stride).fill(area, bg);
+            if slot.active {
+                Canvas::new(pixels, stride).fill(Rect { h: m.indicator.min(area.h), ..area }, accent);
             }
-            area
-        };
+        } else if slot.active || hovered {
+            let pill = side_pill(area, m);
+            Canvas::new(pixels, stride).round_rect(pill, m.radius, bg);
+            if slot.active {
+                let h = area.h / 2;
+                let bar = Rect { x: pill.x, y: area.y + (area.h - h) / 2, w: m.indicator, h };
+                Canvas::new(pixels, stride).round_rect(bar, s.pill(m.indicator), accent);
+            }
+        }
         if !slot.active && horizontal && !hovered {
             // Quiet separators between inactive neighbours only.
             let next_active = g.slots.get(index + 1).is_some_and(|next| next.active);
@@ -199,7 +243,7 @@ pub(super) fn draw(
             }
         }
         let close = slot.close;
-        let center_y = content_rect.y + content_rect.h / 2;
+        let center_y = area.y + area.h / 2;
         if let Some(font) = font.as_deref_mut() {
             let font = font.small();
             let icon = if is_markdown_title(title) { icons::Icon::Markdown } else { icons::Icon::File };
@@ -207,15 +251,11 @@ pub(super) fn draw(
             let left = area.x + m.md + s.xl;
             let room = close.x.saturating_sub(left + s.xs);
             let label = font.fit(title, room);
-            let baseline = font.baseline(content_rect.y, content_rect.h);
-            font.draw(pixels, stride, content_rect, left, baseline, &label, text_fg);
+            let baseline = font.baseline(area.y, area.h);
+            font.draw(pixels, stride, area, left, baseline, &label, text_fg);
         }
         let close_hovered = frame.hover == Hover::Close(index);
-        let close_rect = if horizontal && slot.active {
-            Rect { x: close.x, y: center_y.saturating_sub(close.height / 2), w: close.width, h: close.height }
-        } else {
-            rect(close)
-        };
+        let close_rect = rect(close);
         let close_center = (close_rect.x as f32 + close_rect.w as f32 / 2.0, center_y as f32);
         if frame.dirty.get(index).copied().unwrap_or(false) && !close_hovered {
             Canvas::new(pixels, stride).disc(close_center, m.dip(3.0) as f32, text_fg);
@@ -233,19 +273,9 @@ pub(super) fn draw(
             continue;
         }
         let r = rect(area);
-        Canvas::new(pixels, stride).fill(r, strip_bg);
         if enabled && frame.hover == hover {
-            let inset = s.xs.min(r.h / 4);
-            Canvas::new(pixels, stride).round_rect(
-                Rect {
-                    x: r.x + inset / 2,
-                    y: r.y + inset,
-                    w: r.w.saturating_sub(inset),
-                    h: r.h.saturating_sub(2 * inset),
-                },
-                m.radius,
-                chrome::hover_color(strip_bg, fg),
-            );
+            let color = chrome::hover_color(strip_bg, fg);
+            Canvas::new(pixels, stride).round_rect(strip_pill(r, m), m.radius, color);
         }
         let mark = if enabled { fg } else { chrome::disabled_color(strip_bg, fg) };
         icons::draw(
@@ -257,6 +287,27 @@ pub(super) fn draw(
             mark,
         );
     }
+    if frame.plus.width > 0 {
+        let r = rect(frame.plus);
+        if frame.hover == Hover::NewTab {
+            let pill = if horizontal { strip_pill(r, m) } else { side_pill(r, m) };
+            Canvas::new(pixels, stride).round_rect(pill, m.radius, chrome::hover_color(strip_bg, fg));
+        }
+        let x = if horizontal { r.x + r.w / 2 } else { r.x + m.md + s.sm };
+        icons::draw(pixels, stride, icons::Icon::Plus, (x as f32, (r.y + r.h / 2) as f32), s.lg, fg);
+    }
+}
+
+/// Hover shape of a button in the horizontal strip.
+fn strip_pill(r: Rect, m: &Metrics) -> Rect {
+    let inset = m.xs.min(r.h / 4);
+    Rect { x: r.x + inset / 2, y: r.y + inset, w: r.w.saturating_sub(inset), h: r.h.saturating_sub(2 * inset) }
+}
+
+/// Selection and hover shape of a row in the vertical strip.
+fn side_pill(r: Rect, m: &Metrics) -> Rect {
+    let inset = m.inset;
+    Rect { x: r.x + inset, y: r.y + inset / 2, w: r.w.saturating_sub(2 * inset + m.line), h: r.h.saturating_sub(inset) }
 }
 
 pub(super) fn composite(
@@ -303,20 +354,46 @@ mod tests {
         }
     }
 
+    /// WCAG relative contrast of two colours.
+    fn contrast(a: u32, b: u32) -> f64 {
+        let luminance = |rgb: u32| {
+            let part = |shift: u32| {
+                let c = f64::from((rgb >> shift) & 0xff) / 255.0;
+                if c <= 0.040_45 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
     #[test]
-    fn active_tab_sheet_rounds_only_its_top_and_stays_inside_its_slot() {
-        let (w, h) = (60, 30);
-        let mut pixels = vec![0; w * h];
-        let r = Rect { x: 10, y: 5, w: 40, h: 20 };
-        Canvas::new(&mut pixels, w).top_rounded(r, 6, 0xffffff);
-        assert_eq!(pixels[5 * w + 10], 0, "top-left corner is rounded off");
-        assert_eq!(pixels[24 * w + 10], 0xffffff, "bottom-left corner is square to join the editor");
-        for y in 0..h {
-            for x in 0..w {
-                if !r.contains((x, y)) {
-                    assert_eq!(pixels[y * w + x], 0, "painted outside the slot at {x},{y}");
-                }
+    fn the_active_tab_stands_out_and_all_tab_and_menu_text_is_readable_in_both_themes() {
+        use kwil_core_commands::theme::{Scheme, Theme, UiRole};
+        let mut workspace = Workspace::new(View::new(None)).unwrap();
+        workspace.file_command("file.new").unwrap();
+        let m = Metrics::new(1.0);
+        for scheme in [Scheme::Dark, Scheme::Light] {
+            let theme = Theme::builtin(scheme);
+            let color = |role| theme_ui::rgb(&theme, role);
+            let (strip, active) = (color(UiRole::TabBackground), color(UiRole::ActiveTabBackground));
+            assert!(contrast(strip, active) >= 1.2, "{scheme:?} active surface {:.2}", contrast(strip, active));
+            assert!(contrast(color(UiRole::Accent), strip) >= 3.0, "{scheme:?} accent line");
+            let idle = chrome::mix(strip, color(UiRole::TabForeground), 0xe8);
+            assert!(contrast(idle, strip) >= 4.5, "{scheme:?} idle tab text {:.2}", contrast(idle, strip));
+            assert!(contrast(color(UiRole::ActiveTabForeground), active) >= 4.5, "{scheme:?} active tab text");
+            for kind in [TabLayout::Horizontal, TabLayout::Vertical] {
+                let (bg, fg) = menu_surface(&theme, kind);
+                assert!(contrast(bg, fg) >= 4.5, "{scheme:?} {kind:?} menu text {:.2}", contrast(bg, fg));
             }
+            // The drawn tab has both: the accent line, then the active surface.
+            let frame =
+                frame(&workspace, (800, 600), &m, 18, TabLayout::Horizontal, None, Hover::None, Default::default());
+            let mut pixels = vec![0; 800 * 600];
+            draw(&frame, &mut pixels, 800, None, &theme, &m);
+            let slot = frame.geometry.slots.iter().find(|slot| slot.active).unwrap().area;
+            assert_eq!(pixels[slot.y * 800 + slot.x + 2], color(UiRole::Accent));
+            assert_eq!(pixels[(slot.y + slot.height - 1) * 800 + slot.x + 2], active, "joins the menu row");
         }
     }
 
@@ -326,7 +403,8 @@ mod tests {
         workspace.file_command("file.new").unwrap();
         workspace.execute("edit.insert", &CommandArgs { text: Some("x".into()), ..Default::default() }, 1).unwrap();
         let m = Metrics::new(1.0);
-        let frame = frame(&workspace, (1000, 700), &m, 18, TabLayout::Horizontal, None, Hover::None);
+        let frame =
+            frame(&workspace, (1000, 700), &m, 18, TabLayout::Horizontal, None, Hover::None, Default::default());
         assert_eq!(frame.titles.len(), 2);
         assert!(frame.dirty[1] && !frame.titles[1].starts_with('*'), "dirty state is a dot, not a '* ' prefix");
         assert!(frame.titles.iter().all(|title| !title.contains("[x]")));
@@ -336,6 +414,10 @@ mod tests {
             assert_eq!(frame.geometry.hit(cx, cy), Some(kwil_view_model::TabAction::Close(slot.document)));
             assert_eq!(hover(&frame, slot.area.x + 3, cy), Hover::Tab(index));
         }
+        assert_eq!(hover(&frame, frame.plus.x + 2, frame.plus.y + 2), Hover::NewTab);
+        assert_eq!(frame.geometry.hit(frame.plus.x + 2, frame.plus.y + 2), None, "+ is not a tab");
+        let last = frame.geometry.slots.last().unwrap().area;
+        assert_eq!(frame.plus.x, last.x + last.width, "+ follows the last tab");
         assert_eq!(hover(&frame, 500, 400), Hover::None, "the editor body is not a tab target");
     }
 
