@@ -6166,12 +6166,13 @@ impl App {
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
                 let Some(tabs::Drag { document, drop: Some(drop), .. }) = self.tab_drag.take() else { return false };
-                if let Some(from) = tabs::ids(&self.view).iter().position(|id| *id == document) {
-                    let geometry = self.tab_frame().geometry;
-                    let action = kwil_view_model::TabAction::Move(document, tabs::landing(from, drop));
-                    if let Err(error) = self.view.tab_action(action, &geometry) {
-                        self.view.set_notice(error.to_string());
-                    }
+                let (title, ch, kind, size) = (self.title_state(), self.ch(), self.settings.tabs.layout, self.size);
+                let (ui, font) = (&self.ui, &mut self.ui_font);
+                let shown = |view: &Workspace| {
+                    tabs::frame(view, size, ui, ch, kind, font.as_mut(), chrome::Hover::None, title).geometry
+                };
+                if let Err(error) = tabs::drop_tab(&mut self.view, document, drop, shown) {
+                    self.view.set_notice(error.to_string());
                 }
                 self.accessibility_dirty = true;
                 self.chrome_dirty = true;

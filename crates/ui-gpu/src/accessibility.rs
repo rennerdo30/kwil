@@ -14,8 +14,9 @@ const OVERLAY: NodeId = NodeId(6);
 const QUERY: NodeId = NodeId(7);
 const NEW_TAB: NodeId = NodeId(8);
 const WINDOW_BUTTONS: [NodeId; 3] = [NodeId(9), NodeId(10), NodeId(11)];
-const SEARCH: NodeId = NodeId(12);
-const SEARCH_STATUS: NodeId = NodeId(13);
+const TAB_PLACE: NodeId = NodeId(12);
+const SEARCH: NodeId = NodeId(13);
+const SEARCH_STATUS: NodeId = NodeId(14);
 const ROW: u64 = 1 << 32;
 const TAB: u64 = 2 << 32;
 const ITEM: u64 = 3 << 32;
@@ -103,6 +104,25 @@ mod tests {
         assert_eq!(update.focus, EDITOR);
         assert!(!after.nodes.contains_key(&OVERLAY));
         assert!(update.nodes.iter().any(|(id, _)| *id == ROOT));
+        document_ui::fixtures::settle_app(app);
+    }
+
+    #[test]
+    fn a_moved_tab_tells_its_place_and_leaves_the_text_alone() {
+        let mut app = start("text");
+        assert!(app.dispatch_file("file.new"));
+        let moved = app.view.active_id();
+        app.pending = Damage::default();
+        assert!(app.dispatch_file("file.moveTabLeft"));
+        assert!(!app.pending.full && app.chrome_dirty, "only the strip and the status bar change");
+        let snapshot = app.accessibility_snapshot(false);
+        let tab = |at: usize| &snapshot.nodes[&snapshot.nodes[&TABS].children()[at]];
+        assert_eq!(snapshot.nodes[&TABS].size_of_set(), Some(2));
+        assert_eq!((tab(0).position_in_set(), tab(1).position_in_set()), (Some(0), Some(1)));
+        assert_eq!((tab(0).is_selected(), app.view.active_id()), (Some(true), moved));
+        assert_eq!(snapshot.nodes[&TAB_PLACE].label(), Some("Tab 1 of 2"));
+        assert!(!snapshot.nodes[&STATUS].label().unwrap().contains("Tab 1"), "caret moves do not repeat it");
+        assert_eq!(app.view.notice(), "", "nothing on screen is covered");
         document_ui::fixtures::settle_app(app);
     }
 
@@ -720,7 +740,8 @@ impl App {
                 }
             }
             tree.children(MENU, titles);
-            tree.insert(TABS, Role::TabList, "Documents", None);
+            let total = self.view.session().tabs().len();
+            tree.insert(TABS, Role::TabList, "Documents", None).set_size_of_set(total);
             let mut tabs = Vec::new();
             let old_tabs: BTreeMap<_, _> = previous
                 .into_iter()
@@ -731,7 +752,7 @@ impl App {
                     },
                 )
                 .collect();
-            for tab in self.view.session().tabs() {
+            for (index, tab) in self.view.session().tabs().iter().enumerate() {
                 // Session document IDs may span u64. Allocate accessibility
                 // identities independently and never reuse a retired tab ID.
                 let id = old_tabs.get(&tab.id.0).copied().unwrap_or_else(|| {
@@ -740,13 +761,14 @@ impl App {
                     id
                 });
                 let dirty = if self.view.tab_dirty(tab.id) { ", unsaved changes" } else { "" };
-                tree.insert(
+                let node = tree.insert(
                     id,
                     Role::Tab,
                     format!("{}{dirty}", self.view.tab_title(tab.id)),
                     Some(Target::Tab(tab.id)),
-                )
-                .set_selected(tab.id == self.view.active_id());
+                );
+                node.set_selected(tab.id == self.view.active_id());
+                node.set_position_in_set(index);
                 tabs.push(id);
             }
             tree.children(TABS, tabs);
@@ -912,6 +934,15 @@ impl App {
                 root.push(SEARCH);
             }
             root.push(STATUS);
+            // Sighted users see where the active tab stands; this says it when
+            // it changes. Apart from the status, which changes with every caret
+            // move and would repeat it.
+            let active = self.view.session().tabs().iter().position(|tab| tab.id == self.view.active_id());
+            if let Some(index) = active.filter(|_| total > 1) {
+                let place = format!("Tab {} of {total}", index + 1);
+                tree.insert(TAB_PLACE, Role::Status, place, None).set_live(accesskit::Live::Polite);
+                root.push(TAB_PLACE);
+            }
             // Buttons the system draws are announced by the system.
             if self.ui.caption.button > 0 {
                 let maximize = if self.title_state().maximized { "Restore" } else { "Maximize" };
