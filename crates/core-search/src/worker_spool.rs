@@ -461,7 +461,7 @@ pub(crate) fn encode_file_event(row: &FileEvent) -> io::Result<Vec<u8>> {
         FileEvent::Hit(hit) => {
             output.extend_from_slice(&hit.line_number.to_le_bytes());
             output.extend_from_slice(&hit.line_offset.to_le_bytes());
-            output.push(u8::from(hit.line_truncated) | u8::from(hit.ranges_truncated) << 1);
+            output.push(u8::from(hit.line_truncated) | u8::from(hit.ranges_truncated) << 1 | u8::from(hit.utf16) << 2);
             output.extend_from_slice(&(hit.line.len() as u32).to_le_bytes());
             output.extend_from_slice(&hit.line);
             output.extend_from_slice(&(hit.match_ranges.len() as u32).to_le_bytes());
@@ -517,6 +517,7 @@ pub(crate) fn decode_file_event(bytes: &[u8]) -> io::Result<FileEvent> {
                 line_truncated: flags & 1 != 0,
                 match_ranges,
                 ranges_truncated: flags & 2 != 0,
+                utf16: flags & 4 != 0,
             })
         }
         1 => {
@@ -580,6 +581,7 @@ mod tests {
             line_truncated: true,
             ranges_truncated: true,
             match_ranges: std::iter::once(80..84).collect(),
+            utf16: true,
         });
         let FileEvent::Hit(decoded) = decode_file_event(&encode_file_event(&event).unwrap()).unwrap() else {
             panic!("hit record")
@@ -588,7 +590,7 @@ mod tests {
         assert_eq!((decoded.line_number, decoded.line_offset), (9, 200));
         assert_eq!(decoded.match_ranges.len(), 1);
         assert_eq!(decoded.match_ranges[0], 80..84);
-        assert!(decoded.ranges_truncated && decoded.line_truncated);
+        assert!(decoded.ranges_truncated && decoded.line_truncated && decoded.utf16);
     }
     #[test]
     fn cancelled_writing_spool_keeps_published_prefix_until_pin_release() {

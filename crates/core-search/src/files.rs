@@ -65,6 +65,30 @@ pub struct FileHit {
     /// scalar's original code units; preview indices and these ranges differ.
     pub match_ranges: Vec<Range<usize>>,
     pub ranges_truncated: bool,
+    /// The preview was decoded from UTF-16; `match_ranges` count its bytes.
+    pub utf16: bool,
+}
+impl FileHit {
+    /// The first `limit` matches as byte ranges of the preview, for highlighting.
+    pub fn preview_ranges(&self, limit: usize) -> Vec<Range<usize>> {
+        let text = String::from_utf8_lossy(&self.line);
+        let byte = |offset: usize| {
+            let mut units = 0;
+            let at = if self.utf16 {
+                text.char_indices()
+                    .find(|(_, c)| {
+                        let start = units;
+                        units += 2 * c.len_utf16();
+                        start >= offset
+                    })
+                    .map_or(self.line.len(), |(at, _)| at)
+            } else {
+                offset
+            };
+            at.min(self.line.len())
+        };
+        self.match_ranges.iter().take(limit).map(|range| byte(range.start)..byte(range.end)).collect()
+    }
 }
 #[derive(Debug)]
 pub enum FileEvent {
@@ -275,6 +299,7 @@ impl FileSink<'_> {
             line_truncated: preview.len() > self.options.max_line_bytes,
             match_ranges: ranges,
             ranges_truncated,
+            utf16,
         };
         if send(self.output, FileEvent::Hit(hit), self.cancel, self.disconnected) {
             self.hits.fetch_add(1, Ordering::Relaxed);

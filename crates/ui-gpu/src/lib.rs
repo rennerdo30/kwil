@@ -2032,6 +2032,9 @@ impl App {
                 Ok(outcome) => {
                     self.search_dirty |= outcome.damage.panel || outcome.damage.signal;
                     d.status |= outcome.damage.status;
+                    if outcome.damage.status && !self.search_panel.is_open() {
+                        self.view.set_notice(self.search_panel.status().to_owned());
+                    }
                     if self.wrap_owns_text() {
                         d.rows.extend(0..self.text_rows());
                     } else {

@@ -766,6 +766,7 @@ fn files_utf16_boms_keep_original_offsets_and_skip_binary() {
             assert_eq!(hit.line, "xx猫😀hit".as_bytes());
             assert_eq!(hit.match_ranges.len(), 1);
             assert_eq!(hit.match_ranges[0], 6..16);
+            assert_eq!(hit.preview_ranges(9).first(), Some(&(5..12)), "decoded bytes of the same match");
         } else {
             assert_eq!(hit.line_number, 3);
             assert_eq!(hit.line_offset, 32);
@@ -792,6 +793,8 @@ fn files_utf16_boms_keep_original_offsets_and_skip_binary() {
     let FileEvent::Hit(hit) = &events[0] else { panic!("unexpected error") };
     assert_eq!(hit.line_offset, 2);
     assert_eq!(hit.match_ranges, [0..2, 2..8]);
+    assert_eq!(hit.preview_ranges(9), [0..3, 3..6]);
+    assert_eq!(hit.preview_ranges(1).len(), 1);
 
     // The BOM decoder must keep the original grep memory and cancellation caps.
     let mut oversized = vec![0xff, 0xfe];

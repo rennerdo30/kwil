@@ -19,6 +19,7 @@ fn folder_stream_count_is_hit_only_lower_bound_and_never_counts_revisited_record
         replacement: None,
         files_counted_until: 0,
     };
+    assert_eq!([0, 999, 1000, 1_234_567].map(grouped), ["0", "999", "1,000", "1,234,567"]);
     let hit = |line_number| {
         FileEvent::Hit(kwil_core_search::FileHit {
             path: PathBuf::from("hit.txt"),
@@ -28,6 +29,7 @@ fn folder_stream_count_is_hit_only_lower_bound_and_never_counts_revisited_record
             line_truncated: false,
             match_ranges: std::iter::once(0..3).collect(),
             ranges_truncated: false,
+            utf16: false,
         })
     };
     let error = || FileEvent::Error { path: PathBuf::from("denied"), message: "denied".into() };
@@ -418,6 +420,7 @@ fn native_file_action_uses_original_offsets_and_preserves_non_unicode_path() {
                 line_truncated: false,
                 match_ranges: std::iter::once(20..24).collect(),
                 ranges_truncated: false,
+                utf16: false,
             })],
         },
     });

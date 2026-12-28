@@ -211,17 +211,8 @@ pub(super) fn layout(
     (Some(bar), kwil_view_model::TabArea { y: source.y + height, height: source.height - height, ..source })
 }
 
-/// "1,998": counts read faster with digit groups.
 fn grouped(n: usize) -> String {
-    let digits = n.to_string();
-    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+    kwil_view_model::search_session::grouped(n as u64)
 }
 
 pub(super) fn count_label(changes: usize) -> String {

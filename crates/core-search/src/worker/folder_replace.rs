@@ -383,9 +383,8 @@ fn match_page(
                 line_number: ordinal + 1,
                 line_offset: edit.offset,
                 line: format!(
-                    "L{} byte {}: {}{} → {}{}",
+                    "Line {}: {}{} → {}{}",
                     line + 1,
-                    edit.offset,
                     old.escape_debug(),
                     if edit.len > 120 { "…" } else { "" },
                     new.escape_debug(),
@@ -395,6 +394,7 @@ fn match_page(
                 line_truncated: edit.len > 120 || edit.new_bytes.len() > 120,
                 match_ranges: vec![],
                 ranges_truncated: false,
+                utf16: false,
             }));
         }
         Ok(rows)
@@ -506,6 +506,7 @@ pub(super) fn run(
                             line_truncated: false,
                             match_ranges: vec![],
                             ranges_truncated: false,
+                            utf16: false,
                         })))
                     })();
                     let row = match row {

@@ -1746,7 +1746,7 @@ pub(crate) mod host_dispatch_tests {
             .unwrap();
         press(&mut app, Key::Character("s".into()), None, ModifiersState::ALT);
         finish(&mut app, &rx);
-        assert_eq!(app.search_panel.count(), (1, false));
+        assert_eq!(app.search_panel.count(), (1, true));
         stop(app);
     }
     #[test]
