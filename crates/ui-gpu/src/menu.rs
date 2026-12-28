@@ -1284,6 +1284,9 @@ impl App {
             }
             return;
         }
+        if self.search_menu_edit(command) {
+            return;
+        }
         // The palette's command path owns settings/palette dispatch and the Vim
         // model split; zoom and file commands reach their hosts through `edit`.
         self.palette_action(kwil_core_commands::palette::PaletteAction::Command(command));

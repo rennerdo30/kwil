@@ -142,8 +142,9 @@ pub(super) struct View {
 pub(super) fn fence(panel: &SearchPanel, session: Option<&SearchSession>) -> (Option<SearchKey>, bool) {
     let tree = session.and_then(|session| panel.tree(session));
     match tree {
-        // Rows of a grouped list keep their identity while results stream in.
-        Some(tree) => (tree.key(), false),
+        // Rows of a grouped list keep their identity while results stream in,
+        // until the complete list is put into its final order.
+        Some(tree) => (tree.key(), tree.is_sorted()),
         None => (session.and_then(SearchSession::key), panel.is_pending()),
     }
 }

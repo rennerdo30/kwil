@@ -222,7 +222,6 @@ pub(super) fn step(app: &mut App, el: &ActiveEventLoop, output: Option<&Path>, a
                 height: (560.0 * work.scale) as u32,
                 scale: work.scale,
                 maximized: false,
-                dock: 0,
             };
             crate::window_placement::fit_window(window, placement);
             let outer = window.outer_size();

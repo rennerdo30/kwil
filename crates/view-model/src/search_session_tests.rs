@@ -49,6 +49,7 @@ fn folder_stream_count_is_hit_only_lower_bound_and_never_counts_revisited_record
     host.accept(SearchEvent {
         key,
         update: SearchUpdate::FilesDone(FileSearchSummary {
+            order: Vec::new(),
             files: 2,
             matching_lines: 3,
             errors: 1,

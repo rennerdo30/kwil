@@ -73,6 +73,8 @@ pub enum SearchAction {
         path: PathBuf,
         range: Range<u64>,
         line_number: u64,
+        /// What the line said, to find it again after an edit above it.
+        found: Option<ResultText>,
     },
     Replace(ReplaceRecipe),
     FolderClosed {
@@ -82,6 +84,29 @@ pub enum SearchAction {
         plan: folder_replace::Plan,
         cancel: kwil_core_search::Cancellation,
     },
+}
+/// A line of a folder result as the search saw it, decoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultText {
+    text: Vec<u8>,
+    whole: bool,
+}
+impl ResultText {
+    /// None for a line that cannot be compared with decoded text.
+    pub(crate) fn new(text: &[u8], whole: bool) -> Option<Self> {
+        let valid = match std::str::from_utf8(text) {
+            Ok(_) => text.len(),
+            // A preview may end inside a character.
+            Err(error) if !whole && error.error_len().is_none() => error.valid_up_to(),
+            Err(_) => return None,
+        };
+        Some(Self { text: text[..valid].to_vec(), whole })
+    }
+    pub(crate) fn is_line(&self, line: &[u8]) -> bool {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if self.whole { line == self.text } else { line.windows(self.text.len().max(1)).any(|part| part == self.text) }
+    }
 }
 impl SearchAction {
     pub fn key(&self) -> SearchKey {
@@ -409,7 +434,7 @@ impl SearchSession {
             SearchUpdate::FilesDone(summary) => {
                 if let Some(tree) = &mut self.state.tree {
                     tree.begin(event.key);
-                    tree.finish();
+                    tree.finish(&summary.order);
                 }
                 self.state.status = if summary.cancelled { SearchStatus::Cancelled } else { SearchStatus::Complete };
                 self.state.count = summary.matching_lines;
@@ -425,6 +450,10 @@ impl SearchSession {
             }
             SearchUpdate::Cancelled => self.state.status = SearchStatus::Cancelled,
         }
+    }
+    /// Results are still coming in.
+    pub fn is_searching(&self) -> bool {
+        matches!(self.state.status, SearchStatus::Pending | SearchStatus::Searching)
     }
     /// Cancel invalidates the generation so a queued completion/action cannot
     /// reappear after Escape. Worker owns pending snapshots until retirement.
@@ -477,6 +506,7 @@ impl SearchSession {
             path: hit.path.clone(),
             range: hit.line_offset.checked_add(range.start as u64)?..hit.line_offset.checked_add(range.end as u64)?,
             line_number: hit.line_number,
+            found: ResultText::new(&hit.line, !hit.line_truncated),
         })
     }
     /// Preflight only. The parent rechecks immediately at atomic admission.

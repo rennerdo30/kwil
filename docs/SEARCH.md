@@ -35,6 +35,8 @@ to change its height; Kwil remembers it.
 - A click opens a result and keeps the keyboard in the list. Enter or a double
   click opens it and continues in the text.
 - F4 and Shift+F4 open the next and the previous result from anywhere.
+- After an edit, a result opens at the nearest line that still has its text. If
+  the line itself was changed, Kwil goes to the old place and says so.
 - Down moves from a field into the list, Left and Right fold and unfold. Esc
   closes the panel.
 
@@ -44,7 +46,9 @@ shows results page by page instead (Page Up, Page Down).
 
 To replace, enter the text, choose **Preview**, clear the checkbox of every file
 or match to leave alone (**Single matches** shows the matches of one file) and
-choose **Apply**.
+choose **Apply**. F4 only goes through the preview; it opens no file. Files that
+changed since the preview are skipped and listed with the reason. Esc stops a
+running replacement.
 
 ## Regular expressions
 

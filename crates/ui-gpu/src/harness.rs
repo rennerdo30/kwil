@@ -133,6 +133,8 @@ pub(crate) enum Step {
     UsabilityCapture(&'static str),
     /// One state of the search surfaces (see `search_step`).
     Search(&'static str),
+    /// Click and wheel on a palette that lies over the Apply button.
+    CoveredApply,
     /// Desktop overlays (settings, palette) captured in the hidden window.
     SettingsOpen,
     SettingsCategory(usize),
@@ -471,6 +473,9 @@ pub(crate) fn start(proxy: super::HostProxy) {
             (300, Step::UsabilityCapture("search-dock-folded.bmp")),
             (100, Step::Search("preview")),
             (700, Step::UsabilityCapture("search-dock-preview.bmp")),
+            (100, Step::CoveredApply),
+            (500, Step::UsabilityCapture("search-dock-covered.bmp")),
+            (100, Step::PaletteClose),
             (100, Step::Search("matches")),
             (500, Step::UsabilityCapture("search-dock-matches.bmp")),
             (100, Step::Search("narrow")),
@@ -1255,6 +1260,7 @@ fn step_inner(app: &mut App, el: &ActiveEventLoop, step: Step) {
             app.search_input(kwil_view_model::search_panel::SearchInput::OpenResult);
         }
         Step::Search(state) => search_step(app, state),
+        Step::CoveredApply => covered_apply(app, el),
         Step::FolderOpened => {
             let editor = app.view.editor().expect("selected file prepared");
             assert_eq!(editor.document().path().and_then(|p| p.file_name()).unwrap(), "folder-probe.txt");
@@ -1324,7 +1330,6 @@ fn step_inner(app: &mut App, el: &ActiveEventLoop, step: Step) {
                 height: (480.0 * work.scale) as u32,
                 scale: work.scale,
                 maximized: false,
-                dock: 0,
             }
             .clamp(work);
             super::window_placement::fit_window(window, p);
@@ -3007,6 +3012,34 @@ fn assert_cpu_image(app: &App, dir: Option<&Path>, name: &str) {
             let pixel = u32::from_le_bytes([bitmap[offset], bitmap[offset + 1], bitmap[offset + 2], 0]);
             assert_eq!(pixel, gfx.pixels[y * w + x] & 0xffffff, "CPU window-DC pixel at {x},{y}");
         }
+    }
+}
+
+/// The command palette opens over the replacement preview. Real window events
+/// on the Apply button below it must reach the palette and no file.
+fn covered_apply(app: &mut App, el: &ActiveEventLoop) {
+    use super::surfaces::Layer;
+    use winit::event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+    let apply = app.search_view.hits.iter().find(|(_, target)| *target == super::search_view::Target::ReplaceAll);
+    let rect = apply.expect("Apply is enabled in a preview").0;
+    let at = (rect.x + rect.w / 2, rect.y + rect.h / 2);
+    assert_eq!(app.surface_at(at), Layer::Search);
+    assert!(app.dispatch_palette("view.commandPalette") && app.palette_open());
+    let window = app.gfx.as_ref().unwrap().window.id();
+    let position = winit::dpi::PhysicalPosition::new(at.0 as f64, at.1 as f64);
+    let device_id = DeviceId::dummy();
+    app.window_event(el, window, WindowEvent::CursorMoved { device_id, position });
+    assert_eq!((app.surface_at(at), app.search_view.hover), (Layer::Palette, None));
+    let (epoch, scroll) = (app.search_panel.epoch(), app.search_view.dock.scroll);
+    let delta = MouseScrollDelta::LineDelta(0.0, -1.0);
+    app.window_event(el, window, WindowEvent::MouseWheel { device_id, delta, phase: TouchPhase::Moved });
+    for state in [ElementState::Pressed, ElementState::Released] {
+        app.window_event(el, window, WindowEvent::MouseInput { device_id, state, button: MouseButton::Left });
+    }
+    assert_eq!((app.search_panel.epoch(), app.search_view.dock.scroll), (epoch, scroll), "the panel got nothing");
+    assert!(app.search_panel.folder_preview(), "the preview is still waiting for a decision");
+    if !app.palette_open() {
+        assert!(app.dispatch_palette("view.commandPalette"));
     }
 }
 

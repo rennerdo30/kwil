@@ -7,6 +7,8 @@ use kwil_view_model::search_panel::SearchField;
 use kwil_view_model::search_panel::{SearchInput, SearchMode, SearchOutcome, SearchPanel};
 use kwil_view_model::search_results::ResultRow;
 
+const LINE_IS_GONE: &str = "This line has changed since the search";
+
 pub(super) fn blocks_copy(open: bool, displayed: bool) -> bool {
     open || displayed
 }
@@ -312,7 +314,44 @@ impl App {
     }
     pub(super) fn search_dock_area(&self) -> Option<Rect> {
         let body = chrome::layout(self.size, &self.ui, self.settings.tabs.layout).body;
-        search_dock::area(&self.search_panel, body, &self.ui, self.search_view.dock.height)
+        search_dock::area(&self.search_panel, body, &self.ui, self.ch(), self.search_view.dock.height)
+    }
+    /// The control under the pointer, unless something lies over it.
+    pub(super) fn search_hover(&mut self) {
+        let hover = (self.surface_at(self.pointer) == Layer::Search)
+            .then(|| search_view::hover(&self.search_view, self.pointer))
+            .flatten();
+        if hover != self.search_view.hover {
+            self.search_view.hover = hover;
+            self.search_dirty = true;
+            self.request_frame();
+        }
+    }
+    /// A left press that the search surface takes, or that takes the keyboard
+    /// away from it.
+    pub(super) fn search_pressed(&mut self) -> bool {
+        match self.surface_at(self.pointer) {
+            Layer::Search => return self.search_mouse(),
+            // A menu opens above the panel and returns the keyboard to it.
+            Layer::Page | Layer::Logs if !self.layout().menu.contains(self.pointer.0, self.pointer.1) => {
+                self.search_unfocus();
+            }
+            _ => {}
+        }
+        false
+    }
+    /// A held-back repaint of the streaming result list is due.
+    pub(super) fn search_pace_due(&mut self, now: std::time::Instant) {
+        if self.search_view.dock.pace.take_due(now) {
+            self.search_dirty = true;
+            self.request_frame();
+        }
+    }
+    /// The wide-coverage face arrived: everything drawn with boxes repaints.
+    pub(super) fn fallback_installed(&mut self) {
+        self.chrome_dirty = true;
+        self.menu_dirty = true;
+        self.search_dirty |= self.search_panel.is_open();
     }
     /// The Find card lies over the text; the docked panel never does.
     pub(super) fn search_covers_text(&self) -> bool {
@@ -597,6 +636,11 @@ impl App {
         };
         // Bounded draining and retry-on-wake are owned by SearchSession/Panel.
         let outcome = self.search_panel.worker_ready(session, &self.view);
+        // Results stream in much faster than anyone reads them.
+        let streaming = self.search_panel.mode() == SearchMode::Files && session.is_searching();
+        if !self.search_view.dock.pace.admit(streaming, std::time::Instant::now()) && outcome.action.is_none() {
+            return;
+        }
         // Find Next and Replace Next also run with a closed panel, which shows
         // no error of its own.
         let failed = !self.search_panel.is_open()
@@ -684,19 +728,21 @@ impl App {
             }
             return;
         }
-        if let SearchAction::OpenFile { path, line_number, .. } = &action {
-            use kwil_core_workspace::instance::{OpenFile, OpenFiles};
+        if let SearchAction::OpenFile { path, line_number, found, .. } = &action {
             // Original-byte ranges (notably UTF-16) are not logical UTF-8
-            // endpoints. Reuse the indexed, deferred CLI line navigation.
-            match self.view.open_files(OpenFiles {
-                files: vec![OpenFile { path: path.clone(), line: Some(*line_number), column: Some(1) }],
-                wait: None,
-            }) {
-                Ok(()) => {
+            // endpoints. This reuses the indexed, deferred CLI line navigation.
+            match self.view.open_search_result(path.clone(), *line_number, found.as_ref()) {
+                Ok(there) => {
                     self.search_origin = Origin::capture(&self.view);
                     self.search_ime = None;
                     self.search_dirty = true;
-                    let damage = self.view.set_notice(String::new());
+                    let notice = if there { "" } else { LINE_IS_GONE };
+                    let mut damage = self.view.set_notice(notice.into());
+                    if self.view.compare.open {
+                        // The comparison covers the text the result is in.
+                        self.view.compare.close();
+                        damage.full = true;
+                    }
                     self.apply(damage);
                 }
                 Err(error) => self.search_notice(format!("Search result was not opened: {error}")),
@@ -864,23 +910,7 @@ impl App {
                     }
                     _ => {}
                 }
-                if call.id == "edit.paste" {
-                    let hwnd = self.gfx.as_ref().map_or(0, |gfx| gfx.hwnd);
-                    match clipboard::SystemClipboard(hwnd).get_text(kwil_view_model::search_session::INPUT_BYTES) {
-                        Ok(Some(text)) => self.search_input(SearchInput::Text(&text)),
-                        Ok(None) => {}
-                        Err(error) => self.search_notice(error.to_string()),
-                    }
-                    return true;
-                }
-                // Copy or cut the focused field (all of it), never the editor's selection.
-                if matches!(call.id, "edit.copy" | "edit.cut") {
-                    let field = self.search_panel.field();
-                    let text = self.search_panel.text(field).0.to_owned();
-                    if self.copy_field_text(&text) && call.id == "edit.cut" {
-                        self.search_input(SearchInput::SelectAll);
-                        self.search_input(SearchInput::Backspace);
-                    }
+                if self.search_edit(call.id) {
                     return true;
                 }
                 if self.dispatch_search_call(&call) {
@@ -924,6 +954,43 @@ impl App {
             Err(error) => self.search_notice(error),
         }
         true
+    }
+    /// The text commands a search field has itself.
+    fn search_edit(&mut self, command: &str) -> bool {
+        match command {
+            "edit.selectAll" => self.search_input(SearchInput::SelectAll),
+            "edit.paste" => {
+                let hwnd = self.gfx.as_ref().map_or(0, |gfx| gfx.hwnd);
+                match clipboard::SystemClipboard(hwnd).get_text(kwil_view_model::search_session::INPUT_BYTES) {
+                    Ok(Some(text)) => self.search_input(SearchInput::Text(&text)),
+                    Ok(None) => {}
+                    Err(error) => self.search_notice(error.to_string()),
+                }
+            }
+            // The focused field (all of it), never the editor's selection.
+            "edit.copy" | "edit.cut" => {
+                let field = self.search_panel.field();
+                let text = self.search_panel.text(field).0.to_owned();
+                if self.copy_field_text(&text) && command == "edit.cut" {
+                    self.search_input(SearchInput::SelectAll);
+                    self.search_input(SearchInput::Backspace);
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+    /// An Edit menu command acts on what has the keyboard: a search field, if
+    /// it knows the command, or else the text, which gets the keyboard then.
+    pub(super) fn search_menu_edit(&mut self, command: &str) -> bool {
+        if !command.starts_with("edit.") || !self.search_focused() {
+            return false;
+        }
+        if self.search_edit(command) {
+            return true;
+        }
+        self.search_unfocus();
+        false
     }
     fn search_word_move(&mut self, forward: bool) {
         use unicode_segmentation::UnicodeSegmentation;
@@ -995,6 +1062,10 @@ impl App {
     }
     pub(super) fn search_mouse(&mut self) -> bool {
         use search_view::Click;
+        // Whoever calls this: a covered control must never be pressed.
+        if self.surface_at(self.pointer) != Layer::Search {
+            return false;
+        }
         let Some(rect) = self.search_area else { return false };
         if self.search_rect() != Some(rect) {
             if rect.contains(self.pointer) {
@@ -1241,13 +1312,13 @@ pub(crate) mod host_dispatch_tests {
     fn named(app: &mut App, key: NamedKey, shift: bool) {
         press(app, Key::Named(key), None, if shift { ModifiersState::SHIFT } else { ModifiersState::empty() });
     }
-    fn text(app: &mut App, value: &str) {
+    pub(crate) fn text(app: &mut App, value: &str) {
         for c in value.chars() {
             let text = c.to_string();
             press(app, Key::Character(text.clone().into()), Some(&text), ModifiersState::empty());
         }
     }
-    fn finish(app: &mut App, rx: &Receiver<UserEvent>) {
+    pub(crate) fn finish(app: &mut App, rx: &Receiver<UserEvent>) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while app.search_panel.is_pending() {
             let event = rx
@@ -2337,6 +2408,153 @@ pub(crate) mod host_dispatch_tests {
         assert!(!app.search_panel.is_open(), "Escape closes the focused panel");
         named(&mut app, NamedKey::F4, false);
         assert!(app.view.notice().contains("Find in Files"), "F4 without results says what to do");
+    }
+
+    /// A replacement preview of `needle` over the given files.
+    fn previewed(files: &[(&str, &str)]) -> (App, Receiver<UserEvent>, std::path::PathBuf, std::path::PathBuf) {
+        let (mut app, rx, root) = worker_host("");
+        let folder = folder_tree(&root);
+        for (name, text) in files {
+            std::fs::write(folder.join(name), text).unwrap();
+        }
+        app.set_search_root(folder.clone());
+        app.dispatch_search("search.replaceInFiles");
+        folder_query(&mut app, "needle");
+        finish(&mut app, &rx);
+        app.search_input(SearchInput::Focus(SearchField::Replacement));
+        app.search_input(SearchInput::Text("DONE"));
+        app.search_input(SearchInput::ReplaceNext);
+        finish(&mut app, &rx);
+        assert!(app.search_panel.folder_preview());
+        (app, rx, root, folder)
+    }
+
+    #[test]
+    fn f4_in_a_replacement_preview_selects_and_opens_nothing() {
+        let files = [("a.txt", "needle\n"), ("b.txt", "one\nneedle\nneedle\n"), ("c.txt", "needle\n")];
+        let (mut app, rx, root, folder) = previewed(&files);
+        let (tabs, active) = (tabs::ids(&app.view), app.view.active_id());
+        named(&mut app, NamedKey::F4, false);
+        assert_eq!(app.search_panel.selected(), 1, "the next row is selected");
+        finish(&mut app, &rx);
+        assert_eq!((tabs::ids(&app.view), app.view.active_id()), (tabs, active), "a preview row names no line");
+        app.search_input(SearchInput::ReplaceAll);
+        finish(&mut app, &rx);
+        assert!(app.search_panel.status().contains("3 files applied, 0 skipped"), "{}", app.search_panel.status());
+        assert_eq!(std::fs::read_to_string(folder.join("b.txt")).unwrap(), "one\nDONE\nDONE\n");
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn files_skipped_by_a_replacement_are_listed_with_the_reason() {
+        let files = [("a.txt", "needle\n"), ("b.txt", "needle\n"), ("c.txt", "needle\n")];
+        let (mut app, rx, root, folder) = previewed(&files);
+        std::fs::write(folder.join("b.txt"), "needle changed outside\n").unwrap();
+        app.search_input(SearchInput::ReplaceAll);
+        finish(&mut app, &rx);
+        let status = app.search_panel.status().to_owned();
+        assert!(status.contains("2 files applied, 1 skipped") && !status.contains("b.txt"), "{status}");
+        let rows: Vec<_> = app.search_panel.results().iter().map(|row| row.label.clone()).collect();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].starts_with("Skipped b.txt: ") && rows[0].contains("changed since preview"), "{rows:?}");
+        // The next search shows results again.
+        app.search_input(SearchInput::ToggleCase);
+        finish(&mut app, &rx);
+        assert!(results(&app).row_count() > 0);
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn a_result_is_opened_at_its_line_after_an_edit_above_it() {
+        let (mut app, rx, root) = worker_host("");
+        let folder = folder_tree(&root);
+        let path = folder.join("a.txt");
+        std::fs::write(&path, "one\nneedle first\nthree\nneedle second\n").unwrap();
+        app.set_search_root(folder);
+        app.dispatch_search("search.findInFiles");
+        folder_query(&mut app, "needle");
+        finish(&mut app, &rx);
+        named(&mut app, NamedKey::F4, false);
+        until(&mut app, &rx, |app| opened(app, &path));
+        let insert = |app: &mut App, at: u64, text: &str| {
+            app.view.editor_mut().unwrap().set_cursors(vec![kwil_view_model::Cursor::caret(at)], 0).unwrap();
+            let args = CommandArgs { text: Some(text.into()), ..Default::default() };
+            app.view.execute("edit.insert", &args, 1).unwrap();
+            app.view.sync_all();
+            until(app, &rx, |app| !app.view.editor().unwrap().has_pending_edit_receipt());
+        };
+        app.search_unfocus();
+        insert(&mut app, 0, "new 1\nnew 2\n");
+        named(&mut app, NamedKey::F4, false);
+        let at = "new 1\nnew 2\none\nneedle first\nthree\n".len() as u64;
+        assert_eq!(app.view.editor().unwrap().primary_cursor().head, at, "the line that says needle second");
+        assert_eq!(app.view.notice(), "");
+        app.view.compare.open = true;
+        let row = row_of(&app, "Line 2: needle first");
+        click_row(&mut app, row);
+        assert!(!app.view.compare.open, "an opened result is not hidden by the comparison");
+        app.search_unfocus();
+        insert(&mut app, at, "no ");
+        named(&mut app, NamedKey::F4, false);
+        assert_eq!(app.view.notice(), LINE_IS_GONE, "a changed line is not passed off as the result");
+        app.view.file_command("file.save").unwrap();
+        until(&mut app, &rx, |app| !app.view.editor().unwrap().document().is_dirty());
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn rows_painted_before_the_final_order_take_no_click() {
+        let (mut app, rx, root) = worker_host("");
+        let folder = folder_tree(&root);
+        std::fs::write(folder.join("a.txt"), "needle\n").unwrap();
+        app.set_search_root(folder);
+        app.dispatch_search("search.findInFiles");
+        folder_query(&mut app, "needle");
+        finish(&mut app, &rx);
+        let rect = paint_folder(&mut app);
+        let painted = app.search_view.fence;
+        assert!(painted.1, "the complete list is in its final order");
+        app.search_view.fence = (painted.0, false);
+        app.pointer = (rect.x, rect.y);
+        let collapsed = |app: &App| results(app).files()[0].collapsed;
+        assert!(app.search_mouse() && !collapsed(&app), "the row may have been another file");
+        app.search_view.fence = painted;
+        app.search_view.epoch = app.search_panel.epoch();
+        assert!(app.search_mouse() && collapsed(&app));
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn the_edit_menu_acts_on_what_has_the_keyboard() {
+        let (mut app, rx) = host("alpha beta alpha");
+        app.start_search();
+        ctrl(&mut app, "f");
+        text(&mut app, "alpha");
+        finish(&mut app, &rx);
+        let selection = |app: &App| app.view.editor().unwrap().primary_cursor().selection();
+        let before = selection(&app);
+        app.run_menu_command(None, "edit.selectAll");
+        assert_eq!(selection(&app), before, "the document is not selected behind the field");
+        text(&mut app, "b");
+        assert_eq!(app.search_panel.text(SearchField::Query).0, "b", "the field was");
+        // A command the field does not know belongs to the text, keyboard included.
+        app.run_menu_command(None, "edit.duplicateLine");
+        assert!(!app.search_focused());
+        assert_eq!(bytes(&app), b"alpha beta alpha\nalpha beta alpha");
+        finish(&mut app, &rx);
+        stop(app);
+    }
+
+    #[test]
+    fn boxes_in_the_results_repaint_when_the_wide_font_arrives() {
+        let (mut app, _rx) = host("");
+        app.search_dirty = false;
+        app.fallback_installed();
+        assert!(!app.search_dirty, "nothing to repaint while the panel is closed");
+        app.dispatch_search("search.findInFiles");
+        app.search_dirty = false;
+        app.fallback_installed();
+        assert!(app.search_dirty && app.chrome_dirty);
     }
 
     #[test]

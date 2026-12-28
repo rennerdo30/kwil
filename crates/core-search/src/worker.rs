@@ -1790,11 +1790,16 @@ fn run_files(
         let mut rows = Vec::with_capacity(FILE_PAGE);
         let mut first = 0;
         let mut ordinal = 0_u64;
+        let mut files = std::collections::HashMap::new();
         let mut flush_at = Instant::now();
         let scanned = (|| -> io::Result<()> {
             loop {
                 match rx.recv_timeout(Duration::from_millis(100)) {
                     Ok(row) => {
+                        let (FileEvent::Hit(crate::FileHit { path, .. }) | FileEvent::Error { path, .. }) = &row;
+                        if ordinal < crate::ORDERED_RESULTS as u64 && !files.contains_key(path) {
+                            files.insert(path.clone(), files.len() as u32);
+                        }
                         let bytes = encode_file_event(&row)?;
                         spools.append(slot, Edit { offset: ordinal, len: 0, new_bytes: bytes })?;
                         ordinal =
@@ -1823,8 +1828,11 @@ fn run_files(
             Ok(())
         })();
         drop(rx); // unblock bounded producer before joining.
-        let summary = producer.join().map_err(|_| io::Error::other("folder search worker panicked"))??;
+        let mut summary = producer.join().map_err(|_| io::Error::other("folder search worker panicked"))??;
         scanned?;
+        let mut sorted: Vec<_> = files.into_iter().collect();
+        sorted.sort_unstable();
+        summary.order = sorted.into_iter().map(|(_, index)| index).collect();
         Ok::<_, io::Error>((summary, first, rows))
     });
     let (summary, first, rows) = match result {
@@ -2469,6 +2477,48 @@ mod tests {
         assert_eq!(result.scanned, bytes.len() as u64);
         assert!(result.warning.unwrap().contains("8 bytes"));
         assert!(result.replacement.is_none(), "incomplete coverage must not produce a replace-all recipe");
+    }
+    #[test]
+    fn a_finished_folder_search_tells_the_sorted_order_of_its_files() {
+        let root = std::env::temp_dir().join(format!("kwil-search-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        for name in ["m.txt", "a.txt", "z.txt", "k.txt"] {
+            std::fs::write(root.join(name), "hit\nhit\n").unwrap();
+        }
+        let updates = Mutex::new(Vec::new());
+        let key = SearchKey { document_id: 0, revision: 0, generation: 1 };
+        let mut spools = SpoolOwner::new(1 << 20).unwrap();
+        let emit = |update| {
+            updates.lock().unwrap().push(update);
+            true
+        };
+        run_files(
+            key,
+            &FileSearch::new(root.clone(), "hit".into()),
+            &Arc::new(AtomicBool::new(false)),
+            &emit,
+            &mut spools,
+        )
+        .unwrap();
+        let (mut appeared, mut order) = (Vec::new(), Vec::new());
+        for update in updates.into_inner().unwrap() {
+            match update {
+                SearchUpdate::Files { rows, .. } => {
+                    for row in rows {
+                        let FileEvent::Hit(hit) = row else { panic!("unreadable file") };
+                        if !appeared.contains(&hit.path) {
+                            appeared.push(hit.path);
+                        }
+                    }
+                }
+                SearchUpdate::FilesDone(summary) => order = summary.order,
+                _ => {}
+            }
+        }
+        let sorted: Vec<_> = order.into_iter().map(|index| appeared[index as usize].clone()).collect();
+        assert_eq!(sorted, ["a.txt", "k.txt", "m.txt", "z.txt"].map(|name| root.join(name)));
+        std::fs::remove_dir_all(&root).unwrap();
     }
     #[test]
     fn file_spool_revisits_first_native_page_after_ninety_rows() {

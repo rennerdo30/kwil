@@ -3,7 +3,10 @@ use super::*;
 use std::{
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::mpsc::{self, SyncSender, TrySendError},
+    sync::{
+        Arc, Mutex, PoisonError,
+        mpsc::{self, SyncSender, TrySendError},
+    },
     thread::JoinHandle,
     time::Duration,
 };
@@ -15,9 +18,43 @@ pub(super) struct Placement {
     pub height: u32,
     pub scale: f64,
     pub maximized: bool,
-    /// Height of the docked search panel in DIPs, 0 while nobody resized it.
+}
+/// Sizes of the panels beside the text in DIPs, 0 while nobody resized one.
+/// They have a file of their own: beta 12 and older refuse a window state with
+/// more fields and would not save a position again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Panels {
+    /// Height of the docked search panel.
     pub dock: u32,
 }
+const PANELS_FILE: &str = "panel-sizes-v1";
+const PANELS_TAG: &str = "kwil-panels-v1";
+const PANEL_MOST: u32 = 100_000;
+impl Panels {
+    fn encode(self) -> String {
+        format!("{PANELS_TAG} {}\n", self.dock)
+    }
+    /// A size that cannot be read is only a lost preference. Further fields
+    /// belong to a newer Kwil.
+    fn decode(text: &str) -> Self {
+        let mut fields = text.split_ascii_whitespace();
+        if fields.next() != Some(PANELS_TAG) {
+            return Self::default();
+        }
+        let mut size = || fields.next().and_then(|size| size.parse().ok()).filter(|size| *size <= PANEL_MOST);
+        Self { dock: size().unwrap_or(0) }
+    }
+    fn load(state: &Path) -> Self {
+        let mut text = String::new();
+        let file = std::fs::File::open(state.with_file_name(PANELS_FILE));
+        match file.and_then(|file| file.take(MAX_STATE).read_to_string(&mut text)) {
+            Ok(_) => Self::decode(&text),
+            Err(_) => Self::default(),
+        }
+    }
+}
+/// Bytes read from the panel file at most.
+const MAX_STATE: u64 = 256;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Work {
     pub x: i32,
@@ -50,7 +87,6 @@ impl Placement {
             height: work.height,
             scale: work.scale,
             maximized: false,
-            dock: 0,
         });
         Self {
             x: (i64::from(anchor.x) + (i64::from(anchor.width) - i64::from(width)) / 2) as i32,
@@ -59,7 +95,6 @@ impl Placement {
             height,
             scale: work.scale,
             maximized: false,
-            dock: 0,
         }
         .clamp(work)
     }
@@ -98,7 +133,6 @@ pub(super) fn capture(window: &Window) -> Option<Placement> {
         height: s.height,
         scale: window.scale_factor(),
         maximized: window.is_maximized(),
-        dock: 0,
     })
 }
 pub(super) fn fit_window(window: &Window, placement: Placement) {
@@ -123,19 +157,13 @@ fn fit_inner(window: &Window, placement: Placement) {
     window.set_outer_position(winit::dpi::PhysicalPosition::new(placement.x, placement.y));
 }
 fn encode(p: Placement) -> String {
-    let mut text =
-        format!("kwil-window-v1 {} {} {} {} {} {}", p.x, p.y, p.width, p.height, p.scale, u8::from(p.maximized));
-    // Absent until it is used, so an older Kwil still reads the file.
-    if p.dock != 0 {
-        text.push_str(&format!(" {}", p.dock));
-    }
-    text + "\n"
+    format!("kwil-window-v1 {} {} {} {} {} {}\n", p.x, p.y, p.width, p.height, p.scale, u8::from(p.maximized))
 }
 fn decode(bytes: &[u8]) -> io::Result<Placement> {
     let fail = || io::Error::new(io::ErrorKind::InvalidData, "Invalid saved window placement");
     let text = std::str::from_utf8(bytes).map_err(|_| fail())?;
     let f: Vec<_> = text.split_ascii_whitespace().collect();
-    if !(7..=8).contains(&f.len()) || f[0] != "kwil-window-v1" {
+    if f.len() != 7 || f[0] != "kwil-window-v1" {
         return Err(fail());
     }
     let p = Placement {
@@ -149,13 +177,11 @@ fn decode(bytes: &[u8]) -> io::Result<Placement> {
             "1" => true,
             _ => return Err(fail()),
         },
-        dock: f.get(7).map_or(Ok(0), |dock| dock.parse()).map_err(|_| fail())?,
     };
     if p.width == 0
         || p.height == 0
         || p.width > 100_000
         || p.height > 100_000
-        || p.dock > 100_000
         || !p.scale.is_finite()
         || !(0.25..=8.0).contains(&p.scale)
     {
@@ -177,6 +203,9 @@ fn load(path: &Path) -> io::Result<Option<Placement>> {
     decode(&bytes).map(Some)
 }
 fn store(path: &Path, p: Placement) -> io::Result<()> {
+    replace(path, &encode(p))
+}
+fn replace(path: &Path, text: &str) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| io::Error::other("Window state has no parent"))?;
     std::fs::create_dir_all(parent)?;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -184,7 +213,7 @@ fn store(path: &Path, p: Placement) -> io::Result<()> {
     let temporary = parent.join(format!(".kwil-window-{}-{sequence}.tmp", std::process::id()));
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
     let result = (|| {
-        file.write_all(encode(p).as_bytes())?;
+        file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&temporary, path)
@@ -199,11 +228,15 @@ enum Request {
     Stop(Option<Placement>),
 }
 pub(super) struct Service {
+    /// The sizes to save with the next placement; at first the loaded ones.
+    panels: Arc<Mutex<Panels>>,
     sender: SyncSender<Request>,
     thread: JoinHandle<Result<(), String>>,
 }
 impl Service {
     pub fn start(hidden: bool, proxy: HostProxy) -> io::Result<Self> {
+        let panels = Arc::new(Mutex::new(Panels::default()));
+        let shared = Arc::clone(&panels);
         let (sender, rx) = mpsc::sync_channel(1);
         let thread = std::thread::Builder::new().name("kwil-window-placement".into()).spawn(move || {
             let path = if hidden {
@@ -221,6 +254,17 @@ impl Service {
             };
             let loaded = path.as_ref().map_err(Clone::clone).and_then(|p| load(p).map_err(|e| e.to_string()));
             let valid = loaded.is_ok();
+            let mut stored = path.as_ref().map_or_else(|_| Panels::default(), |path| Panels::load(path));
+            *shared.lock().unwrap_or_else(PoisonError::into_inner) = stored;
+            // Each file is written only when it changed.
+            let mut store = |path: &Path, value: Placement| {
+                let panels = *shared.lock().unwrap_or_else(PoisonError::into_inner);
+                if panels != stored {
+                    replace(&path.with_file_name(PANELS_FILE), &panels.encode())?;
+                    stored = panels;
+                }
+                store(path, value)
+            };
             let _ = proxy.send_event(UserEvent::WindowPlacementLoaded(loaded));
             let mut pending = None;
             let mut error = None;
@@ -261,7 +305,13 @@ impl Service {
             }
             error.map_or(Ok(()), Err)
         })?;
-        Ok(Self { sender, thread })
+        Ok(Self { panels, sender, thread })
+    }
+    pub fn panels(&self) -> Panels {
+        *self.panels.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn set_panels(&self, panels: Panels) {
+        *self.panels.lock().unwrap_or_else(PoisonError::into_inner) = panels;
     }
     pub fn submit(&self, value: Placement) -> Result<(), Placement> {
         self.sender.try_send(Request::Save(value)).map_err(|e| match e {
@@ -291,9 +341,12 @@ impl App {
         } else {
             self.window_normal = Some(value);
         }
-        value.dock = self.search_view.dock.height.map_or(0, |height| height.round() as u32);
         self.window_latest = Some(value);
         if self.window_placement_loaded {
+            if let Some(service) = &self.window_placement {
+                let dock = self.search_view.dock.height.map_or(0, |height| height.round() as u32);
+                service.set_panels(Panels { dock });
+            }
             self.flush_placement();
         }
     }
@@ -306,10 +359,9 @@ impl App {
     }
     pub(super) fn placement_loaded(&mut self, result: Result<Option<Placement>, String>) {
         self.window_placement_loaded = true;
-        if let Ok(Some(saved)) = &result
-            && saved.dock != 0
-        {
-            self.search_view.dock.height.get_or_insert(f64::from(saved.dock));
+        let panels = self.window_placement.as_ref().map_or_else(Panels::default, Service::panels);
+        if panels.dock != 0 {
+            self.search_view.dock.height.get_or_insert(f64::from(panels.dock));
         }
         let untouched =
             !self.window_touched && self.gfx.as_ref().and_then(|g| g.native.as_ref()).is_none_or(|n| !n.user_placed());
@@ -350,14 +402,12 @@ mod tests {
     #[test]
     fn clamp_handles_removed_monitor_negative_origin_and_dpi_change() {
         let work = Work { x: -1920, y: 40, width: 1920, height: 1040, scale: 1.5 };
-        let p =
-            Placement { x: 5000, y: -4000, width: 1400, height: 900, scale: 1.0, maximized: true, dock: 9 }.clamp(work);
-        assert_eq!(p.dock, 9, "a panel height in DIPs does not follow the monitor");
+        let p = Placement { x: 5000, y: -4000, width: 1400, height: 900, scale: 1.0, maximized: true }.clamp(work);
         assert_eq!((p.x, p.y, p.width, p.height), (-1920, 40, 1920, 1040));
         assert!(p.maximized);
         let centered = Placement::centered(
             work,
-            Some(Placement { x: 0, y: 0, width: 800, height: 600, scale: 1.5, maximized: false, dock: 0 }),
+            Some(Placement { x: 0, y: 0, width: 800, height: 600, scale: 1.5, maximized: false }),
             (1080., 780.),
         );
         assert!(
@@ -369,14 +419,9 @@ mod tests {
     }
     #[test]
     fn corrupt_unbounded_and_nonfinite_geometry_is_rejected() {
-        let p = Placement { x: -1500, y: 200, width: 1200, height: 800, scale: 1.5, maximized: true, dock: 0 };
-        assert_eq!(decode(encode(p).as_bytes()).unwrap(), p);
-        assert_eq!(encode(p).split_whitespace().count(), 7, "an unused panel height keeps the old format");
-        let p = Placement { dock: 310, ..p };
+        let p = Placement { x: -1500, y: 200, width: 1200, height: 800, scale: 1.5, maximized: true };
         assert_eq!(decode(encode(p).as_bytes()).unwrap(), p);
         for text in [
-            "kwil-window-v1 0 0 800 800 1 0 -4",
-            "kwil-window-v1 0 0 800 800 1 0 310 1",
             "kwil-window-v1 0 0 0 800 1 0",
             "kwil-window-v1 0 0 800 800 NaN 0",
             "kwil-window-v1 0 0 800 800 1 3",
@@ -384,6 +429,32 @@ mod tests {
         ] {
             assert!(decode(text.as_bytes()).is_err());
         }
+    }
+    #[test]
+    fn panel_sizes_have_a_file_of_their_own_and_beta_12_still_reads_the_window_state() {
+        // The exact acceptance rule of 0.1.0-beta.12, `window_placement::decode`.
+        let beta_12_reads = |bytes: &[u8]| {
+            let text = std::str::from_utf8(bytes).unwrap();
+            let f: Vec<_> = text.split_ascii_whitespace().collect();
+            f.len() == 7 && f[0] == "kwil-window-v1"
+        };
+        let root = std::env::temp_dir().join(format!("kwil-panel-sizes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir(&root).unwrap();
+        let state = root.join("window-state-v1");
+        assert_eq!(Panels::load(&state), Panels::default(), "no file yet");
+        let p = Placement { x: 1, y: 2, width: 1200, height: 800, scale: 1.5, maximized: false };
+        let panels = Panels { dock: 310 };
+        store(&state, p).unwrap();
+        replace(&state.with_file_name(PANELS_FILE), &panels.encode()).unwrap();
+        assert!(beta_12_reads(&std::fs::read(&state).unwrap()));
+        assert_eq!((load(&state).unwrap(), Panels::load(&state)), (Some(p), panels));
+        // A newer Kwil may add sizes; nonsense costs only the preference.
+        assert_eq!(Panels::decode("kwil-panels-v1 310 240 7\n"), panels);
+        for text in ["", "kwil-panels-v1", "kwil-panels-v1 -4", "kwil-panels-v1 9999999", "other 310"] {
+            assert_eq!(Panels::decode(text), Panels::default(), "{text:?}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
     #[test]
     fn stored_outer_bounds_and_maximized_flag_survive_replacement() {
@@ -394,7 +465,7 @@ mod tests {
         ));
         std::fs::create_dir(&root).unwrap();
         let path = root.join("state");
-        let a = Placement { x: -1800, y: 70, width: 1200, height: 900, scale: 1.25, maximized: false, dock: 0 };
+        let a = Placement { x: -1800, y: 70, width: 1200, height: 900, scale: 1.25, maximized: false };
         store(&path, a).unwrap();
         assert_eq!(load(&path).unwrap(), Some(a));
         let b = Placement { maximized: true, width: 1300, ..a };

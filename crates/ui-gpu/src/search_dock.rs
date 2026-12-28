@@ -27,9 +27,47 @@ const NUMBER_DIGITS: usize = 3;
 /// Results one page of the replacement preview holds.
 const PREVIEW_PAGE: u64 = 32;
 
+/// Time between two repaints while results stream in; the end of a search
+/// always paints at once.
+const PACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+#[derive(Default)]
+pub(super) struct Pace {
+    last: Option<std::time::Instant>,
+    /// When results that were not painted yet are due.
+    pub due: Option<std::time::Instant>,
+}
+impl Pace {
+    /// True when the news of this wake may be painted now.
+    pub fn admit(&mut self, streaming: bool, now: std::time::Instant) -> bool {
+        if !streaming {
+            *self = Self::default();
+            return true;
+        }
+        match self.last {
+            Some(last) if now < last + PACE => {
+                self.due.get_or_insert(last + PACE);
+                false
+            }
+            _ => {
+                *self = Self { last: Some(now), due: None };
+                true
+            }
+        }
+    }
+    pub fn take_due(&mut self, now: std::time::Instant) -> bool {
+        let due = self.due.is_some_and(|due| due <= now);
+        if due {
+            *self = Self { last: Some(now), due: None };
+        }
+        due
+    }
+}
+
 /// Host state of the docked panel; its height is remembered with the window.
 #[derive(Default)]
 pub(super) struct State {
+    pub pace: Pace,
     /// Height in DIPs the user dragged the panel to.
     pub height: Option<f64>,
     /// Distance of the pointer from the panel's top edge while dragging.
@@ -86,8 +124,9 @@ fn lines(panel: &SearchPanel, area: Rect, m: &Metrics) -> Vec<&'static [SearchFi
 }
 
 /// The part of the window body the panel takes, or None when it is closed or
-/// the body has no room for it.
-pub(super) fn area(panel: &SearchPanel, body: TabArea, m: &Metrics, dragged: Option<f64>) -> Option<Rect> {
+/// the body has no room for it. `line` is the height of a text line, which
+/// grows with the editor font and zoom.
+pub(super) fn area(panel: &SearchPanel, body: TabArea, m: &Metrics, line: usize, dragged: Option<f64>) -> Option<Rect> {
     if !panel.is_open() || panel.mode() != SearchMode::Files {
         return None;
     }
@@ -97,7 +136,7 @@ pub(super) fn area(panel: &SearchPanel, body: TabArea, m: &Metrics, dragged: Opt
     if body.height < least || body.width == 0 {
         return None;
     }
-    let most = body.height.saturating_sub(m.bar + TEXT_ROWS * s.text).max(least);
+    let most = body.height.saturating_sub(m.bar + TEXT_ROWS * line.max(s.text)).max(least);
     let wanted = dragged.map_or(panel_height(lines, DEFAULT_ROWS, &s).min(body.height / 2), |dip| m.dip(dip));
     let height = wanted.max(panel_height(lines, MIN_ROWS, &s)).min(most);
     Some(Rect { x: body.x, y: body.y + body.height - height, w: body.width, h: height })
@@ -367,9 +406,52 @@ fn draw_preview(p: &mut Painter<'_>, panel: &SearchPanel, list: Rect) {
                 desktop::checkbox(p.pixels, p.stride, p.font, text, row.text(), on, hovered, false, true, &c, &s);
             }
             None => {
+                p.hits.push(rect, Target::Preview(index));
                 p.text(text, &row.label, c.error);
             }
         }
     }
     desktop::scroll_thumb(p.pixels, p.stride, list, first, visible, rows.len(), &c, &s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn streaming_results_repaint_a_few_times_per_second_and_lose_nothing() {
+        let mut pace = Pace::default();
+        let start = Instant::now();
+        // 10,000 results arrive in 313 pages within one second.
+        let wakes = (0..313).map(|n| start + Duration::from_millis(n * 1000 / 313));
+        let painted = wakes.filter(|now| pace.admit(true, *now) || pace.take_due(*now)).count();
+        assert!((2..=5).contains(&painted), "{painted} repaints");
+        // What was held back is painted even if nothing else ever arrives.
+        let due = pace.due.expect("the last pages are not on screen yet");
+        assert!(due <= start + Duration::from_secs(1) + PACE);
+        assert!(!pace.take_due(due - Duration::from_millis(1)) && pace.take_due(due) && pace.due.is_none());
+        pace.admit(true, due);
+        assert!(pace.admit(false, due), "the end of the search paints at once");
+        assert!(pace.due.is_none());
+    }
+
+    #[test]
+    fn three_text_lines_stay_above_the_panel_also_with_large_text() {
+        let mut panel = SearchPanel::default();
+        panel.open(SearchMode::Files, &Default::default()).unwrap();
+        for scale in [1.0, 1.5] {
+            let m = Metrics::new(scale);
+            for (width, height) in [(1200.0, 700.0), (800.0, 520.0), (640.0, 400.0)] {
+                let body = TabArea { x: 0, y: 0, width: m.dip(width), height: m.dip(height) };
+                for line in [20.0, 30.0, 40.0].map(|dip| m.dip(dip)) {
+                    for dragged in [None, Some(5000.0)] {
+                        let area = area(&panel, body, &m, line, dragged).expect("room for the panel");
+                        let text = body.height - area.h - m.bar;
+                        assert!(text / line >= TEXT_ROWS, "{width}x{height}: {} lines of {line}px", text / line);
+                    }
+                }
+            }
+        }
+    }
 }
