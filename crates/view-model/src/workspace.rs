@@ -5423,6 +5423,7 @@ mod tests {
             assert!(workspace.file_command("file.moveTabRight").unwrap());
             assert_eq!(ids(&workspace), expected);
         }
+        assert_eq!(workspace.notice(), "", "a move never covers a message or a prompt");
         assert_eq!((workspace.active_id(), workspace.input_epoch()), (c, epoch), "typing goes on undisturbed");
         // A drop writes the new order with the next session checkpoint.
         workspace.files.storage_ready = true;

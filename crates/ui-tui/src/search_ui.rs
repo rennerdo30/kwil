@@ -139,7 +139,9 @@ impl SearchHost {
             || outcome.damage.restore_editor
             || outcome.action.is_some();
         if outcome.damage.status {
-            view.set_notice(if outcome.damage.restore_editor { String::new() } else { self.panel.status().into() });
+            // The open card shows its own state; the status line repeats none.
+            let shown = outcome.damage.restore_editor || self.panel.is_open();
+            view.set_notice(if shown { String::new() } else { self.panel.status().into() });
         }
         outcome.restore_context(keys);
         if let Some(action) = outcome.action.take() {
@@ -2131,7 +2133,7 @@ mod tests {
         assert_eq!(h.host.panel.count(), (300, true));
         let frame = h.render(80, 12);
         let display: String = frame.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
-        assert!(display.contains("300 matching lines"));
+        assert!(display.contains("300 results"));
         assert_eq!(h.bytes(), b"retain editor");
         h.finish();
     }
@@ -2418,6 +2420,21 @@ mod tests {
         h.settle();
         h.receipts();
         assert_eq!(h.bytes(), b"z1$ y2$ y3$");
+        h.finish();
+    }
+
+    #[test]
+    fn replace_next_goes_on_behind_a_replacement_that_matches_again() {
+        let mut h = Harness::new("one one one");
+        h.view.editor_mut().unwrap().set_cursors(vec![kwil_view_model::Cursor::caret(0)], 0).unwrap();
+        replacement(&mut h, "one", "one1");
+        h.settle();
+        for expected in ["one1 one one", "one1 one1 one", "one1 one1 one1"] {
+            h.command("search.replaceNext");
+            h.settle();
+            h.receipts();
+            assert_eq!(h.bytes(), expected.as_bytes());
+        }
         h.finish();
     }
 

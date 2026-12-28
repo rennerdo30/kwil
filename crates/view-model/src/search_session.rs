@@ -1,7 +1,7 @@
 //! Shared GUI/TUI search host. Input submits immutable snapshots; worker wakes
 //! drain bounded results. Typed actions are revalidated immediately before the
 //! parent dispatcher changes the editor or opens a native path.
-use crate::{Editor, SessionDocumentId};
+use crate::{Editor, SessionDocumentId, search_results::ResultTree};
 pub use kwil_core_search::FileEvent;
 pub use kwil_core_search::worker::folder_replace;
 pub use kwil_core_search::worker::{
@@ -19,7 +19,20 @@ use std::{
 };
 
 pub(super) fn counted(count: u64, singular: &str, plural: &str) -> String {
-    format!("{count} {}", if count == 1 { singular } else { plural })
+    format!("{} {}", grouped(count), if count == 1 { singular } else { plural })
+}
+
+/// "3,481": counts read faster with digit groups.
+pub fn grouped(count: u64) -> String {
+    let digits = count.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,6 +113,11 @@ pub struct SearchState {
     pub total: u64,
     pub signal: [u64; SIGNAL_BINS],
     pub navigation: Option<Match>,
+    /// Zero-based index of `navigation` among all matches.
+    pub position: Option<u64>,
+    /// Folder results grouped by file instead of `files`, when a frontend
+    /// asked for them with `group_results`.
+    pub tree: Option<ResultTree>,
     pub seed: Option<SeedResult>,
     pub error: Option<String>,
 }
@@ -121,6 +139,8 @@ impl Default for SearchState {
             total: 0,
             signal: [0; SIGNAL_BINS],
             navigation: None,
+            position: None,
+            tree: None,
             seed: None,
             error: None,
         }
@@ -150,6 +170,14 @@ impl SearchSession {
     }
     pub fn state(&self) -> &SearchState {
         &self.state
+    }
+    /// Collect folder results in one bounded list grouped by file, instead of
+    /// keeping only the page that arrived last.
+    pub fn group_results(&mut self) {
+        self.state.tree.get_or_insert_default();
+    }
+    pub(crate) fn tree_mut(&mut self) -> Option<&mut ResultTree> {
+        self.state.tree.as_mut()
     }
     pub fn key(&self) -> Option<SearchKey> {
         self.state.key
@@ -246,6 +274,8 @@ impl SearchSession {
             file_results,
             count,
             file_summary,
+            // The old list stays readable until this request answers.
+            tree: self.state.tree.take(),
             ..SearchState::default()
         };
         self.replacement = None;
@@ -345,6 +375,7 @@ impl SearchSession {
                 self.state.total = result.scanned;
                 self.state.signal = result.signal;
                 self.state.navigation = result.navigation;
+                self.state.position = result.position;
                 self.replacement = result.replacement;
             }
             SearchUpdate::Files { first, rows, results } => {
@@ -367,9 +398,19 @@ impl SearchSession {
                 self.state.files_seen = results.as_ref().map_or(first + rows.len() as u64, FileResults::len);
                 self.state.file_results = results;
                 self.state.file_first = first;
-                self.state.files = rows;
+                match &mut self.state.tree {
+                    Some(tree) => {
+                        tree.begin(event.key);
+                        tree.extend(rows);
+                    }
+                    None => self.state.files = rows,
+                }
             }
             SearchUpdate::FilesDone(summary) => {
+                if let Some(tree) = &mut self.state.tree {
+                    tree.begin(event.key);
+                    tree.finish();
+                }
                 self.state.status = if summary.cancelled { SearchStatus::Cancelled } else { SearchStatus::Complete };
                 self.state.count = summary.matching_lines;
                 self.state.file_summary = Some(summary);
@@ -378,6 +419,9 @@ impl SearchSession {
             SearchUpdate::Failed(error) => {
                 self.state.status = SearchStatus::Failed;
                 self.state.error = Some(error);
+                if let Some(tree) = &mut self.state.tree {
+                    tree.clear();
+                }
             }
             SearchUpdate::Cancelled => self.state.status = SearchStatus::Cancelled,
         }
@@ -396,6 +440,9 @@ impl SearchSession {
         self.state.file_results = None;
         self.state.navigation = None;
         self.state.seed = None;
+        if let Some(tree) = &mut self.state.tree {
+            tree.clear();
+        }
         self.replacement = None;
         // A locally rejected request still belongs to this host. Retire it;
         // when full, retain until stop or a subsequent wake, never resubmit it.

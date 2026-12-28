@@ -106,6 +106,13 @@ impl SearchPanel {
                 if self.query.text.is_empty() {
                     return Some(Err("Enter a search query before previewing replacement".into()));
                 }
+                // Never prepare a replacement with a text nobody sees.
+                if !std::mem::replace(&mut self.replacing, true) {
+                    self.field = SearchField::Replacement;
+                    self.list_focus = false;
+                    self.advance_epoch();
+                    return Some(Ok(SearchOutcome::panel()));
+                }
                 self.folder.reset();
                 self.folder.previewing = true;
                 self.advance_epoch();
@@ -246,31 +253,28 @@ impl SearchPanel {
             .iter()
             .enumerate()
             .map(|(i, row)| match row {
-                FileEvent::Hit(hit) if self.folder_match_preview() => SearchResultRow {
-                    label: format!(
-                        "[{}] #{} {}",
-                        if self.folder.plan.as_ref().unwrap().match_excluded(
-                            self.folder.plan.as_ref().unwrap().detail().unwrap().0,
-                            self.file_first + i as u64
-                        ) {
-                            ' '
-                        } else {
-                            'x'
-                        },
-                        hit.line_number,
-                        String::from_utf8_lossy(&hit.line)
-                    ),
-                    is_hit: true,
-                },
-                FileEvent::Hit(hit) => SearchResultRow {
-                    label: format!(
-                        "[{}] {} — {}",
-                        if self.folder.excluded.contains(&(self.file_first + i as u64)) { ' ' } else { 'x' },
-                        bounded_label(&self.result_path(&hit.path).to_string_lossy(), 512),
-                        counted(hit.line_number, "match", "matches")
-                    ),
-                    is_hit: true,
-                },
+                FileEvent::Hit(hit) => {
+                    let ordinal = self.file_first + i as u64;
+                    let detail = self.folder.plan.as_ref().and_then(|plan| Some((plan, plan.detail()?.0)));
+                    let included = match detail {
+                        Some((plan, file)) => !plan.match_excluded(file, ordinal),
+                        None => !self.folder.excluded.contains(&ordinal),
+                    };
+                    let text = if detail.is_some() {
+                        format!("#{} {}", hit.line_number, String::from_utf8_lossy(&hit.line))
+                    } else {
+                        format!(
+                            "{} — {}",
+                            bounded_label(&self.result_path(&hit.path).to_string_lossy(), 512),
+                            counted(hit.line_number, "match", "matches")
+                        )
+                    };
+                    SearchResultRow {
+                        label: format!("[{}] {text}", if included { 'x' } else { ' ' }),
+                        is_hit: true,
+                        included: Some(included),
+                    }
+                }
                 FileEvent::Error { path, message } => SearchResultRow {
                     label: format!(
                         "Skipped {}: {}",
@@ -278,6 +282,7 @@ impl SearchPanel {
                         bounded_label(message, 256)
                     ),
                     is_hit: false,
+                    included: None,
                 },
             })
             .collect();

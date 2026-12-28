@@ -273,6 +273,8 @@ fn reviewed_presets_match_windows_shortcuts() {
         ("ctrl+shift+w", "file.closeAll"),
         ("ctrl+pageDown", "file.nextTab"),
         ("ctrl+pageUp", "file.previousTab"),
+        ("ctrl+shift+pageUp", "file.moveTabLeft"),
+        ("ctrl+shift+pageDown", "file.moveTabRight"),
         ("ctrl+shift+z", "edit.redo"),
         ("tab", "edit.indent"),
         ("shift+tab", "edit.outdent"),
