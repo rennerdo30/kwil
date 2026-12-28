@@ -237,6 +237,12 @@ impl App {
         self.menu_dirty = true;
         self.request_frame();
     }
+    /// After opening from the keyboard, Enter runs the highlighted item.
+    pub(super) fn context_select_first(&mut self) {
+        if self.context.is_open() {
+            self.context.selected = step_enabled(&self.context.items, None, true);
+        }
+    }
     fn context_activate(&mut self, index: usize) {
         let tab = self.context.tab;
         // A tab menu stays valid while its tab exists; the editor menu while
@@ -713,7 +719,10 @@ mod tests {
         let groups: Vec<_> = app.context.items.iter().filter(|item| item.group).map(|item| &*item.label).collect();
         assert_eq!(groups, ["Save", "Copy Path"], "closing, the file and its place are separate groups");
         // Only Close (0), Close All (4), and Save (5, dirty) are enabled on a single dirty untitled tab.
-        assert_eq!(app.context.selected, None, "opening highlights nothing");
+        assert_eq!(app.context.selected, None, "opening with the pointer highlights nothing");
+        app.context_select_first();
+        assert_eq!(app.context.selected, Some(0), "opening with the keyboard highlights the first item");
+        app.context.selected = None;
         app.context_key(&HostKey { logical_key: Key::Named(NamedKey::ArrowDown), text: None, repeat: false });
         assert_eq!(app.context.selected, Some(0));
         app.context_key(&HostKey { logical_key: Key::Named(NamedKey::ArrowDown), text: None, repeat: false });

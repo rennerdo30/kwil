@@ -391,7 +391,9 @@ pub(super) fn draw(
     true
 }
 pub(super) fn status(frame: &mut ratatui::Frame<'_>, area: Rect, session: &Session) {
-    let text = format!("{}  |  {}", session.status(), Session::KEY_HINTS);
+    let hints = if session.has_message() { "" } else { kwil_view_model::hex_session::KEY_HINTS };
+    let gap = if hints.is_empty() { "" } else { "  |  " };
+    let text = format!("{}{gap}{hints}", session.status());
     frame.render_widget(Paragraph::new(text).style(Style::default().fg(Color::Cyan)), area);
 }
 

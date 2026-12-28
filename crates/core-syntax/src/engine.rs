@@ -277,10 +277,18 @@ impl Engine {
             true,
             cancelled,
         );
-        if result.is_err() {
+        // A cancelled query leaves a finished tree of this revision intact.
+        // Parsing a large document again for every scroll would take seconds.
+        let keeps_tree = matches!(result, Err(Error::Cancelled)) && self.holds_document(revision);
+        if result.is_err() && !keeps_tree {
             self.reset_document();
         }
         result
+    }
+
+    /// Whether the tree of exactly this revision is complete and reusable.
+    pub fn holds_document(&self, revision: u64) -> bool {
+        self.tree.is_some() && self.revision == Some(revision)
     }
 
     #[expect(clippy::too_many_arguments, reason = "Worker-owned borrowed request")]
@@ -658,6 +666,32 @@ mod transaction_tests {
             fresh.tree.as_ref().unwrap().root_node().to_sexp()
         );
         assert_eq!(result.spans, vec![Span { range: 0..after.len(), class: Class::Comment }]);
+    }
+
+    #[test]
+    fn a_cancelled_query_keeps_the_finished_tree_and_a_cancelled_parse_does_not() {
+        let source = b"fn main() { let n = 1; }\n".repeat(200);
+        let mut engine = Engine::new(Config::default()).unwrap();
+        let run = |engine: &mut Engine, revision, cancelled: &dyn Fn() -> bool| {
+            engine.highlight(&source, Language::Rust, revision, None, None, 0..source.len(), cancelled)
+        };
+        let expected = run(&mut engine, 1, &|| false).unwrap().spans;
+        let polls = std::cell::Cell::new(0);
+        let in_query = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 2
+        };
+        assert!(matches!(run(&mut engine, 1, &in_query), Err(Error::Cancelled)));
+        assert!(engine.holds_document(1), "the next window needs no new parse");
+        assert!(
+            engine.stage_edits(Language::Rust, 1, 2, |_| Ok(())).unwrap(),
+            "and the next edit is still incremental"
+        );
+        let again = run(&mut engine, 2, &|| false).unwrap();
+        assert!(again.incremental);
+        assert_eq!(again.spans, expected);
+        assert!(matches!(run(&mut engine, 3, &|| true), Err(Error::Cancelled)));
+        assert!(!engine.holds_document(3), "an unparsed revision is never reported as finished");
     }
 
     #[test]

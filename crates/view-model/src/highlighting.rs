@@ -565,7 +565,9 @@ impl HighlightWorker {
                         }
                         Ok(Arc::new(PublishedHighlights { key, detection, highlights }))
                     })();
-                    if result.is_ok() && !cancelled() {
+                    // Being superseded says nothing about the tree: a wrapped page
+                    // sends many windows, and most scrolls interrupt one of them.
+                    if engine.holds_document(key.revision) || (result.is_ok() && !cancelled()) {
                         previous = request.snapshot.clone();
                     } else {
                         engine.reset_document();

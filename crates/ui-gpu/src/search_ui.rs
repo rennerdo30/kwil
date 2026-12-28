@@ -1074,6 +1074,7 @@ pub(crate) mod host_dispatch_tests {
                 settings_panel: None,
                 settings_epoch: 0,
                 settings_file_pending: false,
+                settings_toggle_pending: false,
                 view,
                 frontend_document,
                 frontend_epoch,
