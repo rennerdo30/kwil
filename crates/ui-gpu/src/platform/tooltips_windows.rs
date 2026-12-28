@@ -10,6 +10,7 @@ struct Tip {
 }
 fn tool_name(command: &str) -> &str {
     match command {
+        "file.new" => "New file",
         "file.open" => "Open file",
         "file.save" => "Save",
         "edit.undo" => "Undo",
@@ -23,11 +24,12 @@ fn tool_name(command: &str) -> &str {
 
 fn source_unchanged(
     tools: &[menu::Tool],
+    plus: Option<&menu::Tool>,
     labels: &HashMap<&'static str, String>,
     source: &[(&'static str, Rect, Option<String>)],
 ) -> bool {
-    tools.len() == source.len()
-        && tools.iter().zip(source).all(|(t, (cmd, rect, key_label))| {
+    tools.len() + usize::from(plus.is_some()) == source.len()
+        && tools.iter().chain(plus).zip(source).all(|(t, (cmd, rect, key_label))| {
             t.command == *cmd && t.rect == *rect && labels.get(t.command).map(String::as_str) == key_label.as_deref()
         })
 }
@@ -39,8 +41,14 @@ pub(super) struct Tips {
     tips: Vec<Tip>,
 }
 impl Tips {
-    pub fn update(&mut self, owner: HWND, tools: &[menu::Tool], labels: &HashMap<&'static str, String>) {
-        if source_unchanged(tools, labels, &self.source) {
+    pub fn update(
+        &mut self,
+        owner: HWND,
+        tools: &[menu::Tool],
+        plus: Option<&menu::Tool>,
+        labels: &HashMap<&'static str, String>,
+    ) {
+        if source_unchanged(tools, plus, labels, &self.source) {
             return;
         }
         if self.window.is_null() {
@@ -85,7 +93,7 @@ impl Tips {
         }
         self.tips.clear();
         self.source.clear();
-        self.source.extend(tools.iter().map(|t| (t.command, t.rect, labels.get(t.command).cloned())));
+        self.source.extend(tools.iter().chain(plus).map(|t| (t.command, t.rect, labels.get(t.command).cloned())));
         for (index, (command, rect, key_label)) in self.source.iter().enumerate() {
             let name = tool_name(command);
             let mut text: Vec<u16> = match key_label {
@@ -141,9 +149,10 @@ mod tests {
         }];
         let mut labels = HashMap::from([("file.open", "Ctrl+O".to_owned())]);
         let stored = vec![("file.open", rect, Some("Ctrl+O".to_owned()))];
-        assert!(source_unchanged(&tools, &labels, &stored));
+        assert!(source_unchanged(&tools, None, &labels, &stored));
+        assert!(!source_unchanged(&tools, Some(&tools[0]), &labels, &stored), "+ appeared");
         labels.insert("file.open", "Ctrl+Shift+O".to_owned());
-        assert!(!source_unchanged(&tools, &labels, &stored));
+        assert!(!source_unchanged(&tools, None, &labels, &stored));
         labels.insert("file.open", "Ctrl+O".to_owned());
         let moved = vec![menu::Tool {
             command: "file.open",
@@ -153,6 +162,6 @@ mod tests {
             selected: false,
             label: None,
         }];
-        assert!(!source_unchanged(&moved, &labels, &stored));
+        assert!(!source_unchanged(&moved, None, &labels, &stored));
     }
 }
