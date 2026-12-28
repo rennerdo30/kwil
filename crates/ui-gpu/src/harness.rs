@@ -419,13 +419,20 @@ pub(crate) fn start(proxy: super::HostProxy) {
             (700, Step::Editing(11)),
             (100, Step::Command("view.toggleIndentGuides")),
             (700, Step::Editing(12)),
+            (100, Step::Editing(1)),
+            (300, Step::UsabilityCapture("editing-column-dark.bmp")),
             (100, Step::Editing(2)),
             (1200, Step::Editing(3)),
             (1500, Step::UsabilityCapture("editing-wrap-words-dark.bmp")),
+            (100, Step::Editing(4)),
+            (2500, Step::Editing(5)),
+            (100, Step::UsabilityCapture("editing-wrap-column-dark.bmp")),
             (100, Step::Editing(6)),
-            (1500, Step::UsabilityCapture("editing-wrap-words-light.bmp")),
+            (1500, Step::UsabilityCapture("editing-wrap-column-light.bmp")),
             (100, Step::Editing(7)),
-            (900, Step::Editing(8)),
+            (900, Step::Editing(1)),
+            (300, Step::UsabilityCapture("editing-column-light.bmp")),
+            (100, Step::Editing(8)),
             (400, Step::UsabilityCapture("editing-words-light.bmp")),
             (100, Step::Editing(9)),
             (700, Step::Editing(10)),
@@ -1496,7 +1503,7 @@ fn step_inner(app: &mut App, el: &ActiveEventLoop, step: Step) {
             app.metrics.resize_settled = Some(app.metrics.per[app.metrics.phase].presents);
             println!("kwil-resize final_geometry=1196x748 capture=resize-final.bmp");
         }
-        Step::Editing(phase) => editing_probe(app, phase),
+        Step::Editing(phase) => editing_probe(app, el, phase),
         Step::DailyProbe => daily_probe(app, el, dir.as_deref()),
         Step::DailyType => daily_type(app, el, dir.as_deref()),
         Step::DailyTyped => {
@@ -2926,31 +2933,78 @@ fn daily_probe(app: &mut App, el: &ActiveEventLoop, dir: Option<&Path>) {
     assert!(app.render());
 }
 
-/// Guides, word highlight and change marks on the fixture `sample_editing` of
-/// `scripts/ui-shot.py`.
-fn editing_probe(app: &mut App, phase: u8) {
+/// Guides, word highlight, change marks and mouse cursors with real pointer
+/// input, on the fixture `sample_editing` of `scripts/ui-shot.py`.
+fn editing_probe(app: &mut App, el: &ActiveEventLoop, phase: u8) {
     use kwil_core_commands::settings_ui::SettingValue;
+    use winit::event::{DeviceId, ElementState, MouseButton, WindowEvent};
+    let id = app.gfx.as_ref().unwrap().window.id();
+    let point = |app: &mut App, row: usize, column: usize| {
+        let (body, font) = (app.body_area(), app.font.as_ref().unwrap());
+        let x = body.x + app.text_start_px(font.cw) + column * font.cw + 1;
+        let position = winit::dpi::PhysicalPosition::new(x as f64, (body.y + row * font.ch + font.ch / 2) as f64);
+        app.window_event(el, id, WindowEvent::CursorMoved { device_id: DeviceId::dummy(), position });
+    };
+    let button = |app: &mut App, state| {
+        let device_id = DeviceId::dummy();
+        app.window_event(el, id, WindowEvent::MouseInput { device_id, state, button: MouseButton::Left });
+    };
+    let click = |app: &mut App, row, column| {
+        point(app, row, column);
+        button(app, ElementState::Pressed);
+        button(app, ElementState::Released);
+    };
     let set = |app: &mut App, id: &str, value: SettingValue| {
         app.settings_panel.as_mut().unwrap().edit_document(|doc| doc.edit(id, value)).unwrap();
     };
-    let edit = |app: &mut App, line, column, action| {
-        let args = super::CommandArgs { line: Some(line), column: Some(column), ..Default::default() };
-        let result = app.view.execute("navigation.goToLine", &args, 1).unwrap();
-        app.apply(result.damage);
-        app.edit(action);
+    let words = |app: &mut App| {
+        // Line 5: `    let mut words = ...`
+        click(app, 4, 14);
+        click(app, 4, 14);
+        let editor = app.view.editor().unwrap();
+        let word = editor.primary_cursor().selection();
+        assert_eq!(word.end - word.start, 5, "a double click selects the word");
     };
-    // Line 5: `    let mut words = ...`
-    let words = |app: &mut App| edit(app, 5, 15, super::input::Action::Command("edit.selectWord"));
+    let column = |app: &mut App, rows: std::ops::Range<usize>| {
+        app.mods = super::ModifiersState::ALT;
+        point(app, rows.start, 8);
+        button(app, ElementState::Pressed);
+        point(app, rows.end, 18);
+        button(app, ElementState::Released);
+        app.mods = super::ModifiersState::empty();
+    };
     match phase {
         0 => {
+            let edit = |app: &mut App, line, column, action| {
+                let args = super::CommandArgs { line: Some(line), column: Some(column), ..Default::default() };
+                let result = app.view.execute("navigation.goToLine", &args, 1).unwrap();
+                app.apply(result.damage);
+                app.edit(action);
+            };
             edit(app, 7, 1, super::input::Action::Text("        let added = true;\n".into()));
             edit(app, 11, 5, super::input::Action::Text("mut_".into()));
             edit(app, 16, 1, super::input::Action::Command("edit.deleteLine"));
             assert_eq!(app.view.editor().unwrap().changed_lines().len(), 3);
             words(app);
         }
+        1 => {
+            column(app, 5..11);
+            let editor = app.view.editor().unwrap();
+            assert_eq!(editor.cursors().len(), 7, "one cursor per line of the rectangle");
+            app.mods = super::ModifiersState::ALT;
+            click(app, 1, 0);
+            assert_eq!(app.view.editor().unwrap().cursors().len(), 8, "Alt+click adds a cursor");
+            click(app, 1, 0);
+            assert_eq!(app.view.editor().unwrap().cursors().len(), 7, "and removes it again");
+            app.mods = super::ModifiersState::empty();
+        }
         2 => set(app, "editor.word_wrap", SettingValue::Bool(true)),
         3 | 8 => words(app),
+        4 => column(app, 5..12),
+        5 => {
+            assert!(app.wrap_page().is_some(), "the wrapped page is back");
+            assert!(app.view.editor().unwrap().cursors().len() > 5, "the rectangle works on wrapped rows");
+        }
         6 => set(app, "theme.name", SettingValue::Text("light".into())),
         7 => set(app, "editor.word_wrap", SettingValue::Bool(false)),
         9 => app.save(),
@@ -2972,7 +3026,7 @@ fn daily_type(app: &mut App, el: &ActiveEventLoop, dir: Option<&Path>) {
     let body = app.body_area();
     let font = app.font.as_ref().unwrap();
     let (cw, ch) = (font.cw, font.ch);
-    let (x, y) = (body.x + super::GUTTER_COLS * cw + 1, body.y + ch / 2);
+    let (x, y) = (body.x + app.text_start_px(cw) + 1, body.y + ch / 2);
     let point = |app: &mut App, x, y| {
         app.window_event(
             el,

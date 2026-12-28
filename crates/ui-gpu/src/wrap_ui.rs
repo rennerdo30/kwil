@@ -721,6 +721,7 @@ impl App {
         }
         self.wrap_lend_source();
         self.document_after_wrap_wake();
+        self.box_follow();
     }
 
     /// Return true to service ONE deferred wake after the current paint. This
@@ -1909,9 +1910,31 @@ mod tests {
     }
 
     #[test]
-    fn the_aids_work_on_wrapped_rows() {
+    fn alt_drag_and_the_aids_work_on_wrapped_rows() {
         let (mut app, rx) = host("a {\n    word bb word\n}\nxy", 10, 6);
         fill(&mut app, &rx);
+        app.box_drag = None;
+        let at = |app: &mut App, row: usize, cell: usize| {
+            let body = app.body_area();
+            app.pointer = (body.x + app.text_start_px(8) + cell * 8 + 1, body.y + row * 16 + 1);
+        };
+        let word = app.wrap_page().unwrap().atoms(2).iter().find(|atom| atom.source.start == 16).unwrap().cells.start;
+        at(&mut app, 2, usize::from(word));
+        app.box_press();
+        let heads = |app: &App| app.view.editor().unwrap().cursors().iter().map(|c| c.head).collect::<Vec<_>>();
+        assert_eq!(heads(&app), [0, 16], "Alt+click on a continuation row");
+        let current = context(&app);
+        sync(&mut app, &rx, current);
+        fill(&mut app, &rx);
+        at(&mut app, 4, 1);
+        // The button is up before the page is ready; the last place still counts.
+        app.box_drag.as_mut().unwrap().pointer = Some(app.pointer);
+        app.selecting = false;
+        app.pointer = (0, 0);
+        app.box_follow();
+        let second = app.view.editor().unwrap().primary_index();
+        assert_eq!((heads(&app).len(), heads(&app)[1..].to_vec(), second), (3, vec![22, 24], 2));
+        assert!((14..17).contains(&heads(&app)[0]), "the rectangle starts on the continuation row");
         let cursor = kwil_view_model::Cursor { anchor: 8, head: 12, desired_column: None };
         app.view.editor_mut().unwrap().set_cursors(vec![cursor], 0).unwrap();
         let current = context(&app);

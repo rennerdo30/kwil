@@ -45,6 +45,7 @@ mod markdown_diagram;
 mod markdown_images;
 mod markdown_ui;
 mod menu;
+mod mouse_ui;
 mod notification;
 mod palette_ui;
 mod palette_view;
@@ -833,6 +834,14 @@ impl ClickCount {
         self.last = None;
     }
 
+    /// A drag is not a click: the next press starts counting again.
+    fn drag(&mut self, pos: (usize, usize), slop: usize, selected: bool) {
+        let still = |start: (usize, usize)| pos.0.abs_diff(start.0) <= slop && pos.1.abs_diff(start.1) <= slop;
+        if selected || self.last.is_some_and(|(_, start, _)| !still(start)) {
+            self.clear();
+        }
+    }
+
     fn register(&mut self, now: std::time::Instant, pos: (usize, usize), slop: usize) -> u8 {
         let count = match self.last {
             Some((at, prev, prev_count))
@@ -944,6 +953,8 @@ struct App {
     ime_destination: Option<ime::Destination>,
     selecting: bool,
     aids: kwil_view_model::editing_aids::EditingAids,
+    box_drag: Option<mouse_ui::BoxDrag>,
+    edge_scroll_at: Option<std::time::Instant>,
     close_pending: bool,
     save_path: Option<String>,
     file_dialogs: file_dialog::Dialogs,
@@ -1170,6 +1181,8 @@ pub fn run_workspace_with_external_open(
                 ime_destination: None,
                 selecting: false,
                 aids: Default::default(),
+                box_drag: None,
+                edge_scroll_at: None,
                 close_pending: false,
                 save_path: None,
                 file_dialogs: file_dialog::Dialogs::default(),
@@ -2678,6 +2691,11 @@ impl App {
 
     fn save(&mut self) {
         self.dispatch_file("file.save");
+    }
+
+    /// Pointer travel that still counts as staying in place.
+    fn click_slop(&self) -> usize {
+        (4.0 * self.ui.scale).round().max(1.0) as usize
     }
 
     fn place_caret(&mut self, extend: bool) {
@@ -4650,9 +4668,10 @@ impl ApplicationHandler<UserEvent> for App {
         self.accessibility_sync();
         self.sync_close_dialog();
         self.resume_external_open();
+        self.edge_scroll(std::time::Instant::now());
         // No timer survives a consumed resize. This is a dirty-geometry wake,
         // never a recurring animation/idle frame source.
-        let next = self.resize_ready_at.into_iter().chain(self.smooth_scroll.next).min();
+        let next = self.resize_ready_at.into_iter().chain(self.smooth_scroll.next).chain(self.edge_scroll_at).min();
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
     fn resumed(&mut self, el: &ActiveEventLoop) {
@@ -5503,8 +5522,14 @@ impl ApplicationHandler<UserEvent> for App {
                         self.pointer.0.saturating_sub(body.x)
                     };
                     self.scroll_bar(drag.vertical, drag.position(pixel));
+                } else if self.selecting && self.box_drag.is_some() {
+                    self.box_extend();
                 } else if self.selecting {
                     self.place_caret(true);
+                    // A wrapped selection arrives later; until then this is the old one.
+                    let selected = !self.wrap_owns_text()
+                        && self.view.editor().is_some_and(|editor| !editor.primary_cursor().is_caret());
+                    self.click_count.drag(self.pointer, self.click_slop(), selected);
                 }
                 if self.drag.is_some() {
                     self.view.checkpoint_session();
@@ -5620,22 +5645,26 @@ impl ApplicationHandler<UserEvent> for App {
                         && self.pointer.0 - body.x < body.width.saturating_sub(self.ui.bar)
                         && self.pointer.1 - body.y < self.bars().0.length
                     {
-                        if self.mods.shift_key() || self.view.hex_active() {
+                        self.box_drag = None;
+                        // Ctrl+Alt is AltGr on many keyboards, so it stays an ordinary click.
+                        if self.mods.alt_key() && !self.mods.control_key() && !self.view.hex_active() {
+                            self.box_press();
+                        } else if self.mods.shift_key() || self.view.hex_active() {
                             self.click_count.clear();
                             self.selecting = !self.view.hex_active() || !self.view.document_busy(self.view.active_id());
                             self.place_caret(self.mods.shift_key());
                         } else {
-                            let slop = (4.0 * self.ui.scale).round().max(1.0) as usize;
+                            let slop = self.click_slop();
                             let clicks = self.click_count.register(std::time::Instant::now(), self.pointer, slop);
                             match clicks {
                                 2 => {
                                     self.selecting = false;
-                                    self.place_caret(false);
+                                    self.place_click();
                                     self.edit(input::Action::Command("edit.selectWord"));
                                 }
                                 3 => {
                                     self.selecting = false;
-                                    self.place_caret(false);
+                                    self.place_click();
                                     self.edit(input::Action::Command("edit.selectLine"));
                                 }
                                 _ => {
@@ -6239,6 +6268,22 @@ impl App {
 #[cfg(test)]
 mod input_ux_tests {
     use super::*;
+
+    #[test]
+    fn a_press_where_a_drag_began_is_a_single_click() {
+        let mut cc = ClickCount::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(cc.register(t0, (100, 100), 4), 1);
+        cc.drag((102, 101), 4, false);
+        assert_eq!(cc.register(t0, (100, 100), 4), 2, "a trembling hand still double-clicks");
+        cc.clear();
+        cc.register(t0, (100, 100), 4);
+        cc.drag((160, 100), 4, false);
+        cc.drag((100, 100), 4, false);
+        assert_eq!(cc.register(t0, (100, 100), 4), 1, "back at the start after a drag");
+        cc.drag((103, 100), 4, true);
+        assert_eq!(cc.register(t0, (100, 100), 4), 1, "a drag inside the slop that selected text");
+    }
 
     #[test]
     fn click_count_tracks_double_and_triple_clicks_with_timeout_and_slop() {

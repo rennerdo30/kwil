@@ -1106,6 +1106,8 @@ pub(crate) mod host_dispatch_tests {
                 ime_destination: None,
                 selecting: false,
                 aids: Default::default(),
+                box_drag: None,
+                edge_scroll_at: None,
                 close_pending: false,
                 save_path: None,
                 keys: None,
