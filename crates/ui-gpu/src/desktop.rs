@@ -95,8 +95,8 @@ pub(super) struct Sizes {
     pub xl: usize,
     pub xxl: usize,
     /// Radii: controls, rows and chips (`radius`, the small step); cards,
-    /// menus, popups and the tab sheet (`card_radius`, the medium step). A
-    /// pill is `pill(height)`; an inner fill is `fill_radius(outer)`.
+    /// menus and popups (`card_radius`, the medium step). A pill is
+    /// `pill(height)`; an inner fill is `fill_radius(outer)`.
     pub radius: usize,
     pub card_radius: usize,
     /// Outer padding of a card section (`lg`).

@@ -11,6 +11,8 @@ use winit::event_loop::ActiveEventLoop;
 mod filetypes;
 #[path = "harness_recovery.rs"]
 mod recovery;
+#[path = "harness_title.rs"]
+mod title;
 
 pub(super) fn hold_preview_completion(
     metrics: &mut Metrics,
@@ -42,6 +44,7 @@ pub(crate) enum Step {
     FormatUndo,
     FormatSaved,
     TabContextProbe,
+    Title(title::Title),
     FileCommand(&'static str),
     FilePromptChoice(&'static str),
     CompareOpen,
@@ -766,6 +769,7 @@ pub(crate) fn start(proxy: super::HostProxy) {
             (500, Step::PaletteProbe(8)),
             (100, Step::End),
         ];
+        let title_steps = title::steps();
         let steps = if std::env::var_os("KWIL_RENDERER_PROBE").is_some() {
             renderer.as_slice()
         } else if std::env::var_os("KWIL_SETTINGS_CATEGORIES_CAPTURE").is_some() {
@@ -788,6 +792,8 @@ pub(crate) fn start(proxy: super::HostProxy) {
             folder_replace.as_slice()
         } else if std::env::var_os("KWIL_TAB_MENU_PROBE").is_some() {
             tab_menu.as_slice()
+        } else if std::env::var_os("KWIL_TITLE_PROBE").is_some() {
+            title_steps.as_slice()
         } else if std::env::var_os("KWIL_MENUS_PROBE").is_some() {
             menus.as_slice()
         } else if std::env::var_os("KWIL_POLISH_PROBE").is_some() {
@@ -1911,6 +1917,7 @@ fn step_inner(app: &mut App, el: &ActiveEventLoop, step: Step) {
         Step::MarkdownNarrow => {
             let _ = app.gfx.as_ref().unwrap().window.request_inner_size(winit::dpi::LogicalSize::new(640.0, 650.0));
         }
+        Step::Title(action) => title::step(app, el, dir.as_deref(), action),
         Step::TabContextProbe => {
             let frame = app.tab_frame();
             let slot = frame.geometry.slots.first().expect("a tab").clone();

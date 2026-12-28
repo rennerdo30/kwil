@@ -97,13 +97,25 @@ pub(super) fn capture(window: &Window) -> Option<Placement> {
     })
 }
 pub(super) fn fit_window(window: &Window, placement: Placement) {
+    // winit would add the height of a native caption, which the main window has
+    // replaced; outer bounds need no such correction.
+    #[cfg(windows)]
+    {
+        let Placement { x, y, width, height, .. } = placement;
+        platform::set_outer_bounds(platform::hwnd(window), x, y, width, height);
+    }
+    #[cfg(not(windows))]
+    fit_inner(window, placement);
+    window.set_maximized(placement.maximized);
+}
+#[cfg(not(windows))]
+fn fit_inner(window: &Window, placement: Placement) {
     let before = window.inner_size();
     let outer = window.outer_size();
     let width = placement.width.saturating_sub(outer.width.saturating_sub(before.width)).max(1);
     let height = placement.height.saturating_sub(outer.height.saturating_sub(before.height)).max(1);
-    let _ = window.request_inner_size(PhysicalSize::new(width, height));
+    let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(width, height));
     window.set_outer_position(winit::dpi::PhysicalPosition::new(placement.x, placement.y));
-    window.set_maximized(placement.maximized);
 }
 fn encode(p: Placement) -> String {
     format!("kwil-window-v1 {} {} {} {} {} {}\n", p.x, p.y, p.width, p.height, p.scale, u8::from(p.maximized))

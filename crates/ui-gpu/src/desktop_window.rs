@@ -137,11 +137,7 @@ impl App {
             window.set_ime_allowed(true);
             let context = Context::new(window.clone()).map_err(|e| e.to_string())?;
             let surface = Surface::new(&context, window.clone()).map_err(|e| e.to_string())?;
-            let hwnd = match raw_window_handle::HasWindowHandle::window_handle(&*window).map(|h| h.as_raw()) {
-                #[cfg(windows)]
-                Ok(raw_window_handle::RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
-                _ => 0,
-            };
+            let hwnd = platform::hwnd(&window);
             let size = window.inner_size();
             let metrics = chrome::Metrics::new(window.scale_factor());
             let font = self.ui_font.as_ref().and_then(|font| font.variant(metrics.text_px()));

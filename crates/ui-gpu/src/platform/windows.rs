@@ -32,6 +32,28 @@ use windows_sys::{
 type SendEvent = Box<dyn Fn(UserEvent) + Send + Sync>;
 const SUBCLASS_ID: usize = 0x4b57494c;
 const RESIZE_TIMER_ID: usize = 0x4b57525a;
+/// First build number of Windows 11.
+pub(crate) const WINDOWS_11: u32 = 22000;
+
+/// Major, minor and build number, unaffected by compatibility shims.
+pub(crate) fn windows_version() -> Option<(u32, u32, u32)> {
+    #[repr(C)]
+    struct Version {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        service: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(version: *mut Version) -> i32;
+    }
+    let size = std::mem::size_of::<Version>() as u32;
+    let mut v = Version { size, major: 0, minor: 0, build: 0, platform: 0, service: [0; 128] };
+    (unsafe { RtlGetVersion(&mut v) } >= 0).then_some((v.major, v.minor, v.build))
+}
 
 pub(crate) struct Native {
     hwnd: HWND,
@@ -40,12 +62,14 @@ pub(crate) struct Native {
     target: *mut Target,
     session: bool,
     subclass: bool,
+    connected: bool,
     tips: super::tooltips_windows::Tips,
 }
 struct State {
     send: SendEvent,
     user_placed: AtomicBool,
     in_size_move: AtomicBool,
+    frame: super::frame_windows::Frame,
 }
 impl Native {
     #[cfg(feature = "gpu")]
@@ -64,15 +88,35 @@ impl Native {
             windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(self.hwnd, RESIZE_TIMER_ID);
         }
     }
-    pub fn register(hwnd: isize, send: impl Fn(UserEvent) + Send + Sync + 'static) -> Self {
+    /// Takes over the title row. Runs before the window is shown, so it never
+    /// appears with a native caption first.
+    pub fn attach(hwnd: isize, send: impl Fn(UserEvent) + Send + Sync + 'static) -> Self {
         let hwnd = hwnd as HWND;
         let state = Arc::new(State {
             send: Box::new(send),
             user_placed: AtomicBool::new(false),
             in_size_move: AtomicBool::new(false),
+            frame: Default::default(),
         });
         let ptr = Arc::as_ptr(&state) as usize;
         let subclass = unsafe { SetWindowSubclass(hwnd, Some(window_proc), SUBCLASS_ID, ptr) != 0 };
+        if subclass {
+            state.frame.attach(hwnd);
+        }
+        Self {
+            hwnd,
+            state,
+            ole: false,
+            target: std::ptr::null_mut(),
+            session: false,
+            subclass,
+            connected: false,
+            tips: Default::default(),
+        }
+    }
+    /// Session notifications, file drops and tooltips, after the first frame.
+    pub fn connect(&mut self) {
+        let (hwnd, state, subclass) = (self.hwnd, &self.state, self.subclass);
         let session = subclass && unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0 };
         let ole = unsafe { OleInitialize(std::ptr::null()) >= 0 };
         let mut target = std::ptr::null_mut();
@@ -99,14 +143,23 @@ impl Native {
             "kwil-native subclass={subclass} session_notifications={session} ole={ole} drop_target={}",
             !target.is_null()
         );
-        Self { hwnd, state, ole, target, session, subclass, tips: Default::default() }
+        (self.session, self.ole, self.target, self.connected) = (session, ole, target, true);
+    }
+    pub fn title_state(&self) -> super::super::titlebar::State {
+        self.state.frame.state(self.hwnd)
+    }
+    pub fn set_title_map(&self, map: super::super::titlebar::Map) {
+        self.state.frame.set_map(map);
     }
     pub fn toolbar_tooltips(
         &mut self,
         tools: &[super::super::menu::Tool],
+        plus: Option<&super::super::menu::Tool>,
         labels: &std::collections::HashMap<&'static str, String>,
     ) {
-        self.tips.update(self.hwnd, tools, labels);
+        if self.connected {
+            self.tips.update(self.hwnd, tools, plus, labels);
+        }
     }
     pub fn user_placed(&self) -> bool {
         self.state.user_placed.load(Ordering::Acquire)
@@ -139,8 +192,22 @@ pub(crate) fn activate_window(owner_hwnd: isize) -> bool {
     }
 }
 
-/// Keep OS-drawn Windows 11 caption buttons, Snap and hit-testing. Unsupported
-/// attributes are ignored by Windows 10; remote mode retains opaque surfaces.
+/// Outer bounds in screen pixels, without activating the window. Monitors with
+/// different scales resize a window that moves between them, so check once.
+pub(crate) fn set_outer_bounds(hwnd: isize, x: i32, y: i32, width: u32, height: u32) {
+    use windows_sys::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
+    let hwnd = hwnd as HWND;
+    let to = RECT { left: x, top: y, right: x + width as i32, bottom: y + height as i32 };
+    super::frame_windows::place(hwnd, to);
+    let mut now = to;
+    unsafe { GetWindowRect(hwnd, &mut now) };
+    if (now.right - now.left, now.bottom - now.top) != (to.right - to.left, to.bottom - to.top) {
+        super::frame_windows::place(hwnd, to);
+    }
+}
+
+/// Colours, corners and shadow of the native frame. Unsupported attributes are
+/// ignored by Windows 10; remote mode retains opaque surfaces.
 pub(crate) fn decorate_window(hwnd: isize, dark: bool, remote: bool, dialog: bool) {
     let dark = i32::from(dark);
     let backdrop = if remote {
@@ -157,7 +224,12 @@ pub(crate) fn decorate_window(hwnd: isize, dark: bool, remote: bool, dialog: boo
         let rgb = super::super::theme_ui::rgb(&theme, role);
         ((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff)
     };
-    let caption = colorref(kwil_core_commands::theme::UiRole::PanelBackground);
+    // The main window shows this colour only in the border line above its title row.
+    let caption = colorref(if dialog {
+        kwil_core_commands::theme::UiRole::PanelBackground
+    } else {
+        kwil_core_commands::theme::UiRole::TabBackground
+    });
     let text = colorref(kwil_core_commands::theme::UiRole::PanelForeground);
     let border = colorref(kwil_core_commands::theme::UiRole::Border);
     unsafe {
@@ -197,6 +269,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE, SC_SIZE, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_SYSCOMMAND,
     };
+    {
+        // SAFETY: Native owns this stable allocation and removes the subclass before drop.
+        let state = unsafe { &*(data as *const State) };
+        let notify = |change| {
+            (state.send)(match change {
+                super::frame_windows::Change::Look => UserEvent::TitleChanged,
+                super::frame_windows::Change::Pressed => UserEvent::TitlePressed,
+            });
+        };
+        if let Some(result) = state.frame.message(hwnd, msg, w, l, &notify) {
+            return result;
+        }
+    }
     if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_TIMER && w == RESIZE_TIMER_ID {
         unsafe {
             windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(hwnd, RESIZE_TIMER_ID);
