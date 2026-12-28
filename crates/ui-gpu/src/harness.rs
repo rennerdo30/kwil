@@ -495,6 +495,9 @@ pub(crate) fn start(proxy: super::HostProxy) {
             (200, Step::Search("open-folder")),
             (600, Step::Search("expand")),
             (500, Step::UsabilityCapture("folder-list.bmp")),
+            (100, Step::Command("view.fileFinder")),
+            (500, Step::UsabilityCapture("folder-list-finder.bmp")),
+            (100, Step::PaletteClose),
             (100, Step::Search("files")),
             (600, Step::Search("next-result")),
             (500, Step::UsabilityCapture("folder-list-search.bmp")),
@@ -514,6 +517,13 @@ pub(crate) fn start(proxy: super::HostProxy) {
             (700, Step::Search("list-hidden")),
             (100, Step::Command("view.toggleFolderList")),
             (700, Step::Search("list-shown")),
+            // Opening the folder again brings a hidden list back.
+            (100, Step::Command("view.toggleFolderList")),
+            (700, Step::Search("list-hidden")),
+            (100, Step::Search("open-folder")),
+            (700, Step::Search("list-shown")),
+            (100, Step::Search("list-gone")),
+            (400, Step::UsabilityCapture("folder-gone.bmp")),
             (100, Step::Command("file.closeFolder")),
             (400, Step::UsabilityCapture("folder-closed.bmp")),
             (100, Step::End),
@@ -3122,6 +3132,10 @@ fn search_step(app: &mut App, state: &str) {
         // The command saves the setting; the list follows the saved value.
         "list-hidden" => assert!(!app.settings.folder.show_list && app.folder_area().is_none()),
         "list-shown" => assert!(app.settings.folder.show_list && app.folder_area().is_some()),
+        "list-gone" => {
+            let missing = project(app).join("missing");
+            app.folder.list.open(missing, &[]).unwrap();
+        }
         "close-search" => app.search_input(SearchInput::Cancel),
         "vertical" => tabs(app, kwil_core_commands::settings::TabLayout::Vertical),
         "horizontal" => tabs(app, kwil_core_commands::settings::TabLayout::Horizontal),

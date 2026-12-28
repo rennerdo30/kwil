@@ -142,13 +142,24 @@ def sample_folder(output):
     (workspace / "README.md").write_bytes(b"# word-tools\n\nCounts words. All words.\n")
     (workspace / "Cargo.toml").write_bytes(b'[package]\nname = "word-tools"\n')
     (workspace / "logs" / "today.log").write_bytes(b"2026-12-28 10:00:00 INFO counted 9 words\n")
+    # What the folder list shows and the searches leave out.
+    (workspace / ".gitignore").write_bytes(b"target/\n.env\n")
+    (workspace / ".env").write_bytes(b"MODE=test\n")
+    (workspace / "target").mkdir()
+    (workspace / "target" / "words.txt").write_bytes(b"words\n")
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(workspace / "logs"), str(workspace / "linked-logs"))
+    else:
+        (workspace / "linked-logs").symlink_to(workspace / "logs", target_is_directory=True)
     return path
 
 
 # name: (environment, fixture, settings, what it captures)
 PROBES = {
     "search": ({"KWIL_SEARCH_PROBE": "1"}, sample_folder, SETTINGS_DEFAULT, "find card, replace, docked folder search, preview, narrow and 100%"),
-    "folder": ({"KWIL_FOLDER_PROBE": "1"}, sample_folder, SETTINGS_DEFAULT, "folder list with search, vertical tabs, 800 px, narrow, 100%"),
+    "folder": ({"KWIL_FOLDER_PROBE": "1"}, sample_folder, SETTINGS_DEFAULT, "folder list with finder, search, vertical tabs, 800 px, narrow, 100%, hidden and shown again"),
     "folder-light": ({"KWIL_FOLDER_PROBE": "1"}, sample_folder, SETTINGS_LIGHT, "the folder probe in the light theme"),
     "search-light": ({"KWIL_SEARCH_PROBE": "1"}, sample_folder, SETTINGS_LIGHT, "the search probe in the light theme"),
     "usability": ({"KWIL_UI_USABILITY_CAPTURE": "1"}, sample_code, SETTINGS_DEFAULT, "menu, zoom, settings, keymap, palette"),
