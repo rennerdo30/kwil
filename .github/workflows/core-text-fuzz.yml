@@ -11,6 +11,9 @@ permissions:
 env:
   CARGO_TARGET_DIR: target
   CARGO_BUILD_JOBS: 4
+  # The prebuilt cargo-fuzz is a musl binary and builds for musl by default,
+  # where the address sanitizer cannot link.
+  FUZZ_TARGET: x86_64-unknown-linux-gnu
 
 jobs:
   core-text:
@@ -28,13 +31,13 @@ jobs:
         with:
           tool: cargo-fuzz
       - name: Fuzz edits
-        run: cargo +nightly fuzz run edits -- -max_total_time=60 -max_len=768
+        run: cargo +nightly fuzz run --target "$FUZZ_TARGET" edits -- -max_total_time=60 -max_len=768
       - name: Fuzz line index
         if: success() || failure()
-        run: cargo +nightly fuzz run line_index -- -max_total_time=60 -max_len=4099
+        run: cargo +nightly fuzz run --target "$FUZZ_TARGET" line_index -- -max_total_time=60 -max_len=4099
       - name: Fuzz encodings
         if: success() || failure()
-        run: cargo +nightly fuzz run encodings -- -max_total_time=60 -max_len=513
+        run: cargo +nightly fuzz run --target "$FUZZ_TARGET" encodings -- -max_total_time=60 -max_len=513
       - uses: actions/upload-artifact@v7
         if: failure()
         with:

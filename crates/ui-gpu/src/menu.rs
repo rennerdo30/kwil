@@ -502,6 +502,19 @@ pub(super) fn toolbar(area: TabArea, titles: &[TabArea], m: &Metrics, available:
     tools
 }
 
+/// The + button after the last tab, described like a toolbar button so it gets
+/// the same tooltip with its shortcut.
+pub(super) fn new_tab_tool(area: TabArea) -> Option<Tool> {
+    (area.width > 0).then(|| Tool {
+        rect: tabs::rect(area),
+        icon: icons::Icon::Plus,
+        command: "file.new",
+        enabled: true,
+        selected: false,
+        label: None,
+    })
+}
+
 /// Markdown mode buttons: room needed for text labels, and one labelled button.
 const LABELLED_TOOLS_DIP: f64 = 260.0;
 const LABELLED_TOOL_DIP: f64 = 84.0;
@@ -689,7 +702,11 @@ pub(super) fn layout_rows(
     dropdown
 }
 
+/// One area per menu. Titles that do not fit are empty instead of cut off, so
+/// they never reach the window buttons beside the row; the keyboard still opens
+/// their menus.
 pub(super) fn title_areas(area: TabArea, m: &Metrics, font: Option<&mut font::UiFont>) -> Vec<TabArea> {
+    let end = area.x + area.width;
     let pad = m.dip(tok::SM);
     let mut x = area.x + m.dip(tok::XS);
     let mut font = font;
@@ -699,8 +716,10 @@ pub(super) fn title_areas(area: TabArea, m: &Metrics, font: Option<&mut font::Ui
             let label = text(menu.title);
             let width =
                 font.as_deref_mut().map_or(label.len() * m.dip(tok::SM), |font| font.small().width(&label)) + 2 * pad;
-            let title = TabArea { x, y: area.y, width, height: area.height };
-            x += width;
+            let fits = x + width <= end;
+            let title = TabArea { x: x.min(end), y: area.y, width: if fits { width } else { 0 }, height: area.height };
+            // After the first title without room, none follows.
+            x = if fits { x + width } else { end };
             title
         })
         .collect()
@@ -741,14 +760,13 @@ pub(super) fn draw_bar(
     theme: &kwil_core_commands::theme::Theme,
     m: &Metrics,
     hover: Hover,
+    (bg, fg): (u32, u32),
 ) {
     use kwil_core_commands::theme::UiRole;
-    let bg = theme_ui::rgb(theme, UiRole::TabBackground);
-    let fg = theme_ui::rgb(theme, UiRole::TabForeground);
     let border = theme_ui::rgb(theme, UiRole::Border);
     let rect = tabs::rect(area);
     Canvas::new(pixels, stride).fill(rect, bg);
-    // Crisp 1px hairline separating the menu bar from the tab strip below.
+    // Crisp 1px hairline separating the menu row from the text below.
     Canvas::new(pixels, stride).fill(
         Rect { x: rect.x, y: (rect.y + rect.h).saturating_sub(m.line), w: rect.w, h: m.line.min(rect.h) },
         chrome::mix(bg, border, 0x80),
@@ -757,7 +775,7 @@ pub(super) fn draw_bar(
     let font = font.small();
     let baseline = font.baseline(area.y, area.height);
     let inset = m.dip(chrome::tok::XS).min(area.height / 4);
-    for (index, (menu, title)) in MENUS.iter().zip(&bar.titles).enumerate() {
+    for (index, (menu, title)) in MENUS.iter().zip(&bar.titles).enumerate().filter(|(_, (_, t))| t.width > 0) {
         let selected = bar.state.menu() == Some(index);
         if selected || hover == Hover::Title(index) {
             let open = matches!(bar.state, State::Open { menu: open, .. } if open == index);
@@ -1646,6 +1664,38 @@ mod tests {
         let unbound = [Binding { keys: "alt+f".into(), command: String::new(), context: None, mode: None }];
         assert!(keys.owns(Preset::VsCode, &unbound, Mode::Insert, chord("alt+f")));
     }
+    #[test]
+    #[cfg(windows)]
+    fn all_menus_fit_a_small_window_and_never_reach_the_window_buttons() {
+        use kwil_core_commands::settings::TabLayout;
+        const SMALL: f64 = 640.0;
+        for scale in [1.0, 1.5, 2.0] {
+            let m = Metrics::new(scale);
+            let caption = chrome::Caption { client: true, lead: m.dip(38.0), button: m.dip(44.0) };
+            let m = Metrics { caption, ..m };
+            let mut font = font::UiFont::load(m.text_px()).expect("Windows chrome face");
+            for kind in [TabLayout::Horizontal, TabLayout::Vertical] {
+                for width in [m.dip(SMALL), m.dip(420.0), m.dip(200.0), 30] {
+                    let lay = chrome::layout((width, m.dip(500.0)), &m, kind);
+                    let titles = title_areas(lay.menu, &m, Some(&mut font));
+                    let tools = toolbar(lay.menu, &titles, &m, &Available::default());
+                    assert_eq!(titles.len(), MENUS.len(), "every menu keeps its index");
+                    let shown = titles.iter().filter(|title| title.width > 0).count();
+                    assert!(titles[..shown].iter().all(|title| title.width > 0), "only the last ones give way");
+                    let end = lay.menu.x + lay.menu.width;
+                    assert!(titles.iter().all(|title| title.x + title.width <= end), "{kind:?} {width} at {scale}");
+                    assert!(tools.iter().all(|tool| tool.rect.x + tool.rect.w <= end), "{kind:?} {width} at {scale}");
+                    if width == m.dip(SMALL) {
+                        assert_eq!(shown, MENUS.len(), "{kind:?} shows all menus at {SMALL} DIP");
+                        if kind == TabLayout::Horizontal {
+                            assert_eq!(tools.len(), 7, "and the whole toolbar beside them");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn svg_command_buttons_fit_without_overlapping_menu_titles_and_keep_disabled_actions() {
         for scale in [1.0, 1.5, 2.0] {

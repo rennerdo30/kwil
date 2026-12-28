@@ -157,19 +157,6 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Filled rectangle with anti-aliased top corners only. Stays inside `r`.
-    pub(crate) fn top_rounded(&mut self, r: Rect, radius: usize, color: u32) {
-        let radius = radius.min(r.w / 2).min(r.h / 2);
-        if radius == 0 {
-            self.fill(r, color);
-            return;
-        }
-        // Rounded cap of twice the radius, then the square remainder over its
-        // lower corners; every pixel written lies inside `r`.
-        self.round_rect(Rect { h: 2 * radius, ..r }, radius, color);
-        self.fill(Rect { y: r.y + radius, h: r.h - radius, ..r }, color);
-    }
-
     /// Hollow rounded outline of `thickness` pixels drawn inside `r`, anti-aliased
     /// on both edges and blended over what is there. Nothing leaves `r`.
     pub(crate) fn ring(&mut self, r: Rect, radius: usize, thickness: usize, color: u32) {

@@ -15,8 +15,9 @@ output directory. Each probe gets the fixture its harness assertions expect.
 Each capture's SHA-256 is printed and written to `captures.txt`, so two runs
 can be compared for pixel-identical output.
 
-Captures are Kwil's own client-area pixels. The native title bar and caption
-buttons are drawn by Windows and cannot be read from a cloaked window.
+Captures are Kwil's own client-area pixels, title row and window buttons
+included. Windows draws only the borders and the shadow, which cannot be read
+from a cloaked window.
 """
 
 import argparse
@@ -98,6 +99,12 @@ fn main() {
 
 FOLDER_PROBE_TEXT = "first\nkwil-native-folder-needle\n"
 
+TAB_FILES = [
+    "README.md", "a-very-long-file-name-that-has-to-be-shortened.toml", "app.log", "build.rs", "config.yaml",
+    "count.rs", "deploy.sh", "index.html", "lib.rs", "main.rs", "notes.txt", "package.json", "query.sql",
+    "release-notes.md", "server.log", "settings.toml", "split.rs", "style.css", "tests.rs",
+]
+
 SETTINGS_DEFAULT ="[files]\nrestore_session = false\n"
 SETTINGS_NO_WRAP = SETTINGS_DEFAULT + "[editor]\nword_wrap = false\n"
 
@@ -112,6 +119,15 @@ def sample_editing(output):
     path = output / "editing.rs"
     path.write_bytes(EDITING_TEXT.encode("utf-8"))
     return path
+
+
+def sample_tabs(output):
+    # The title probe opens these one after another next to the sample.
+    files = output / "workspace" / "files"
+    files.mkdir(parents=True)
+    for name in TAB_FILES:
+        (files / name).write_text(f"{name}\n", encoding="utf-8")
+    return sample_code(output)
 
 
 def sample_wide(output):
@@ -155,6 +171,7 @@ PROBES = {
     "daily": ({"KWIL_DAILY_USE_PROBE": "1"}, sample_wide, SETTINGS_NO_WRAP, "typing, undo/redo, save, zoom"),
     "editing": ({"KWIL_EDITING_PROBE": "1"}, sample_editing, SETTINGS_NO_WRAP, "guides, word highlight, change marks, column selection, wrapped, dark and light"),
     "markdown": ({"KWIL_MARKDOWN_PROBE": "1"}, sample_smoke, SETTINGS_DEFAULT, "markdown split, menu, preview, sections (later gzip/folder/presenter checks fail on CPU)"),
+    "title": ({"KWIL_TITLE_PROBE": "1"}, sample_tabs, SETTINGS_DEFAULT, "title row: 1/4/20 tabs, window buttons, narrow, maximised, vertical, both themes, hit codes"),
     "settings-categories": ({"KWIL_SETTINGS_CATEGORIES_CAPTURE": "1"}, sample_code, SETTINGS_DEFAULT, "every settings category"),
     "renderer": ({"KWIL_RENDERER_PROBE": "1"}, sample_renderer, SETTINGS_NO_WRAP, "typing, scroll, repaint (frame counts)"),
 }

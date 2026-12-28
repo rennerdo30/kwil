@@ -88,37 +88,9 @@ impl About {
 }
 fn platform_version() -> String {
     #[cfg(windows)]
-    {
-        #[repr(C)]
-        struct Version {
-            size: u32,
-            major: u32,
-            minor: u32,
-            build: u32,
-            platform: u32,
-            service: [u16; 128],
-        }
-        #[link(name = "ntdll")]
-        unsafe extern "system" {
-            fn RtlGetVersion(version: *mut Version) -> i32;
-        }
-        let mut v = Version {
-            size: std::mem::size_of::<Version>() as u32,
-            major: 0,
-            minor: 0,
-            build: 0,
-            platform: 0,
-            service: [0; 128],
-        };
-        if unsafe { RtlGetVersion(&mut v) } >= 0 {
-            return format!(
-                "Windows {} ({}.{} build {})",
-                if v.build >= 22000 { "11" } else { "10" },
-                v.major,
-                v.minor,
-                v.build
-            );
-        }
+    if let Some((major, minor, build)) = platform::windows_version() {
+        let name = if build >= platform::WINDOWS_11 { "11" } else { "10" };
+        return format!("Windows {name} ({major}.{minor} build {build})");
     }
     #[cfg(target_os = "linux")]
     {
