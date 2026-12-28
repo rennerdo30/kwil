@@ -61,6 +61,35 @@ pub(super) fn guides(canvas: &mut Canvas, theme: &Theme, text: Rect, cw: usize, 
     }
 }
 
+/// The cells of the other places of a word, found in one walk over the row.
+pub(super) struct HitSpans<'a> {
+    hits: &'a [Range<u64>],
+    color: u32,
+    pub spans: Vec<BgSpan>,
+}
+impl<'a> HitSpans<'a> {
+    pub fn new(theme: &Theme, aid: Aid<'a>) -> Self {
+        let hits = aid.row.map_or(&[][..], |row| &row.occurrences);
+        Self { hits, color: theme_ui::rgb(theme, UiRole::Occurrence), spans: Vec::new() }
+    }
+    pub fn is_done(&self) -> bool {
+        self.hits.is_empty()
+    }
+    /// The next cell of the row: its bytes from the row start and its columns.
+    pub fn cell(&mut self, source: Range<u64>, columns: Range<usize>) {
+        while self.hits.first().is_some_and(|hit| hit.end <= source.start) {
+            self.hits = &self.hits[1..];
+        }
+        if columns.is_empty() || self.hits.first().is_none_or(|hit| hit.start >= source.end) {
+            return;
+        }
+        match self.spans.last_mut() {
+            Some(last) if last.end == columns.start => last.end = columns.end,
+            _ => self.spans.push(BgSpan { start: columns.start, end: columns.end, color: self.color }),
+        }
+    }
+}
+
 /// Changes since the last save over the whole file, beside the scrollbar.
 /// An empty line range is a place where lines were deleted.
 pub(super) fn signal<'a>(
@@ -103,6 +132,7 @@ impl App {
         let options = AidOptions {
             guides: self.settings.editor.indent_guides,
             occurrences: self.settings.editor.highlight_occurrences && !searching,
+            columns: self.columns() as usize,
         };
         let mut aids = std::mem::take(&mut self.aids);
         let changed = if !self.wrap_owns_text() {
@@ -245,6 +275,21 @@ pub(crate) mod tests {
         let numbers = blank.chunks(width).flat_map(|line| &line[..text - 1]);
         assert!(numbers.copied().all(|pixel| pixel == color(UiRole::GutterBackground)), "no number past the end");
         assert_eq!(pixel(0, width - 1), color(UiRole::LineHighlight), "the band covers the whole row");
+    }
+
+    #[test]
+    fn hits_become_spans_in_one_walk_over_the_row() {
+        let theme = &Theme::builtin(kwil_core_commands::theme::Scheme::Dark);
+        let aids = RowAids { occurrences: vec![0..6, 8..9, 40..41], ..Default::default() };
+        let metrics = chrome::Metrics::default();
+        let mut spans = HitSpans::new(theme, Aid { row: Some(&aids), tab: 4, metrics: &metrics });
+        // Two wide characters, a tab of three columns, then plain text.
+        for (source, columns) in [(0..3, 0..2), (3..6, 2..4), (6..7, 4..7), (7..8, 7..8), (8..9, 8..9), (9..10, 9..10)]
+        {
+            spans.cell(source, columns);
+        }
+        let found: Vec<_> = spans.spans.iter().map(|span| span.start..span.end).collect();
+        assert_eq!((found, spans.is_done()), (vec![0..4, 8..9], false), "the hit right of the window is left alone");
     }
 
     #[test]

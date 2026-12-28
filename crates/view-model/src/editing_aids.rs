@@ -11,8 +11,6 @@ const NEAR_LINES: u64 = 64;
 /// Indentation is read from this many bytes at the start of a line.
 const INDENT_BYTES: u64 = 1024;
 const WORD_BYTES: u64 = 256;
-/// Bytes of one unwrapped row that are searched for the selected word.
-const ROW_BYTES: usize = 4096;
 /// Bytes of one wrapped page. Rows with more hide giant unprintable runs.
 const PAGE_BYTES: u64 = 256 << 10;
 const MAX_OCCURRENCES: usize = 4096;
@@ -22,6 +20,8 @@ pub struct AidOptions {
     pub guides: bool,
     /// Off while search highlights its own matches.
     pub occurrences: bool,
+    /// Columns on screen; an unwrapped row can be far longer.
+    pub columns: usize,
 }
 
 /// Guides stand at the columns `0, tab, 2 * tab, …` below `levels * tab`.
@@ -120,7 +120,11 @@ impl EditingAids {
                 let bytes = view.line(row).unwrap_or_default();
                 let mut occurrences = Vec::new();
                 if let Some(word) = &word {
-                    find_word(&snapshot, &bytes[..bytes.len().min(ROW_BYTES)], start, word, &mut occurrences);
+                    let end = crate::grid::visible_end(bytes, options.columns, usize::from(key.tab)).0;
+                    // The last word can begin on screen and end outside.
+                    let reach = (end + word.len()).min(bytes.len());
+                    find_word(&snapshot, &bytes[..reach], start, word, &mut occurrences);
+                    occurrences.truncate(occurrences.partition_point(|hit| hit.start < start + end as u64));
                 }
                 RowAids {
                     guides: guides.get(row).copied().unwrap_or_default(),
@@ -395,7 +399,17 @@ fn find_word(snapshot: &Snapshot, bytes: &[u8], start: u64, word: &[u8], hits: &
         at += next;
         if bytes[at..].starts_with(word) {
             let hit = start + at as u64..start + (at + word.len()) as u64;
-            if text::whole_word(snapshot, &hit).unwrap_or(false) {
+            // Plain neighbours answer at once; only the others need the text.
+            let word_at = |index: Option<usize>| {
+                let byte = index.and_then(|index| bytes.get(index)).filter(|byte| byte.is_ascii())?;
+                Some(text::is_word(char::from(*byte)))
+            };
+            let whole = match (word_at(at.checked_sub(1)), word_at(Some(at + word.len()))) {
+                (Some(true), _) | (_, Some(true)) => false,
+                (Some(false), Some(false)) => true,
+                _ => text::whole_word(snapshot, &hit).unwrap_or(false),
+            };
+            if whole {
                 hits.push(hit);
                 at += word.len();
                 continue;
@@ -411,7 +425,7 @@ mod tests {
     use crate::{Cursor, visual_rows::LayoutGeometry};
     use std::time::Duration;
 
-    const ALL: AidOptions = AidOptions { guides: true, occurrences: true };
+    const ALL: AidOptions = AidOptions { guides: true, occurrences: true, columns: 400 };
 
     fn view(content: &str, rows: usize) -> View {
         let mut view = View::new(None);
@@ -549,10 +563,30 @@ mod tests {
         select(&mut view, 0, 2);
         let mut aids = EditingAids::default();
         aids.update_lines(&view, 1, ALL, 0);
-        assert!(aids.rows[0].occurrences.last().unwrap().end <= ROW_BYTES as u64);
+        assert!(aids.rows[0].occurrences.last().unwrap().start < ALL.columns as u64);
         select(&mut view, 0, 1000);
         aids.update_lines(&view, 1, ALL, 0);
         assert!(aids.rows.iter().all(|row| row.occurrences.is_empty()));
+    }
+
+    #[test]
+    fn a_wide_row_is_searched_only_as_far_as_the_screen() {
+        let mut view = view(&"0,".repeat(20_000), 3);
+        select(&mut view, 0, 1);
+        let mut aids = EditingAids::default();
+        let screen = AidOptions { columns: 101, ..ALL };
+        aids.update_lines(&view, 1, screen, 0);
+        let hits = &aids.rows[0].occurrences;
+        assert_eq!((hits.len(), hits.last()), (51, Some(&(100..101))));
+        assert_eq!(aids.update_lines(&view, 1, AidOptions { columns: 11, ..screen }, 0), [0], "a narrower window");
+        assert_eq!(aids.rows[0].occurrences.len(), 6);
+        // A word that is cut off at the right edge still counts, wide characters too.
+        let mut view = self::view("日本 x 日本", 3);
+        select(&mut view, 0, 6);
+        aids.update_lines(&view, 2, AidOptions { columns: 8, ..ALL }, 0);
+        assert_eq!((aids.rows[0].occurrences.len(), &aids.rows[0].occurrences[0]), (1, &(0..6)));
+        aids.update_lines(&view, 2, AidOptions { columns: 9, ..ALL }, 0);
+        assert_eq!(aids.rows[0].occurrences, [0..6, 9..15]);
     }
 
     #[test]

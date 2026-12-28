@@ -1108,6 +1108,7 @@ pub(crate) mod host_dispatch_tests {
                 selecting: false,
                 aids: Default::default(),
                 box_drag: None,
+                text_drag: Default::default(),
                 edge_scroll_at: None,
                 close_pending: false,
                 save_path: None,
@@ -1139,6 +1140,7 @@ pub(crate) mod host_dispatch_tests {
                 menu_area: None,
                 menu_dirty: false,
                 hover: chrome::Hover::None,
+                tab_drag: None,
                 status_hits: Vec::new(),
                 compare_header: Default::default(),
                 window_title: String::new(),
@@ -1158,6 +1160,26 @@ pub(crate) mod host_dispatch_tests {
     fn named(app: &mut App, key: NamedKey, shift: bool) {
         press(app, Key::Named(key), None, if shift { ModifiersState::SHIFT } else { ModifiersState::empty() });
     }
+    #[test]
+    fn escape_closes_the_panel_first_then_a_shortcut_then_the_extra_cursors() {
+        let (mut app, _rx) = host("one\ntwo\nthree");
+        let several = |app: &mut App| {
+            let cursors = [0, 4, 8].map(kwil_view_model::Cursor::caret).to_vec();
+            app.view.editor_mut().unwrap().set_cursors(cursors, 1).unwrap();
+        };
+        let count = |app: &App| app.view.editor().unwrap().cursors().len();
+        assert!(app.dispatch_search("search.find"));
+        several(&mut app);
+        named(&mut app, NamedKey::Escape, false);
+        assert_eq!((app.search_panel.is_open(), count(&app)), (false, 3), "the panel keeps its Escape");
+        press(&mut app, Key::Character("k".into()), None, ModifiersState::CONTROL);
+        named(&mut app, NamedKey::Escape, false);
+        assert_eq!(count(&app), 3, "a begun shortcut is cancelled first");
+        named(&mut app, NamedKey::Escape, false);
+        assert_eq!(count(&app), 1);
+        assert_eq!(app.view.editor().unwrap().primary_cursor().head, 4, "the main cursor stays");
+    }
+
     fn text(app: &mut App, value: &str) {
         for c in value.chars() {
             let text = c.to_string();

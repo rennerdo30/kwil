@@ -357,6 +357,10 @@ impl KeymapEngine {
             self.cancel_pending();
         }
     }
+    /// A shortcut of several keys has begun and waits for the next one.
+    pub fn is_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
     pub fn cancel_pending(&mut self) {
         self.pending.clear();
         if let Some(vim) = &mut self.vim {

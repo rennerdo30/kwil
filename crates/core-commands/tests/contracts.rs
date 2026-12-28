@@ -254,6 +254,10 @@ fn reviewed_presets_match_windows_shortcuts() {
         ("ctrl+shift+z", "edit.redo"),
         ("ctrl+enter", "edit.insertLineBelow"),
         ("ctrl+shift+enter", "edit.insertLineAbove"),
+        ("ctrl+pageUp", "file.previousTab"),
+        ("ctrl+pageDown", "file.nextTab"),
+        ("ctrl+shift+pageUp", "file.moveTabLeft"),
+        ("ctrl+shift+pageDown", "file.moveTabRight"),
     ];
     let notepad = [
         ("ctrl+shift+s", "file.saveAll"),

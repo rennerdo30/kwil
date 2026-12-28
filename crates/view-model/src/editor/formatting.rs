@@ -199,6 +199,38 @@ impl Editor {
         if replacement.is_empty() && output.is_empty() || input.get(replacement.clone()) == Some(output) {
             return Ok(Damage::default());
         }
-        self.replace_byte_range(replacement.start as u64..replacement.end as u64, output)
+        // Untouched lines stay untouched, for the caret and the change marks.
+        let start = replacement.start;
+        let edits = changed_lines(&input[replacement], output)
+            .into_iter()
+            .map(|(old, new)| Edit::bytes((start + old.start) as u64..(start + old.end) as u64, &output[new]))
+            .collect();
+        self.end_burst();
+        self.apply(edits, None, true)
+    }
+}
+
+/// The parts of two texts that differ, in whole lines. Texts too large to
+/// compare, or different almost everywhere, are one part.
+fn changed_lines(old: &[u8], new: &[u8]) -> Vec<(Range<usize>, Range<usize>)> {
+    use kwil_core_diff::{CancellationToken, Options, compare};
+    /// The start of every line and the end of the text.
+    fn starts(text: &[u8]) -> Vec<usize> {
+        let ends = |at: &usize| text[*at] == b'\n' || text[*at] == b'\r' && text.get(at + 1) != Some(&b'\n');
+        let mut starts: Vec<_> = std::iter::once(0).chain((0..text.len()).filter(ends).map(|at| at + 1)).collect();
+        if starts.last() != Some(&text.len()) {
+            starts.push(text.len());
+        }
+        starts
+    }
+    let (before, after) = (starts(old), starts(new));
+    let left: Vec<&[u8]> = before.windows(2).map(|line| &old[line[0]..line[1]]).collect();
+    let right: Vec<&[u8]> = after.windows(2).map(|line| &new[line[0]..line[1]]).collect();
+    match compare(&left.as_slice(), &right.as_slice(), &Options::default(), &CancellationToken::default()) {
+        Ok(found) if found.hunks.len() <= MAX_CURSORS => {
+            let part = |starts: &[usize], lines: &Range<usize>| starts[lines.start]..starts[lines.end];
+            found.hunks.iter().map(|hunk| (part(&before, &hunk.left), part(&after, &hunk.right))).collect()
+        }
+        _ => vec![(0..old.len(), 0..new.len())],
     }
 }

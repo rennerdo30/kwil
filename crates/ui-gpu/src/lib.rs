@@ -966,6 +966,7 @@ struct App {
     selecting: bool,
     aids: kwil_view_model::editing_aids::EditingAids,
     box_drag: Option<mouse_ui::BoxDrag>,
+    text_drag: mouse_ui::TextDrag,
     edge_scroll_at: Option<std::time::Instant>,
     close_pending: bool,
     save_path: Option<String>,
@@ -1004,6 +1005,7 @@ struct App {
     menu_area: Option<Rect>,
     menu_dirty: bool,
     hover: chrome::Hover,
+    tab_drag: Option<tabs::Drag>,
     /// Clickable status fields as drawn: area, segment index, command.
     status_hits: Vec<(Rect, usize, &'static str)>,
     /// Header above the compare panes; painted only when its content changes.
@@ -1195,6 +1197,7 @@ pub fn run_workspace_with_external_open(
                 selecting: false,
                 aids: Default::default(),
                 box_drag: None,
+                text_drag: Default::default(),
                 edge_scroll_at: None,
                 close_pending: false,
                 save_path: None,
@@ -1229,6 +1232,7 @@ pub fn run_workspace_with_external_open(
                 menu_area: None,
                 menu_dirty: false,
                 hover: chrome::Hover::None,
+                tab_drag: None,
                 status_hits: Vec::new(),
                 compare_header: compare_ui::Header::default(),
                 window_title: String::new(),
@@ -1737,6 +1741,7 @@ impl App {
             self.hover,
             title,
         );
+        frame.drag = self.tab_drag.filter(|drag| drag.drop.is_some());
         let body = self.body_area();
         frame.geometry.body = body;
         frame.geometry.text = kwil_view_model::TabArea {
@@ -1824,6 +1829,9 @@ impl App {
         let pointer = self.pointer;
         if let Some(drag) = self.drag {
             return if drag.vertical { CursorIcon::NsResize } else { CursorIcon::EwResize };
+        }
+        if self.tab_drag.is_some_and(|drag| drag.drop.is_some()) {
+            return CursorIcon::Grabbing;
         }
         if self.context.is_open() {
             return if self.context.interactive_at(pointer) { CursorIcon::Pointer } else { CursorIcon::Default };
@@ -2395,6 +2403,7 @@ impl App {
                     kwil_core_commands::Context::Editor
                 });
                 use kwil_core_commands::vim::VimResult;
+                let chord_begun = keys.is_pending();
                 match keys.feed_with_selection(chord) {
                     VimResult::Pending => return,
                     VimResult::Command(call) => {
@@ -2474,6 +2483,14 @@ impl App {
                     VimResult::Unbound => {
                         let suppressed = keys.suppresses_fallback();
                         let fallback = Self::unbound_key(keys, &ev.logical_key, ev.text, self.mods);
+                        if matches!(ev.logical_key, Key::Named(NamedKey::Escape))
+                            && !suppressed
+                            && !chord_begun
+                            && self.several_cursors()
+                        {
+                            self.edit(input::Action::Command("edit.singleCursor"));
+                            return;
+                        }
                         if self.view.hex_active() {
                             if suppressed {
                                 return;
@@ -2766,13 +2783,11 @@ impl App {
             return;
         }
         let body = self.body_area();
-        let Some(font) = &self.font else {
-            return;
-        };
+        let (cw, ch) = self.grid();
         let row = self.view.top()
-            + (self.pointer.1.saturating_sub(body.y) / font.ch).min(self.view.rows().saturating_sub(1)) as u64;
+            + (self.pointer.1.saturating_sub(body.y) / ch).min(self.view.rows().saturating_sub(1)) as u64;
         let screen_row = row.saturating_sub(self.view.top()) as usize;
-        let column = self.pointer.0.saturating_sub(body.x + self.text_start_px(font.cw)) / font.cw;
+        let column = self.pointer.0.saturating_sub(body.x + self.text_start_px(cw)) / cw;
         let columns = self.columns() as usize;
         let bytes = self.view.line(screen_row).unwrap_or_default();
         let cells = text::cells(bytes, columns, self.settings.editor.tab_size as usize);
@@ -3001,6 +3016,8 @@ impl App {
         let menu_list = self.menu.dropdown.is_some() || self.menu_area.is_some();
         let gpu_active = self.gpu_active();
         let projection_owns_body = !binary_pending && !hex_active && self.logs.owns_body();
+        // Rows, gutter and marks belong to the text and to nothing else.
+        let text_body = !binary_blocks_paint && !projection_owns_body && !hex_active && !self.view.compare.open;
         let projection_source = log_ui::Source::capture(&self.view);
         let wrap_active = self.wrap_owns_text() || self.view.wrap_input_blocked();
         self.wrap_prepare_font();
@@ -3128,9 +3145,7 @@ impl App {
             font.invalidate_rows();
             pixels.fill(bg());
             body_pixels.fill(bg());
-            for row in (0..rows)
-                .filter(|_| !binary_blocks_paint && !projection_owns_body && !hex_active && !self.view.compare.open)
-            {
+            for row in (0..rows).filter(|_| text_body) {
                 if wrap_active {
                     wrapped_paint.row(
                         body_pixels,
@@ -3152,7 +3167,7 @@ impl App {
                     draw_row_polished(body_pixels, bw, font, &self.view, row, self.horizontal, &spans, &row_paint(row));
                 }
             }
-            if !binary_blocks_paint && !projection_owns_body && !hex_active && !self.view.compare.open {
+            if text_body {
                 // Less than one row is left above the horizontal scrollbar.
                 let (y, end) = (rows * ch, bh.saturating_sub(self.ui.bar));
                 let area = Rect { x: 0, y, w: (gutter_cols * font.cw).min(bw), h: end.saturating_sub(y) };
@@ -3185,9 +3200,7 @@ impl App {
             }
             p.rows.sort_unstable();
             p.rows.dedup();
-            for row in p.rows.iter().copied().chain(document_rows()).filter(|&r| {
-                r < rows && !binary_blocks_paint && !projection_owns_body && !hex_active && !self.view.compare.open
-            }) {
+            for row in p.rows.iter().copied().chain(document_rows()).filter(|&r| r < rows && text_body) {
                 if wrap_active {
                     wrapped_paint.row(
                         body_pixels,
@@ -3359,7 +3372,7 @@ impl App {
             }
             if h_active {
                 Canvas::new(body_pixels, bw).fill(Rect { h: line.min(hr.h), ..hr }, edge);
-            } else if !hex_active && !projection_owns_body && !self.view.compare.open {
+            } else if text_body {
                 // Without a scrollbar the gutter runs on over its empty track.
                 let area = Rect { w: (gutter_cols * font.cw).min(bw), ..hr };
                 let aid = aids_ui::Aid { row: None, ..aid(0) };
@@ -3395,7 +3408,7 @@ impl App {
                 Rect { x: vr.x.saturating_sub(self.ui.inset.max(2)), y: 0, w: self.ui.inset.max(2).min(vr.x), h: vr.h };
             if !hex_active {
                 Canvas::new(body_pixels, bw).fill(signal, bg());
-                if !projection_owns_body && !self.view.compare.open {
+                if text_body {
                     let active = |row: &usize| match wrapped_paint.line(*row) {
                         Some(line) => active_cursor_row == Some(line),
                         None => {
@@ -4296,13 +4309,17 @@ fn draw_row_polished(
 
     let columns = w.saturating_sub(text_x + BAR) / cw.max(1);
     let mut bg_spans: Vec<BgSpan> = Vec::new();
-    for hit in rp.aid.row.iter().flat_map(|aids| &aids.occurrences) {
-        let column = |byte: u64| {
-            kwil_view_model::grid::column_of_byte(text, byte as usize, columns, font.tab_size()).min(columns)
-        };
-        let (start, end) = (column(hit.start), column(hit.end));
-        bg_spans.push(BgSpan { start, end, color: theme_ui::rgb(theme, UiRole::Occurrence) });
+    let mut hits = aids_ui::HitSpans::new(theme, rp.aid);
+    if !hits.is_done() {
+        let end = kwil_view_model::grid::visible_end(text, columns, font.tab_size()).0;
+        // One more cluster, for a wide character cut off at the edge.
+        let end = kwil_view_model::grid::boundary(text, (end + 4).min(text.len()));
+        kwil_view_model::grid::visit(&text[..end], font.tab_size(), |_, bytes, column, width| {
+            hits.cell(bytes.start as u64..bytes.end as u64, column.min(columns)..(column + width).min(columns));
+            column + width < columns && !hits.is_done()
+        });
     }
+    bg_spans.append(&mut hits.spans);
     // Paint highlight backgrounds BEFORE text glyphs so glyphs keep full contrast.
     if let (Some(panel), Some(ws)) = (rp.search_panel, rp.workspace) {
         let search_col = crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::SearchMatch), SEARCH_BLEND);
@@ -5416,6 +5433,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             return;
         }
+        if self.tab_drag.is_some() && self.tab_drag_event(&ev) {
+            return;
+        }
         #[cfg(target_os = "macos")]
         if self.title_event(_id, &ev) {
             return;
@@ -5638,7 +5658,7 @@ impl ApplicationHandler<UserEvent> for App {
                 } else if self.selecting && self.box_drag.is_some() {
                     self.box_extend();
                 } else if self.selecting {
-                    self.place_caret(true);
+                    self.text_extend();
                     // A wrapped selection arrives later; until then this is the old one.
                     let selected = !self.wrap_owns_text()
                         && self.view.editor().is_some_and(|editor| !editor.primary_cursor().is_caret());
@@ -5730,6 +5750,9 @@ impl ApplicationHandler<UserEvent> for App {
                     let frame = self.tab_frame();
                     if let Some(action) = frame.geometry.hit(self.pointer.0, self.pointer.1) {
                         self.click_count.clear();
+                        if let kwil_view_model::TabAction::Activate(document) = action {
+                            self.tab_drag = Some(tabs::Drag::new(document, self.pointer));
+                        }
                         let ids = tabs::ids(&self.view);
                         if let Some(action) = chrome::resolve_page(&frame.geometry, action, &ids)
                             && let Err(error) = self.view.tab_action(action, &frame.geometry)
@@ -5764,6 +5787,7 @@ impl ApplicationHandler<UserEvent> for App {
                         && self.pointer.1 - body.y < self.bars().0.length
                     {
                         self.box_drag = None;
+                        self.text_drag = mouse_ui::TextDrag::at(self.pointer);
                         // Ctrl+Alt is AltGr on many keyboards, so it stays an ordinary click.
                         if self.mods.alt_key() && !self.mods.control_key() && !self.view.hex_active() {
                             self.box_press();
@@ -6205,6 +6229,62 @@ impl App {
             }
         }
     }
+    /// Pointer and window events while a tab is pressed; true when the event
+    /// belonged to the drag. A press that never moved stays an ordinary click.
+    fn tab_drag_event(&mut self, ev: &WindowEvent) -> bool {
+        match ev {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.pointer = (position.x.max(0.0) as usize, position.y.max(0.0) as usize);
+                let Some(mut drag) = self.tab_drag else { return false };
+                let frame = self.tab_frame();
+                if drag.follow(self.pointer, &frame, self.ui.xs) {
+                    self.tab_drag = Some(drag);
+                    self.hover = chrome::Hover::None;
+                    self.chrome_dirty = true;
+                    self.request_frame();
+                }
+                self.update_pointer_cursor();
+                drag.drop.is_some()
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
+                let Some(tabs::Drag { document, drop: Some(drop), .. }) = self.tab_drag.take() else { return false };
+                if let Some(from) = tabs::ids(&self.view).iter().position(|id| *id == document) {
+                    let geometry = self.tab_frame().geometry;
+                    let action = kwil_view_model::TabAction::Move(document, tabs::landing(from, drop));
+                    if let Err(error) = self.view.tab_action(action, &geometry) {
+                        self.view.set_notice(error.to_string());
+                    }
+                }
+                self.accessibility_dirty = true;
+                self.chrome_dirty = true;
+                self.update_hover();
+                self.update_pointer_cursor();
+                self.request_frame();
+                true
+            }
+            WindowEvent::MouseInput { state: ElementState::Pressed, .. } => self.cancel_tab_drag(),
+            WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed && event.logical_key == Key::Named(NamedKey::Escape) =>
+            {
+                self.cancel_tab_drag()
+            }
+            WindowEvent::Focused(false) | WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.cancel_tab_drag();
+                false
+            }
+            _ => false,
+        }
+    }
+    /// Leaves every tab where it was; true when a drag was under way.
+    fn cancel_tab_drag(&mut self) -> bool {
+        let dragging = self.tab_drag.take().is_some_and(|drag| drag.drop.is_some());
+        if dragging {
+            self.chrome_dirty = true;
+            self.update_pointer_cursor();
+            self.request_frame();
+        }
+        dragging
+    }
     #[cfg(target_os = "macos")]
     fn sync_caption(&mut self) {
         if let Some(gfx) = &self.gfx {
@@ -6539,6 +6619,54 @@ mod input_ux_tests {
         app.set_caption(chrome::Caption { lead: 78, ..full_screen });
         assert!(app.chrome_dirty && !app.pending.full, "only the title row repaints");
         assert_eq!(app.tab_frame().geometry.slots[0].area.x, before + 78, "tabs make room for the window buttons");
+        document_ui::fixtures::settle_app(app);
+    }
+
+    #[test]
+    fn dragging_a_tab_reorders_on_release_and_a_cancelled_drag_or_click_does_not() {
+        use winit::{dpi::PhysicalPosition, event::DeviceId, window::CursorIcon};
+        let (mut app, _rx) = search_ui::host_dispatch_tests::host("one");
+        app.size = (1200, 800);
+        for _ in 0..2 {
+            app.view.file_command("file.new").unwrap();
+        }
+        // The App repaints everything once for the tabs opened above.
+        app.apply(Damage::default());
+        app.pending = Damage::default();
+        app.chrome_dirty = false;
+        let ids = tabs::ids(&app.view);
+        let slots: Vec<_> = app.tab_frame().geometry.slots.iter().map(|slot| slot.area).collect();
+        let point = |area: kwil_view_model::TabArea, dx: usize| (area.x + dx, area.y + area.height / 2);
+        let moved = |app: &mut App, to: (usize, usize)| {
+            let position = PhysicalPosition::new(to.0 as f64, to.1 as f64);
+            app.tab_drag_event(&WindowEvent::CursorMoved { device_id: DeviceId::dummy(), position })
+        };
+        let button = |state, button| WindowEvent::MouseInput { device_id: DeviceId::dummy(), state, button };
+        let release = button(ElementState::Released, MouseButton::Left);
+        let press = |app: &mut App| {
+            app.pointer = point(slots[0], 12);
+            app.tab_drag = Some(tabs::Drag::new(ids[0], app.pointer));
+        };
+        // Below the threshold the press stays a click.
+        press(&mut app);
+        assert!(!moved(&mut app, point(slots[0], 14)));
+        assert!(!app.tab_drag_event(&release) && app.tab_drag.is_none());
+        assert_eq!(tabs::ids(&app.view), ids);
+        // Another mouse button and losing the window both cancel.
+        for cancel in [button(ElementState::Pressed, MouseButton::Right), WindowEvent::Focused(false)] {
+            press(&mut app);
+            assert!(moved(&mut app, point(slots[2], slots[2].width - 2)));
+            assert_eq!(app.pointer_cursor(), CursorIcon::Grabbing);
+            assert_eq!(app.tab_frame().drag.unwrap().drop, Some(3), "the strip shows the gap after the last tab");
+            app.tab_drag_event(&cancel);
+            assert!(app.tab_drag.is_none() && app.tab_frame().drag.is_none());
+            assert_eq!(tabs::ids(&app.view), ids);
+        }
+        press(&mut app);
+        assert!(moved(&mut app, point(slots[2], slots[2].width - 2)));
+        assert!(app.tab_drag_event(&release), "the drop belongs to the drag");
+        assert_eq!(tabs::ids(&app.view), [ids[1], ids[2], ids[0]]);
+        assert!(app.chrome_dirty && !app.pending.full && app.pending.rows.is_empty(), "the text is not repainted");
         document_ui::fixtures::settle_app(app);
     }
 
