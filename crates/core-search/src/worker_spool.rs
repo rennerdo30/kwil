@@ -462,6 +462,7 @@ pub(crate) fn encode_file_event(row: &FileEvent) -> io::Result<Vec<u8>> {
             output.extend_from_slice(&hit.line_number.to_le_bytes());
             output.extend_from_slice(&hit.line_offset.to_le_bytes());
             output.push(u8::from(hit.line_truncated) | u8::from(hit.ranges_truncated) << 1 | u8::from(hit.utf16) << 2);
+            output.extend_from_slice(&(hit.preview_offset as u64).to_le_bytes());
             output.extend_from_slice(&(hit.line.len() as u32).to_le_bytes());
             output.extend_from_slice(&hit.line);
             output.extend_from_slice(&(hit.match_ranges.len() as u32).to_le_bytes());
@@ -490,6 +491,8 @@ pub(crate) fn decode_file_event(bytes: &[u8]) -> io::Result<FileEvent> {
             let line_number = input.u64()?;
             let line_offset = input.u64()?;
             let flags = input.take(1)?[0];
+            let preview_offset =
+                usize::try_from(input.u64()?).map_err(|_| invalid("file result offset exceeds platform"))?;
             let preview_len = input.u32()? as usize;
             if preview_len > 4096 {
                 return Err(invalid("file result preview exceeds cap"));
@@ -514,6 +517,7 @@ pub(crate) fn decode_file_event(bytes: &[u8]) -> io::Result<FileEvent> {
                 line_number,
                 line_offset,
                 line,
+                preview_offset,
                 line_truncated: flags & 1 != 0,
                 match_ranges,
                 ranges_truncated: flags & 2 != 0,
@@ -578,6 +582,7 @@ mod tests {
             line_number: 9,
             line_offset: 200,
             line: b"preview".to_vec(),
+            preview_offset: 72,
             line_truncated: true,
             ranges_truncated: true,
             match_ranges: std::iter::once(80..84).collect(),
@@ -587,7 +592,7 @@ mod tests {
             panic!("hit record")
         };
         assert_eq!(decoded.path.as_os_str(), path.as_os_str());
-        assert_eq!((decoded.line_number, decoded.line_offset), (9, 200));
+        assert_eq!((decoded.line_number, decoded.line_offset, decoded.preview_offset), (9, 200, 72));
         assert_eq!(decoded.match_ranges.len(), 1);
         assert_eq!(decoded.match_ranges[0], 80..84);
         assert!(decoded.ranges_truncated && decoded.line_truncated && decoded.utf16);

@@ -58,6 +58,9 @@ pub struct FileHit {
     /// Preview without CR, LF or CRLF terminators, truncated to the byte cap.
     /// UTF-16 BOM files are decoded to UTF-8 here; other files retain raw bytes.
     pub line: Vec<u8>,
+    /// Where the preview starts, in the units of `match_ranges`. Above zero
+    /// when the first match lies beyond the byte cap.
+    pub preview_offset: usize,
     pub line_truncated: bool,
     /// Original-file byte ranges relative to line_offset, including CR in CRLF
     /// and hits beyond the preview. LF separates records and cannot be matched.
@@ -73,6 +76,7 @@ impl FileHit {
     pub fn preview_ranges(&self, limit: usize) -> Vec<Range<usize>> {
         let text = String::from_utf8_lossy(&self.line);
         let byte = |offset: usize| {
+            let offset = offset.saturating_sub(self.preview_offset);
             let mut units = 0;
             let at = if self.utf16 {
                 text.char_indices()
@@ -273,6 +277,7 @@ impl FileSink<'_> {
         let preview = bytes.strip_suffix(b"\n").unwrap_or(bytes);
         let preview = preview.strip_suffix(b"\r").unwrap_or(preview);
         let mut ranges = Vec::new();
+        let mut first = None;
         let mut ranges_truncated = false;
         let text = if utf16 { std::str::from_utf8(bytes).map_err(invalid)? } else { "" };
         let mut offsets = Utf16Offsets { text, decoded: 0, original: 0 };
@@ -284,19 +289,29 @@ impl FileSink<'_> {
                 }
                 let range =
                     if utf16 { offsets.at(m.start(), false)..offsets.at(m.end(), true) } else { m.start()..m.end() };
+                first.get_or_insert((m.start(), m.end(), range.start));
                 ranges.push(range);
                 true
             })
             .map_err(invalid)?;
-        if ranges.is_empty() {
-            return Ok(true);
-        }
+        let Some((start, end, original)) = first else { return Ok(true) };
+        let limit = self.options.max_line_bytes;
+        let from = preview_start(preview, start..end, limit);
+        let line = &preview[from..preview.len().min(from + limit)];
+        // The bytes between the preview's start and the match, as in the file.
+        let before = if utf16 {
+            let whole = text[from..].char_indices().take_while(|(at, c)| from + at + c.len_utf8() <= start);
+            whole.map(|(_, c)| 2 * c.len_utf16()).sum()
+        } else {
+            start - from
+        };
         let hit = FileHit {
             path: self.path.to_owned(),
             line_number,
             line_offset,
-            line: preview[..preview.len().min(self.options.max_line_bytes)].to_vec(),
-            line_truncated: preview.len() > self.options.max_line_bytes,
+            line: line.to_vec(),
+            preview_offset: if from == 0 { 0 } else { original - before },
+            line_truncated: preview.len() > limit,
             match_ranges: ranges,
             ranges_truncated,
             utf16,
@@ -308,6 +323,21 @@ impl FileSink<'_> {
             Ok(false)
         }
     }
+}
+
+/// Where a preview of `limit` bytes starts, so that it shows the first match
+/// with some text before it. Zero as long as the match fits without moving.
+fn preview_start(line: &[u8], first: Range<usize>, limit: usize) -> usize {
+    let lead = limit / 4;
+    if first.end <= limit || first.start <= lead {
+        return 0;
+    }
+    let start = (first.start - lead).min(line.len().saturating_sub(limit));
+    // Not inside a UTF-8 character; other encodings are cut anywhere.
+    (start.saturating_sub(3)..=start)
+        .rev()
+        .find(|at| line.get(*at).is_none_or(|byte| byte & 0xc0 != 0x80))
+        .unwrap_or(start)
 }
 
 // Walk each decoded line once while translating ordered match boundaries back

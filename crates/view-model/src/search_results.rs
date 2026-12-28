@@ -24,6 +24,8 @@ pub struct ResultLine {
     first_match: Range<u64>,
     text: Vec<u8>,
     ranges: Vec<Range<usize>>,
+    /// The line has text before the preview.
+    cut: bool,
 }
 
 impl ResultLine {
@@ -33,6 +35,7 @@ impl ResultLine {
             number: hit.line_number,
             first_match: hit.line_offset + first.start as u64..hit.line_offset + first.end as u64,
             ranges: hit.preview_ranges(MAX_RANGES),
+            cut: hit.preview_offset != 0,
             text: hit.line,
         }
     }
@@ -54,6 +57,8 @@ impl ResultLine {
             {
                 start += 1;
             }
+        }
+        if self.cut || before > columns * 2 / 3 {
             pieces.push(("…".into(), false));
             left = left.saturating_sub(1);
         }
@@ -202,10 +207,11 @@ impl ResultTree {
             ResultRow::File(file) => (file, 0),
             ResultRow::Line { file, line } => (file, line + 1),
         };
-        let top: usize = self.files[..file].iter().map(ResultFile::rows).sum();
-        top + if self.files[file].collapsed { 0 } else { line }
+        let top: usize = self.files.iter().take(file).map(ResultFile::rows).sum();
+        top + if self.files.get(file).is_none_or(|file| file.collapsed) { 0 } else { line }
     }
-    pub(crate) fn select(&mut self, row: ResultRow) {
+    /// False for a row the list does not have (any more).
+    pub(crate) fn select(&mut self, row: ResultRow) -> bool {
         let exists = match row {
             ResultRow::File(file) => file < self.files.len(),
             ResultRow::Line { file, line } => self.files.get(file).is_some_and(|file| line < file.lines.len()),
@@ -214,6 +220,7 @@ impl ResultTree {
             self.touched = true;
             self.selected = Some(row);
         }
+        exists
     }
     /// Move the selection by `delta` visible rows; the first move picks a line.
     pub(crate) fn step(&mut self, delta: isize) {
@@ -230,14 +237,17 @@ impl ResultTree {
         }
     }
     pub(crate) fn toggle(&mut self, file: usize) {
-        let collapsed = self.files[file].collapsed;
-        self.fold(file, !collapsed);
+        if let Some(collapsed) = self.files.get(file).map(|file| file.collapsed) {
+            self.fold(file, !collapsed);
+        }
     }
     /// Left and Right in the list: fold the selected file, or step out to its
     /// header when a line is selected.
     pub(crate) fn fold_selected(&mut self, collapsed: bool) {
         match self.selected {
-            Some(ResultRow::Line { file, .. }) if collapsed => self.select(ResultRow::File(file)),
+            Some(ResultRow::Line { file, .. }) if collapsed => {
+                self.select(ResultRow::File(file));
+            }
             Some(ResultRow::File(file)) => self.fold(file, collapsed),
             _ => {}
         }
@@ -323,6 +333,7 @@ mod tests {
             line_number,
             line_offset: line_number * 10,
             line: b"a needle".to_vec(),
+            preview_offset: 0,
             line_truncated: false,
             match_ranges: std::iter::once(2..8).collect(),
             ranges_truncated: false,
@@ -425,5 +436,12 @@ mod tests {
         assert_eq!(shown[1], piece(&"é".repeat(10), false), "text is cut at a character boundary");
         assert_eq!(shown[2], piece("needle", true));
         assert_eq!(show("needle", 0..6, 3), [piece("nee", true)], "never longer than the row");
+        // A preview from the middle of a long line says so.
+        let mut event = hit("a", 1);
+        let FileEvent::Hit(hit) = &mut event else { unreachable!() };
+        (hit.preview_offset, hit.match_ranges) = (900, std::iter::once(902..908).collect());
+        let list = tree(vec![event]);
+        assert_eq!(list.files[0].lines[0].pieces(40), [piece("…", false), piece("a ", false), piece("needle", true)]);
+        assert_eq!(list.target(line(0, 0)).unwrap().1, 912..918, "the target is still the place in the file");
     }
 }

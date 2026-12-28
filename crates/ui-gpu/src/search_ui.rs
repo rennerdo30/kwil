@@ -2073,6 +2073,21 @@ pub(crate) mod host_dispatch_tests {
     }
 
     #[test]
+    fn status_bar_names_the_same_position_as_the_open_card() {
+        let (mut app, rx) = host("needle one\nneedle two\n");
+        app.view.editor_mut().unwrap().set_cursors(vec![kwil_view_model::Cursor::caret(0)], 0).unwrap();
+        app.start_search();
+        app.dispatch_search("search.find");
+        text(&mut app, "needle");
+        finish(&mut app, &rx);
+        for label in ["1 of 2", "2 of 2"] {
+            app.search_input(SearchInput::Next);
+            finish(&mut app, &rx);
+            assert_eq!((app.search_panel.counter(&app.view).label().as_str(), app.view.notice()), (label, label));
+        }
+    }
+
+    #[test]
     fn clicking_outside_find_keeps_it_open_and_unfocuses_it() {
         let (mut app, _rx) = host("alpha beta");
         app.dispatch_search("search.find");

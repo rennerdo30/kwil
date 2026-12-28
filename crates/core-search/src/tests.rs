@@ -382,6 +382,42 @@ fn files_gitignore_globs_previews_ranges_and_mapped_adapter() {
 }
 
 #[test]
+fn a_match_beyond_the_preview_cap_moves_the_preview_to_it() {
+    let tree = TempTree::new();
+    let text = format!("{}needle and after\n", "é".repeat(700));
+    tree.write("a.txt", text.as_bytes());
+    let mut wide = vec![0xff, 0xfe];
+    wide.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    tree.write("wide.txt", &wide);
+    tree.write("near.txt", format!("{}needle{}", "x".repeat(500), "y".repeat(600)).as_bytes());
+    let (_, events) = files(FileSearch::new(tree.0.clone(), "needle".into()));
+    assert_eq!(events.len(), 3);
+    for event in events {
+        let FileEvent::Hit(hit) = event else { panic!("unexpected error") };
+        let name = hit.path.file_name().unwrap().to_str().unwrap();
+        let shown = std::str::from_utf8(&hit.line).expect("cut between characters");
+        assert_eq!(&shown[hit.preview_ranges(1)[0].clone()], "needle", "{name}");
+        assert!(hit.line_truncated && shown.len() <= 512, "{name}");
+        // The ranges still address the file, whatever the preview shows.
+        let (start, moved) = if name == "near.txt" { (500, false) } else { (1400, true) };
+        assert_eq!((hit.match_ranges[0].start, hit.preview_offset > 0), (start, moved), "{name}");
+    }
+}
+
+#[test]
+fn a_selection_touching_a_long_line_skips_nothing() {
+    let text = format!("ax\n{}\nax", "a".repeat(100));
+    let pattern = Pattern::regex("a.*x", Options::default(), 64).unwrap();
+    let skipped = |range| {
+        let result = search(text.as_bytes(), &pattern, range, SearchMode::Count, &token(), |_| {}, |_| {});
+        result.unwrap().skipped_long_lines
+    };
+    assert!(!skipped(0..3), "ends where the long line starts");
+    assert!(!skipped(103..106), "starts where the long line ends");
+    assert!(skipped(0..4) && skipped(102..106) && skipped(50..60));
+}
+
+#[test]
 fn files_cancellation_backpressure_and_disconnect() {
     let tree = TempTree::new();
     tree.write("a.txt", &b"needle\n".repeat(500));

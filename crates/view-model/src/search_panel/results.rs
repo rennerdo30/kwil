@@ -55,14 +55,15 @@ impl SearchPanel {
             SearchInput::Right if self.list_focus => tree.fold_selected(false),
             SearchInput::Next | SearchInput::NextResult => open = tree.step_line(true),
             SearchInput::Previous | SearchInput::PreviousResult => open = tree.step_line(false),
-            SearchInput::Result(row) => {
+            // A click can arrive for a row that a newer list no longer has.
+            SearchInput::Result(row) if tree.select(row) => {
                 self.list_focus = true;
-                tree.select(row);
                 match row {
                     ResultRow::File(file) => tree.toggle(file),
                     ResultRow::Line { .. } => open = Some(row),
                 }
             }
+            SearchInput::Result(_) => {}
             SearchInput::OpenResult => {
                 match tree.selected() {
                     Some(ResultRow::File(file)) => tree.toggle(file),
