@@ -18,6 +18,7 @@ kwil-core-text = { path = "../core-text" }
 kwil-core-commands = { path = "../core-commands" }
 kwil-core-format = { path = "../core-format" }
 kwil-core-workspace = { path = "../core-workspace" }
+memchr = "2.8.3"
 unicode-width = "0.2.2"
 unicode-segmentation = "1.13.3"
 

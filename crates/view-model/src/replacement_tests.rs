@@ -226,7 +226,7 @@ fn worker_admission_real_refusals_keep_messages_and_do_not_queue() {
     let (mut workspace, receiver) = channel_workspace(1);
     let id = workspace.active_id();
     assert!(workspace.files.worker.as_ref().unwrap().try_submit(DocumentRequest::SessionTimer).is_ok());
-    let busy = "Document/recovery worker is busy; retry replacement";
+    let busy = "The file is busy right now. Try again in a moment.";
     workspace.files.quit = true;
     assert_eq!(workspace.format_command(false, None).unwrap_err().to_string(), busy);
     workspace.files.quit = false;
@@ -236,7 +236,7 @@ fn worker_admission_real_refusals_keep_messages_and_do_not_queue() {
     workspace.files.journal_failed.insert(id, "fixture failure".into());
     assert_eq!(
         workspace.submit_search_replacement(insert_recipe(&workspace)).unwrap_err().to_string(),
-        "Replacement requires an admitted recovery observer"
+        "This file can't be changed now because its recovery copy isn't ready. Try again in a moment."
     );
     workspace.file_command("file.setLineEnding").unwrap();
     workspace.file_prompt_mut().unwrap().text = "2".into();
@@ -250,7 +250,7 @@ fn worker_admission_real_refusals_keep_messages_and_do_not_queue() {
     workspace.hex.disposing = true; // prevents observer installation
     assert_eq!(
         workspace.format_command(false, None).unwrap_err().to_string(),
-        "Replacement requires an admitted recovery observer"
+        "This file can't be changed now because its recovery copy isn't ready. Try again in a moment."
     );
     workspace.hex.disposing = false;
     workspace.install_journal_observers();

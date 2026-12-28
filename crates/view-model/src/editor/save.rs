@@ -408,6 +408,7 @@ impl Editor {
                 primary: self.primary,
                 revision: self.document.revision,
                 box_column: self.box_column,
+                fresh_pairs: Vec::new(),
             };
             if sealed && !saved.normalized && saved.trim_deletions.is_none() {
                 return Err(io::Error::other("trim completion lacks deletion spool"));
@@ -435,7 +436,13 @@ impl Editor {
                 Recipe::Trim(saved.trim_deletions.as_ref().unwrap().clone())
             };
             let transition = Transition { before: source, after: saved.snapshot.clone(), recipe };
-            let after = State { cursors: copy_cursors(&cursors)?, primary, revision, box_column: None };
+            let after = State {
+                cursors: copy_cursors(&cursors)?,
+                primary,
+                revision,
+                box_column: None,
+                fresh_pairs: Vec::new(),
+            };
             let rows = if saved.normalized {
                 0..transition.before.line_count().max(saved.snapshot.line_count())
             } else {

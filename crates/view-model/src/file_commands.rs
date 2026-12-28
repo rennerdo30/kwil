@@ -464,6 +464,91 @@ mod tests {
         workspace.execute("edit.insert", &args, 1).unwrap();
     }
 
+    fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_folder(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_sorted_file_with_unreadable_bytes_saves_and_survives_a_crash() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "kwil-sort-recovery-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let start = |state: std::path::PathBuf| {
+            let (tx, rx) = mpsc::channel();
+            let mut workspace = Workspace::new(View::new(None)).unwrap();
+            workspace.set_session_restore(true);
+            workspace
+                .start_document_worker_at(Some(state), move |result| {
+                    let _ = tx.send(result);
+                })
+                .unwrap();
+            drive(&mut workspace, &rx, Workspace::recovery_ready);
+            (workspace, rx)
+        };
+        // Far from both ends, where the encoding is not looked for. The second
+        // file is Shift_JIS with a character its encoder writes differently.
+        let line =
+            |n: u32, extra: &[u8]| [format!("line {n:05}").as_bytes(), if n == 9000 { extra } else { b"" }].concat();
+        let text = |lines: &mut dyn Iterator<Item = u32>, extra: &[u8]| {
+            lines.map(|n| line(n, extra)).collect::<Vec<_>>().join(&b"\r\n"[..])
+        };
+        for (name, extra) in [("utf8.txt", &b" caf\x92"[..]), ("japanese.txt", b" \x93\xfa\x87\x9a\xfd")] {
+            let path = root.join(name);
+            let (before, after) = (text(&mut (0..18_000).rev(), extra), text(&mut (0..18_000), extra));
+            std::fs::write(&path, &before).unwrap();
+            let (mut workspace, rx) = start(root.join(format!("state-{name}")));
+            let id = workspace.open_path(path.clone()).unwrap();
+            drive(&mut workspace, &rx, |w| w.editor().is_some() && !w.document_busy(id));
+            if name == "japanese.txt" {
+                workspace.file_command("file.setEncoding").unwrap();
+                choose(&mut workspace, "1");
+                let label = ENCODINGS.iter().position(|label| label.eq_ignore_ascii_case("shift_jis")).unwrap() + 1;
+                choose(&mut workspace, &label.to_string());
+                drive(&mut workspace, &rx, |w| !w.document_busy(id));
+            } else {
+                let document = workspace.editor().unwrap().document();
+                assert_eq!(document.encoding, crate::DocumentEncoding::Utf8, "found without the bad byte");
+            }
+            assert!(workspace.start_text_command("edit.sortLinesAscending").unwrap(), "large enough for the worker");
+            drive(&mut workspace, &rx, |w| !w.search_replacement_pending() && !w.document_busy(id));
+            assert_eq!(workspace.notice(), "Lines sorted");
+            drive(&mut workspace, &rx, |w| !w.recovery_pending(id));
+
+            // What is on disk now is all a crash would leave.
+            let crashed = root.join(format!("crashed-{name}"));
+            copy_folder(&root.join(format!("state-{name}")), &crashed);
+            let (mut restarted, restarted_rx) = start(crashed);
+            restarted.activate(id);
+            drive(&mut restarted, &restarted_rx, |w| w.editor().is_some() && !w.document_busy(id));
+            let copy = root.join(format!("recovered-{name}"));
+            restarted.save_document(id, Some(copy.clone())).unwrap();
+            drive(&mut restarted, &restarted_rx, |w| !w.file_saves_pending());
+            assert!(std::fs::read(&copy).unwrap() == after, "{name}: recovery replays the sort byte for byte");
+
+            workspace.save_document(id, None).unwrap();
+            drive(&mut workspace, &rx, |w| !w.file_saves_pending());
+            assert!(std::fs::read(&path).unwrap() == after, "{name}: {}", workspace.notice());
+            for (workspace, rx) in [(workspace, rx), (restarted, restarted_rx)] {
+                drop(workspace);
+                while !matches!(rx.recv_timeout(Duration::from_secs(15)).unwrap(), DocumentResult::Stopped(Ok(()))) {}
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn change_marks_follow_save_reload_format_and_session_restore_in_every_line_ending() {
         static NEXT: AtomicU64 = AtomicU64::new(0);

@@ -12,6 +12,8 @@ const LONE_APOSTROPHE: &[&str] = &[
     "txt",
     "text",
     "plaintext",
+    "generic",
+    "diff",
     "log",
     "md",
     "markdown",
@@ -35,11 +37,15 @@ const LONE_APOSTROPHE: &[&str] = &[
     "bas",
 ];
 
-/// Both characters of a pair that closed itself and still holds a cursor.
+/// Both characters of a pair that closed itself and still holds a cursor. The
+/// list of them is sorted by the closing one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct FreshPair {
     open: u64,
     close: u64,
+    closing: u8,
+    /// Typed at the main cursor, so Vim's repeat needs its closing character.
+    main: bool,
 }
 
 fn closing(open: u8) -> Option<u8> {
@@ -71,8 +77,8 @@ impl Editor {
         }
         kwil_core_text::with_checked_read_batch(|| {
             let snapshot = self.document.snapshot();
-            if self.at_fresh_close(&snapshot, byte)? {
-                return self.step_over(byte, at);
+            if let Some(gaps) = self.up_to_fresh_close(&snapshot, byte)? {
+                return self.step_over(byte, &gaps, at);
             }
             if let Some(close) = self.pair(byte) {
                 if self.cursors.iter().all(|cursor| !cursor.is_caret()) {
@@ -90,7 +96,8 @@ impl Editor {
     fn pair(&self, open: u8) -> Option<u8> {
         closing(open).filter(|_| {
             let extension = self.document.path().and_then(|path| path.extension()).and_then(|name| name.to_str());
-            let kind = self.language.as_deref().or(extension).unwrap_or_default().to_ascii_lowercase();
+            let kind = self.typing_language.or(self.language.as_deref()).or(extension).unwrap_or_default();
+            let kind = kind.to_ascii_lowercase();
             open != b'\'' || !LONE_APOSTROPHE.contains(&kind.as_str())
         })
     }
@@ -127,8 +134,15 @@ impl Editor {
         let continuing = self.continues_burst(at);
         let edits = self.cursors.iter().map(|c| Edit::bytes(c.head..c.head, &[open, close])).collect();
         let damage = self.apply(edits, Some(at), true)?;
+        // The carets are behind both characters now.
+        self.fresh_pairs.extend(self.cursors.iter().enumerate().map(|(index, cursor)| FreshPair {
+            open: cursor.head - 2,
+            close: cursor.head - 1,
+            closing: close,
+            main: index == self.primary,
+        }));
+        self.fresh_pairs.sort_by_key(|pair| pair.close);
         self.place_carets(&vec![1; self.cursors.len()]);
-        self.fresh_pairs.extend(self.cursors.iter().map(|c| FreshPair { open: c.head - 1, close: c.head }));
         self.note_typed(&[open], Some(at), continuing);
         Ok(damage)
     }
@@ -160,39 +174,78 @@ impl Editor {
         Ok(damage)
     }
 
-    fn at_fresh_close(&self, s: &Snapshot, byte: u8) -> io::Result<bool> {
-        if self.fresh_pairs.is_empty() {
-            return Ok(false);
-        }
-        let mut closes: Vec<u64> = self.fresh_pairs.iter().map(|pair| pair.close).collect();
-        closes.sort_unstable();
-        for cursor in &self.cursors {
-            if !cursor.is_caret()
-                || closes.binary_search(&cursor.head).is_err()
-                || text::byte(s, cursor.head)? != Some(byte)
-            {
-                return Ok(false);
-            }
-        }
-        Ok(true)
+    /// The innermost pair around `at` that closed itself.
+    fn fresh_pair_around(&self, at: u64) -> Option<&FreshPair> {
+        let index = self.fresh_pairs.partition_point(|pair| pair.close < at);
+        self.fresh_pairs.get(index).filter(|pair| pair.open < at)
     }
 
-    fn step_over(&mut self, close: u8, at: Duration) -> io::Result<Damage> {
+    /// The text to remove when `byte` is typed and every cursor meets a closing
+    /// character Kwil added. It stands right behind the cursor or, after Enter
+    /// between fresh braces, behind nothing but blanks on a later line.
+    fn up_to_fresh_close(&self, s: &Snapshot, byte: u8) -> io::Result<Option<Vec<Range<u64>>>> {
+        let mut gaps = Vec::with_capacity(self.cursors.len());
+        for cursor in &self.cursors {
+            let at = cursor.head;
+            let Some(pair) = self.fresh_pair_around(at).filter(|pair| cursor.is_caret() && pair.closing == byte) else {
+                return Ok(None);
+            };
+            if pair.close == at {
+                gaps.push(at..at);
+                continue;
+            }
+            if pair.close - at > text::WINDOW {
+                return Ok(None);
+            }
+            let blank = text::read(s, at..pair.close, text::WINDOW)?;
+            if !blank.iter().all(u8::is_ascii_whitespace) || !blank.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
+                return Ok(None);
+            }
+            // On an empty line the closing character keeps its own line and indent.
+            let line = text::line(s, text::row(s, at)?)?.start;
+            let own = at - line <= text::WINDOW
+                && text::read(s, line..at, text::WINDOW)?.iter().all(|byte| matches!(byte, b' ' | b'\t'));
+            gaps.push(if own { line..text::line(s, text::row(s, pair.close)?)?.start } else { at..pair.close });
+        }
+        Ok(Some(gaps))
+    }
+
+    fn step_over(&mut self, close: u8, gaps: &[Range<u64>], at: Duration) -> io::Result<Damage> {
         let continuing = self.continues_burst(at);
-        let old = self.cursor_rows()?;
-        for cursor in &mut self.cursors {
-            *cursor = Cursor::caret(cursor.head + 1);
+        let mut removed = 0;
+        let mut behind = Vec::with_capacity(gaps.len());
+        for (cursor, gap) in self.cursors.iter().zip(gaps) {
+            removed += gap.end - gap.start;
+            let close = self.fresh_pair_around(cursor.head).map_or(cursor.head, |pair| pair.close);
+            behind.push(close + 1 - removed);
         }
-        self.box_column = None;
-        self.normalize();
-        if continuing {
-            // Typing on after the pair stays one undo step with it.
-            self.burst = Some((at, self.cursors.clone()));
+        let edits: Vec<_> = gaps.iter().filter(|gap| !gap.is_empty()).cloned().map(Edit::delete).collect();
+        // These closing characters are typed now.
+        let done: Vec<u64> = self.cursors.iter().filter_map(|c| Some(self.fresh_pair_around(c.head)?.close)).collect();
+        self.fresh_pairs.retain(|pair| done.binary_search(&pair.close).is_err());
+        let place = |editor: &mut Self| {
+            editor.cursors = behind.iter().map(|at| Cursor::caret(*at)).collect();
+        };
+        let damage = if edits.is_empty() {
+            let old = self.cursor_rows()?;
+            place(self);
+            self.box_column = None;
+            self.normalize();
+            if continuing {
+                // Typing on after the pair stays one undo step with it.
+                self.burst = Some((at, self.cursors.clone()));
+            } else {
+                self.end_burst();
+            }
+            self.finish_damage(old, None)?
         } else {
-            self.end_burst();
-        }
+            self.apply_and_place(edits, |editor| {
+                place(editor);
+                Ok(())
+            })?
+        };
         self.note_typed(&[close], Some(at), continuing);
-        self.finish_damage(old, None)
+        Ok(damage)
     }
 
     pub(super) fn continues_burst(&self, at: Duration) -> bool {
@@ -201,19 +254,14 @@ impl Editor {
         })
     }
 
-    /// Backspace between the two characters of an empty pair takes both.
-    pub(super) fn empty_pair_at(&self, s: &Snapshot, at: u64) -> io::Result<bool> {
-        if !self.settings.editor.auto_close_brackets || at == 0 || at >= s.len() {
-            return Ok(false);
-        }
-        let open = text::byte(s, at - 1)?;
-        Ok(open.and_then(|open| self.pair(open)).is_some_and(|close| text::byte(s, at).is_ok_and(|b| b == Some(close))))
+    /// Backspace takes both characters of a pair, if Kwil added the closing one.
+    pub(super) fn empty_pair_at(&self, at: u64) -> bool {
+        self.fresh_pair_around(at).is_some_and(|pair| pair.close == at && pair.open + 1 == at)
     }
 
     /// Whether Enter at `at` opens a block between braces just typed.
-    pub(super) fn fresh_braces_at(&self, s: &Snapshot, at: u64) -> io::Result<bool> {
-        Ok(self.fresh_pairs.iter().any(|pair| pair.close == at && pair.open + 1 == at)
-            && text::byte(s, at - 1)? == Some(b'{'))
+    pub(super) fn fresh_braces_at(&self, at: u64) -> bool {
+        self.empty_pair_at(at) && self.fresh_pair_around(at).is_some_and(|pair| pair.closing == b'}')
     }
 
     /// Move each caret back by the bytes inserted after its place.
@@ -236,6 +284,7 @@ impl Editor {
         {
             entry.after.cursors.clone_from(&self.cursors);
             entry.after.primary = self.primary;
+            entry.after.fresh_pairs.clone_from(&self.fresh_pairs);
         }
         if let Some((_, cursors)) = &mut self.burst {
             cursors.clone_from(&self.cursors);
@@ -254,7 +303,7 @@ impl Editor {
         self.fresh_pairs.retain_mut(|pair| {
             let moved = follow(plan, &shifts, pair.open).zip(follow(plan, &shifts, pair.close));
             moved.is_some_and(|(open, close)| {
-                *pair = FreshPair { open, close };
+                (pair.open, pair.close) = (open, close);
                 true
             })
         });
@@ -263,24 +312,28 @@ impl Editor {
     /// A pair no cursor is in any more is ordinary text.
     pub(super) fn forget_left_pairs(&mut self) {
         let cursors = &self.cursors;
+        let mut left = Vec::new();
         self.fresh_pairs.retain(|pair| {
             let inside = cursors.partition_point(|cursor| cursor.head <= pair.open);
-            cursors.get(inside).is_some_and(|cursor| cursor.head <= pair.close)
+            let stays = cursors.get(inside).is_some_and(|cursor| cursor.head <= pair.close);
+            if !stays && pair.main {
+                left.push(pair.closing);
+            }
+            stays
         });
+        self.repeat_closes(&left);
     }
 
     /// What Vim repeats includes the closing characters nobody typed.
-    pub(super) fn closes_after_caret(&self) -> Vec<u8> {
-        let snapshot = self.document.snapshot();
-        let mut at = self.primary_cursor().head;
-        let mut closes = Vec::new();
-        while self.fresh_pairs.iter().any(|pair| pair.close == at)
-            && let Ok(Some(byte)) = text::byte(&snapshot, at)
-        {
-            closes.push(byte);
-            at += 1;
+    fn repeat_closes(&mut self, closes: &[u8]) {
+        if self.mode == Mode::Insert && !self.inserted.is_empty() {
+            self.inserted.extend_from_slice(closes);
         }
-        closes
+    }
+    pub(super) fn repeat_open_pairs(&mut self) {
+        let closes: Vec<u8> = self.fresh_pairs.iter().filter(|pair| pair.main).map(|pair| pair.closing).collect();
+        self.repeat_closes(&closes);
+        self.fresh_pairs.clear();
     }
 }
 
@@ -389,11 +442,121 @@ mod tests {
         editor.settings.editor.auto_close_brackets = false;
         keys(&mut editor, "(", 1);
         assert_eq!(shown(&editor), "(|");
-        carets(&mut editor, &[0]);
-        editor.insert_text("()", Duration::from_secs(9)).unwrap();
-        carets(&mut editor, &[1]);
+    }
+
+    #[test]
+    fn backspace_takes_only_a_closing_character_that_was_added() {
+        for (content, at, left) in [
+            ("\"abc\"\"def\"", 5, "\"abc|\"def\""),
+            ("'it''s'", 4, "'it|'s'"),
+            ("\"\\\"\"", 3, "\"\\|\""),
+            ("()", 1, "|)"),
+        ] {
+            let mut editor = editor(Some("a.js"), content);
+            carets(&mut editor, &[at]);
+            editor.delete(true, false).unwrap();
+            assert_eq!(shown(&editor), left);
+        }
+    }
+
+    #[test]
+    fn a_closing_brace_after_enter_meets_the_added_one() {
+        // Key presses, as terminals without paste events send them.
+        let press = |editor: &mut Editor, text: &str| {
+            for (index, key) in text.chars().enumerate() {
+                if key == '\n' {
+                    editor.newline().unwrap();
+                } else {
+                    let at = Duration::from_secs(1) + Duration::from_millis(index as u64);
+                    editor.type_text(&key.to_string(), at).unwrap();
+                }
+            }
+        };
+        for ending in [crate::DocumentLineEnding::Lf, crate::DocumentLineEnding::CrLf, crate::DocumentLineEnding::Cr] {
+            let br = std::str::from_utf8(ending.bytes()).unwrap();
+            for (keys, result) in [
+                ("if (a) {\nb;\n}\n", "if (a) {\n    b;\n}\n|"),
+                ("{ b; }", "{ b; }|"),
+                ("{\nb; }", "{\n    b; }|"),
+                ("{\n}", "{\n}|"),
+                (
+                    "{\n\"a\": {\n\"b\": [\n1\n]\n}\n}\n",
+                    "{\n    \"a\": {\n        \"b\": [\n        1\n        ]\n    }\n}\n|",
+                ),
+            ] {
+                let mut editor = editor(Some("a.js"), "");
+                editor.document.line_ending = ending;
+                press(&mut editor, keys);
+                assert_eq!(shown(&editor), result.replace('\n', br), "{keys:?}");
+            }
+        }
+        let mut two = editor(Some("a.js"), "x \ny ");
+        carets(&mut two, &[2, 5]);
+        press(&mut two, "{\nb;\n}");
+        assert_eq!(shown(&two), "x {\n    b;\n}|\ny {\n    b;\n}|");
+        two.undo().unwrap();
+        assert_eq!(shown(&two), "x {\n    b;\n    |\n}\ny {\n    b;\n    |\n}", "one step back");
+        // Text in between, or a brace that was there before, is not met.
+        let mut other = editor(Some("a.js"), "{\n\n}");
+        carets(&mut other, &[2]);
+        press(&mut other, "}");
+        assert_eq!(shown(&other), "{\n}|\n}");
+    }
+
+    #[test]
+    fn undo_and_redo_inside_a_pair_keep_it_fresh() {
+        let mut editor = editor(Some("a.js"), "");
+        keys(&mut editor, "f(", 1);
+        keys(&mut editor, "ab", 9);
+        editor.undo().unwrap();
+        assert_eq!(shown(&editor), "f(|)");
+        keys(&mut editor, "x)", 20);
+        assert_eq!(shown(&editor), "f(x)|");
+        editor.undo().unwrap();
+        editor.undo().unwrap();
+        assert_eq!(shown(&editor), "|");
+        assert!(editor.fresh_pairs.is_empty());
+        editor.redo().unwrap();
+        assert_eq!(shown(&editor), "f(|)");
         editor.delete(true, false).unwrap();
-        assert_eq!(shown(&editor), "|)(");
+        assert_eq!(shown(&editor), "f|", "the pair is still known after redo");
+    }
+
+    #[test]
+    fn the_apostrophe_follows_the_chosen_language() {
+        for (name, language, result) in [
+            (None, Some("javascript"), "'|'"),
+            (Some("notes.txt"), Some("python"), "'|'"),
+            (Some("a.js"), Some("rust"), "'|"),
+            (Some("a.js"), Some("plaintext"), "'|"),
+            (Some("a.vb"), None, "'|"),
+        ] {
+            let mut editor = editor(name, "");
+            editor.set_typing_language(language);
+            keys(&mut editor, "'", 1);
+            assert_eq!(shown(&editor), result, "{name:?} {language:?}");
+        }
+    }
+
+    #[test]
+    fn vim_repeats_a_pair_the_cursor_left() {
+        for (first, motion, second, repeated) in [
+            ("f(x", "motion.lineEnd", ";", "f(x);"),
+            ("f(ab", "motion.left", "", "f(ab)"),
+            ("f(x)", "motion.left", "", "f(x)"),
+        ] {
+            let mut editor = editor(Some("a.js"), "");
+            editor.execute("mode.insert", &CommandArgs::default(), 1).unwrap();
+            keys(&mut editor, first, 1);
+            editor.execute(motion, &CommandArgs::default(), 1).unwrap();
+            keys(&mut editor, second, 9);
+            editor.execute("mode.normal", &CommandArgs::default(), 1).unwrap();
+            let end = editor.document.buffer.len();
+            editor.insert_text("", Duration::ZERO).unwrap();
+            carets(&mut editor, &[end]);
+            editor.execute("edit.repeat", &CommandArgs::default(), 1).unwrap();
+            assert_eq!(shown(&editor), format!("{repeated}{repeated}|"), "{first}");
+        }
     }
 
     #[test]
@@ -496,7 +659,7 @@ mod tests {
     }
 
     #[test]
-    fn thousands_of_cursors_stay_quick_and_tracked() {
+    fn thousands_of_cursors_keep_their_pairs() {
         let mut editor = editor(Some("a.js"), &"\n".repeat(MAX_CURSORS));
         carets(&mut editor, &(0..MAX_CURSORS as u64).collect::<Vec<_>>());
         keys(&mut editor, "(1)", 1);

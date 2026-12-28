@@ -668,7 +668,7 @@ impl Workspace {
                 if file {
                     "File worker is busy; retry after opening or saving completes"
                 } else {
-                    "Document/recovery worker is busy; retry replacement"
+                    "The file is busy right now. Try again in a moment."
                 },
             ));
         }
@@ -687,7 +687,7 @@ impl Workspace {
             return Err(io::Error::other(if file {
                 "File worker is busy; retry after opening or saving completes"
             } else {
-                "Replacement requires an admitted recovery observer"
+                "This file can't be changed now because its recovery copy isn't ready. Try again in a moment."
             }));
         }
         if let Some(editor) = view.editor() {

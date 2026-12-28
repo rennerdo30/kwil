@@ -578,6 +578,9 @@ fn run_workspace_with_terminal_init(
                                 keys.cancel_pending();
                                 view.set_notice("Wrapped movement cancelled".into());
                             }
+                            if let Some(host) = &highlighting {
+                                host.share_language(view);
+                            }
                             let intent = if wrap_cancelled {
                                 KeyResult::Changed(true)
                             } else if themes.is_open() {
@@ -3356,6 +3359,21 @@ mod tests {
         sender.send(Ok(())).unwrap();
         retry_pending_shutdown(Duration::from_millis(100)).unwrap();
         ensure_shutdown_idle().unwrap();
+    }
+
+    #[test]
+    fn a_paste_that_arrives_as_key_presses_adds_no_closing_characters() {
+        let mut view = View::new(None);
+        view.set_rows(8);
+        let mut keys = KeymapEngine::new(Preset::VsCode, &[]).unwrap();
+        // Windows terminals send no paste events.
+        for character in "if (a[0]) {\nb = \"c\";\n}\nend".chars() {
+            let code = if character == '\n' { KeyCode::Enter } else { KeyCode::Char(character) };
+            key(&mut view, KeyEvent::new(code, KeyModifiers::NONE), Duration::ZERO, &mut keys, Preset::VsCode);
+        }
+        let mut bytes = Vec::new();
+        view.editor().unwrap().document().snapshot().write_to(&mut bytes).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), "if (a[0]) {\n    b = \"c\";\n}\nend");
     }
 
     #[test]

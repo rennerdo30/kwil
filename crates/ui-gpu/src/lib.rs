@@ -2594,6 +2594,9 @@ impl App {
             return;
         }
         let typed = matches!(action, input::Action::Text(_));
+        if typed && let Some(host) = &self.highlighting {
+            host.share_language(&mut self.view);
+        }
         let (id, text) = match action {
             input::Action::Command(id) => (id, None),
             input::Action::Text(text) => ("edit.insert", Some(text)),

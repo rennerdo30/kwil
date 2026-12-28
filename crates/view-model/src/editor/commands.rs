@@ -154,8 +154,7 @@ impl Editor {
     }
     fn finish_insert(&mut self) {
         if !self.inserted.is_empty() {
-            let closes = self.closes_after_caret();
-            self.inserted.extend(closes);
+            self.repeat_open_pairs();
             self.repeat = Some(if let Some(prefix) = self.insert_prefix.take() {
                 Repeat::Vim(prefix, std::mem::take(&mut self.inserted))
             } else {

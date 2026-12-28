@@ -417,6 +417,7 @@ struct State {
     primary: usize,
     revision: u64,
     box_column: Option<u64>,
+    fresh_pairs: Vec<FreshPair>,
 }
 struct HistoryEntry {
     before: State,
@@ -512,6 +513,8 @@ pub struct Editor {
     inserted: Vec<u8>,
     join_insert: bool,
     language: Option<String>,
+    /// The language shown in the status bar, for typed quotes.
+    typing_language: Option<&'static str>,
     comment_override: Option<String>,
     saving: bool,
     box_column: Option<u64>,
@@ -546,6 +549,7 @@ impl Editor {
             inserted: Vec::new(),
             join_insert: false,
             language: None,
+            typing_language: None,
             comment_override: None,
             saving: false,
             box_column: None,
@@ -764,6 +768,11 @@ impl Editor {
     pub fn set_language(&mut self, language: Option<String>) {
         self.language = language;
     }
+    /// The chosen or detected language of the document. `None` leaves the
+    /// decision to the file name.
+    pub fn set_typing_language(&mut self, language: Option<&'static str>) {
+        self.typing_language = language;
+    }
     /// core-syntax detection can supply a token without a dependency cycle.
     pub fn set_line_comment_token(&mut self, token: Option<String>) {
         self.comment_override = token;
@@ -783,6 +792,7 @@ impl Editor {
             primary: self.primary,
             revision: self.document.revision,
             box_column: self.box_column,
+            fresh_pairs: self.fresh_pairs.clone(),
         }
     }
     fn restore(&mut self, state: State) {
@@ -791,7 +801,7 @@ impl Editor {
         self.primary = state.primary;
         self.document.revision = state.revision;
         self.box_column = state.box_column;
-        self.fresh_pairs.clear();
+        self.fresh_pairs = state.fresh_pairs;
     }
     fn end_burst(&mut self) {
         self.burst = None;
@@ -804,7 +814,12 @@ impl Editor {
             || primary >= cursors.len()
             || cursors.iter().any(|c| c.anchor > self.document.buffer.len() || c.head > self.document.buffer.len())
         {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid cursor set (maximum 4096)"));
+            let message = if cursors.len() > MAX_CURSORS {
+                "There can be at most 4,096 cursors at once."
+            } else {
+                "The cursor would be outside the text."
+            };
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
         }
         let old = self.cursor_rows()?;
         self.end_burst();
@@ -864,7 +879,7 @@ impl Editor {
                 && edit.range.start < last.range.end
             {
                 if last.insert.len() != 0 || edit.insert.len() != 0 {
-                    return Err(io::Error::other("overlapping replacements"));
+                    return Err(io::Error::other("These changes overlap each other. Nothing was changed."));
                 }
                 last.range.end = last.range.end.max(edit.range.end);
             } else {
@@ -1175,7 +1190,7 @@ impl Editor {
             let mut bytes = self.document.line_ending.bytes().to_vec();
             bytes.extend(self.indentation(&s, text::row(&s, c.selection().start)?)?);
             let mut after = 0;
-            if c.is_caret() && self.fresh_braces_at(&s, c.head)? {
+            if c.is_caret() && self.fresh_braces_at(c.head) {
                 let closing = bytes.clone();
                 if self.settings.editor.auto_indent {
                     bytes.extend(self.indent_unit());
@@ -1256,7 +1271,7 @@ impl Editor {
             .map(|c| {
                 let range = if !c.is_caret() {
                     c.selection()
-                } else if backwards && !word && self.empty_pair_at(&s, c.head)? {
+                } else if backwards && !word && self.empty_pair_at(c.head) {
                     c.head - 1..c.head + 1
                 } else if backwards {
                     (if word { text::word_backward(&s, c.head)? } else { text::previous(&s, c.head)? })..c.head
@@ -1306,6 +1321,7 @@ impl Editor {
                 cursor.desired_column = None;
             }
             self.box_column = None;
+            self.fresh_pairs.clear();
             self.normalize();
             // The journal does not say which lines this step replaced.
             self.saved_lines = SavedLines::unknown();

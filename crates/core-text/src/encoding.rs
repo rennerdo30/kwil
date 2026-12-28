@@ -154,6 +154,17 @@ impl Encoding {
         })
     }
 
+    /// Whether a file in this encoding can hold `character`.
+    pub fn can_encode(self, character: char) -> bool {
+        if self == Self::UTF8 || self.fixed_width() > 1 {
+            return true;
+        }
+        let (mut text, mut scratch) = ([0; 4], [0; 32]);
+        let text = character.encode_utf8(&mut text);
+        let (result, read, _) = self.encoder().encode_from_utf8_without_replacement(text, &mut scratch, true);
+        matches!(result, encoding_rs::EncoderResult::InputEmpty) && read == text.len()
+    }
+
     pub(crate) fn decoder(self) -> Decoder {
         Decoder::new(self)
     }
