@@ -2963,6 +2963,8 @@ impl App {
         let menu_list = self.menu.dropdown.is_some() || self.menu_area.is_some();
         let gpu_active = self.gpu_active();
         let projection_owns_body = !binary_pending && !hex_active && self.logs.owns_body();
+        // Rows, gutter and marks belong to the text and to nothing else.
+        let text_body = !binary_blocks_paint && !projection_owns_body && !hex_active && !self.view.compare.open;
         let projection_source = log_ui::Source::capture(&self.view);
         let wrap_active = self.wrap_owns_text() || self.view.wrap_input_blocked();
         self.wrap_prepare_font();
@@ -3090,9 +3092,7 @@ impl App {
             font.invalidate_rows();
             pixels.fill(bg());
             body_pixels.fill(bg());
-            for row in (0..rows)
-                .filter(|_| !binary_blocks_paint && !projection_owns_body && !hex_active && !self.view.compare.open)
-            {
+            for row in (0..rows).filter(|_| text_body) {
                 if wrap_active {
                     wrapped_paint.row(
                         body_pixels,
@@ -3114,7 +3114,7 @@ impl App {
                     draw_row_polished(body_pixels, bw, font, &self.view, row, self.horizontal, &spans, &row_paint(row));
                 }
             }
-            if !binary_blocks_paint && !projection_owns_body && !hex_active && !self.view.compare.open {
+            if text_body {
                 // Less than one row is left above the horizontal scrollbar.
                 let (y, end) = (rows * ch, bh.saturating_sub(self.ui.bar));
                 let area = Rect { x: 0, y, w: (gutter_cols * font.cw).min(bw), h: end.saturating_sub(y) };
@@ -3147,9 +3147,7 @@ impl App {
             }
             p.rows.sort_unstable();
             p.rows.dedup();
-            for row in p.rows.iter().copied().chain(document_rows()).filter(|&r| {
-                r < rows && !binary_blocks_paint && !projection_owns_body && !hex_active && !self.view.compare.open
-            }) {
+            for row in p.rows.iter().copied().chain(document_rows()).filter(|&r| r < rows && text_body) {
                 if wrap_active {
                     wrapped_paint.row(
                         body_pixels,
@@ -3321,7 +3319,7 @@ impl App {
             }
             if h_active {
                 Canvas::new(body_pixels, bw).fill(Rect { h: line.min(hr.h), ..hr }, edge);
-            } else if !hex_active && !projection_owns_body && !self.view.compare.open {
+            } else if text_body {
                 // Without a scrollbar the gutter runs on over its empty track.
                 let area = Rect { w: (gutter_cols * font.cw).min(bw), ..hr };
                 let aid = aids_ui::Aid { row: None, ..aid(0) };
@@ -3357,7 +3355,7 @@ impl App {
                 Rect { x: vr.x.saturating_sub(self.ui.inset.max(2)), y: 0, w: self.ui.inset.max(2).min(vr.x), h: vr.h };
             if !hex_active {
                 Canvas::new(body_pixels, bw).fill(signal, bg());
-                if !projection_owns_body && !self.view.compare.open {
+                if text_body {
                     let active = |row: &usize| match wrapped_paint.line(*row) {
                         Some(line) => active_cursor_row == Some(line),
                         None => {
@@ -4258,13 +4256,17 @@ fn draw_row_polished(
 
     let columns = w.saturating_sub(text_x + BAR) / cw.max(1);
     let mut bg_spans: Vec<BgSpan> = Vec::new();
-    for hit in rp.aid.row.iter().flat_map(|aids| &aids.occurrences) {
-        let column = |byte: u64| {
-            kwil_view_model::grid::column_of_byte(text, byte as usize, columns, font.tab_size()).min(columns)
-        };
-        let (start, end) = (column(hit.start), column(hit.end));
-        bg_spans.push(BgSpan { start, end, color: theme_ui::rgb(theme, UiRole::Occurrence) });
+    let mut hits = aids_ui::HitSpans::new(theme, rp.aid);
+    if !hits.is_done() {
+        let end = kwil_view_model::grid::visible_end(text, columns, font.tab_size()).0;
+        // One more cluster, for a wide character cut off at the edge.
+        let end = kwil_view_model::grid::boundary(text, (end + 4).min(text.len()));
+        kwil_view_model::grid::visit(&text[..end], font.tab_size(), |_, bytes, column, width| {
+            hits.cell(bytes.start as u64..bytes.end as u64, column.min(columns)..(column + width).min(columns));
+            column + width < columns && !hits.is_done()
+        });
     }
+    bg_spans.append(&mut hits.spans);
     // Paint highlight backgrounds BEFORE text glyphs so glyphs keep full contrast.
     if let (Some(panel), Some(ws)) = (rp.search_panel, rp.workspace) {
         let search_col = crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::SearchMatch), SEARCH_BLEND);
