@@ -57,6 +57,32 @@ pub(super) fn landing(from: usize, drop: usize) -> usize {
     if drop > from { drop - 1 } else { drop }
 }
 
+/// Puts the dragged tab into its marked gap. Behind the previous-page arrow a
+/// wide tab may find no room and would start the page it came from again, so it
+/// moves on until it left the tabs it was shown with. Pages follow the active
+/// tab; when another one took over during the drag, the gap alone counts.
+pub(super) fn drop_tab(
+    view: &mut Workspace,
+    document: SessionDocumentId,
+    drop: usize,
+    mut shown: impl FnMut(&Workspace) -> TabGeometry,
+) -> std::io::Result<()> {
+    let Some(from) = ids(view).iter().position(|id| *id == document) else { return Ok(()) };
+    let before = shown(view);
+    let neighbour = before.slots.iter().map(|slot| slot.document).find(|id| *id != document);
+    let mut to = landing(from, drop);
+    view.tab_action(kwil_view_model::TabAction::Move(document, to), &before)?;
+    while drop < before.first
+        && view.active_id() == document
+        && to > 0
+        && neighbour.is_some_and(|id| shown(view).slots.iter().any(|slot| slot.document == id))
+    {
+        to -= 1;
+        view.tab_action(kwil_view_model::TabAction::Move(document, to), &before)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Frame {
     pub geometry: TabGeometry,
@@ -581,6 +607,42 @@ mod tests {
                 workspace.tab_action(kwil_view_model::TabAction::Move(ids[10], 10), &geometry).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_wide_tab_dropped_on_the_previous_arrow_leaves_its_page() {
+        let mut workspace = Workspace::new(View::new(None)).unwrap();
+        for _ in 0..19 {
+            workspace.file_command("file.new").unwrap();
+        }
+        let ids = ids(&workspace);
+        let m = Metrics::new(1.0);
+        let lay = chrome::layout((600, 320), &m, TabLayout::Horizontal);
+        let wide = ids[10];
+        let shown = |view: &Workspace| {
+            let order = super::ids(view);
+            let labels: Vec<usize> = order.iter().map(|id| if *id == wide { m.tab_max } else { 1 }).collect();
+            let active = order.iter().position(|id| *id == view.active_id());
+            chrome::tab_geometry(&lay, &m, TabLayout::Horizontal, &order, active, &labels, 18)
+        };
+        workspace.activate(wide);
+        let before = shown(&workspace);
+        let stayed: Vec<_> = before.slots.iter().map(|slot| slot.document).filter(|id| *id != wide).collect();
+        assert!(before.first > 1 && !stayed.is_empty(), "a middle page shows the wide tab with others");
+        drop_tab(&mut workspace, wide, before.first - 1, shown).unwrap();
+        let after = shown(&workspace);
+        assert!(after.slots.iter().any(|slot| slot.document == wide), "the moved tab stays visible");
+        assert!(after.slots.iter().all(|slot| slot.document != stayed[0]), "it is on another page than before");
+        let place = |view: &Workspace| super::ids(view).iter().position(|id| *id == wide).unwrap();
+        assert!((before.first - 2..before.first).contains(&place(&workspace)), "and no further than the page before");
+        assert_eq!(super::ids(&workspace).len(), ids.len());
+
+        // Ctrl+Tab during the drag: the pages show another tab, so only the gap counts.
+        workspace.tab_action(kwil_view_model::TabAction::Move(wide, 10), &before).unwrap();
+        workspace.activate(stayed[0]);
+        let before = shown(&workspace);
+        drop_tab(&mut workspace, wide, before.first - 1, shown).unwrap();
+        assert_eq!(place(&workspace), before.first - 1);
     }
 
     #[test]
