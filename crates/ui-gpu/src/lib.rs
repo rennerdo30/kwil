@@ -705,6 +705,31 @@ mod input_dispatch_tests {
     }
 
     #[test]
+    fn matching_bracket_search_passes_empty_lines_in_both_directions() {
+        let mut view = View::new(None);
+        view.set_rows(8);
+        let text = "\nfn f() {\n\n    g();\n\n}\n";
+        let damage = view.editor_mut().unwrap().insert_text(text, std::time::Duration::ZERO).unwrap();
+        view.refresh_after_edit(damage);
+        let mut pair = |offset: usize| {
+            let caret = vec![kwil_view_model::Cursor::caret(offset as u64)];
+            let damage = view.editor_mut().unwrap().set_cursors(caret, 0).unwrap();
+            view.refresh_after_cursor(damage);
+            find_matching_bracket(&view, view.editor().unwrap(), 4)
+        };
+        let close = text.find('}').unwrap();
+        assert_eq!(pair(close), Some([(5, 0), (1, 7)]));
+        assert_eq!(pair(close + 1), Some([(5, 0), (1, 7)]));
+        assert_eq!(pair(text.find('{').unwrap()), Some([(1, 7), (5, 0)]));
+        // An unmatched bracket walks past the empty first line and ends there.
+        let damage = view.editor_mut().unwrap().set_cursors(vec![kwil_view_model::Cursor::caret(0)], 0).unwrap();
+        view.refresh_after_cursor(damage);
+        let damage = view.editor_mut().unwrap().insert_text("\n)", std::time::Duration::ZERO).unwrap();
+        view.refresh_after_edit(damage);
+        assert_eq!(find_matching_bracket(&view, view.editor().unwrap(), 4), None);
+    }
+
+    #[test]
     fn highlight_renders_behind_glyphs_keeping_crisp_foreground_contrast() {
         let Some(mut font) = Font::load(14.0) else { return };
         let mut view = View::new(None);
@@ -3948,9 +3973,9 @@ fn find_matching_bracket(view: &View, editor: &kwil_view_model::Editor, tab_size
     } else {
         'outer: for r in (0..=rel_row).rev() {
             let Some(bytes) = view.line(r) else { break };
-            let to = if r == rel_row { start_byte } else { bytes.len().saturating_sub(1) };
-            for i in (0..=to.min(bytes.len().saturating_sub(1))).rev() {
-                let b = bytes[i];
+            // An empty line has no last byte: count bytes, not an inclusive index.
+            let count = if r == rel_row { start_byte + 1 } else { bytes.len() };
+            for (i, &b) in bytes.iter().enumerate().take(count).rev() {
                 scanned += 1;
                 if scanned > MAX_SCAN_BYTES {
                     break 'outer;
