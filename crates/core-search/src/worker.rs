@@ -73,8 +73,26 @@ impl Default for Page {
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Navigation {
-    Next { from: u64, include_current: bool },
-    Previous { from: u64, include_current: bool },
+    Next {
+        from: u64,
+        include_current: bool,
+    },
+    Previous {
+        from: u64,
+        include_current: bool,
+    },
+    /// Report the match that covers exactly these bytes, if there is one.
+    /// Never wraps: a selection that is not a match has no position.
+    At {
+        start: u64,
+        end: u64,
+    },
+    /// The match that covers exactly these bytes, or else the first one at or
+    /// after `end`. Wraps.
+    Selected {
+        start: u64,
+        end: u64,
+    },
 }
 pub enum ReplaceTarget {
     All,
@@ -324,6 +342,9 @@ pub struct DocumentMatches {
     pub count: u64,
     pub scanned: u64,
     pub navigation: Option<Match>,
+    /// Zero-based index of `navigation` among all `count` matches. The scan
+    /// counts matches in order anyway, so no list of matches is kept for it.
+    pub position: Option<u64>,
     pub signal: [u64; SIGNAL_BINS],
     pub replacement: Option<ReplaceRecipe>,
     pub warning: Option<String>,
@@ -1621,12 +1642,23 @@ fn run_document(
                     match direction {
                         Navigation::Next { from, include_current } => {
                             if navigation.is_none() && (hit.offset > from || include_current && hit.offset == from) {
-                                navigation = Some(hit);
+                                navigation = Some((hit, count));
                             }
                         }
                         Navigation::Previous { from, include_current } => {
                             if hit.offset < from || include_current && hit.offset == from {
-                                navigation = Some(hit);
+                                navigation = Some((hit, count));
+                            }
+                        }
+                        Navigation::At { start, end } => {
+                            if hit.offset == start && hit.offset + hit.len == end {
+                                navigation = Some((hit, count));
+                            }
+                        }
+                        Navigation::Selected { start, end } => {
+                            let exact = hit.offset == start && hit.offset + hit.len == end;
+                            if navigation.is_none() && (exact || hit.offset >= end) {
+                                navigation = Some((hit, count));
                             }
                         }
                     }
@@ -1688,9 +1720,9 @@ fn run_document(
         return scan_error.or(plan_error).map_or(Ok(()), Err);
     }
     let navigation = navigation.or(match request.navigation {
-        Some(Navigation::Next { .. }) => first,
-        Some(Navigation::Previous { .. }) => last,
-        None => None,
+        Some(Navigation::Next { .. } | Navigation::Selected { .. }) => first.map(|hit| (hit, 0)),
+        Some(Navigation::Previous { .. }) => last.map(|hit| (hit, count - 1)),
+        Some(Navigation::At { .. }) | None => None,
     });
     let replacement = if warning.is_some() {
         if let Some(slot) = spool {
@@ -1735,7 +1767,8 @@ fn run_document(
             hits,
             count,
             scanned,
-            navigation,
+            navigation: navigation.map(|(hit, _)| hit),
+            position: navigation.map(|(_, index)| index),
             signal,
             replacement,
             warning,
@@ -1866,6 +1899,54 @@ mod tests {
         assert!(error.retry(Duration::ZERO).is_err());
         fn error_transport<T: std::error::Error + Send + Sync>() {}
         error_transport::<ShutdownError>();
+    }
+    #[test]
+    fn navigation_reports_its_index_among_all_matches() {
+        // Many blocks and shards, far more matches than one page.
+        let mut buffer = kwil_core_text::Buffer::empty();
+        buffer.insert(0, "x\n".repeat(5000).as_bytes()).unwrap();
+        let find = |ranges: Vec<Range<u64>>, navigation| {
+            let request = DocumentSearch {
+                snapshot: buffer.snapshot(),
+                query: Query::literal("x".into()),
+                ranges,
+                page: Page::default(),
+                navigation: Some(navigation),
+                replacement: None,
+            };
+            let key = SearchKey { document_id: 1, revision: 0, generation: 1 };
+            let found = std::cell::RefCell::new(None);
+            let emit = |update| {
+                if let SearchUpdate::Document(result) = update {
+                    assert!(result.hits.len() <= PAGE_HITS);
+                    *found.borrow_mut() =
+                        Some((result.navigation.map(|hit| hit.offset), result.position, result.count));
+                }
+                true
+            };
+            let mut spools = SpoolOwner::new(1 << 20).unwrap();
+            run_document(key, &request, &Arc::new(AtomicBool::new(false)), &emit, &mut spools).unwrap();
+            found.into_inner().unwrap()
+        };
+        let next = |from| Navigation::Next { from, include_current: false };
+        let previous = |from| Navigation::Previous { from, include_current: false };
+        let whole = || std::iter::once(0..10_000).collect::<Vec<_>>();
+        assert_eq!(find(whole(), next(4001)), (Some(4002), Some(2001), 5000));
+        assert_eq!(find(whole(), next(9998)), (Some(0), Some(0), 5000), "around the end");
+        assert_eq!(find(whole(), previous(4002)), (Some(4000), Some(2000), 5000));
+        assert_eq!(find(whole(), previous(0)), (Some(9998), Some(4999), 5000), "around the start");
+        assert_eq!(find(whole(), Navigation::At { start: 6000, end: 6001 }), (Some(6000), Some(3000), 5000));
+        assert_eq!(find(whole(), Navigation::At { start: 6000, end: 6002 }), (None, None, 5000), "not a match");
+        let selected = |start, end| Navigation::Selected { start, end };
+        assert_eq!(find(whole(), selected(6000, 6001)), (Some(6000), Some(3000), 5000), "the selected match itself");
+        assert_eq!(
+            find(whole(), selected(6000, 6002)),
+            (Some(6002), Some(3001), 5000),
+            "else the next one, inclusively"
+        );
+        assert_eq!(find(whole(), selected(9999, 10_000)), (Some(0), Some(0), 5000), "around the end");
+        assert_eq!(find(vec![0..10, 100..200], next(100)), (Some(102), Some(6), 55), "only selected matches count");
+        assert_eq!(find(vec![], previous(7)), (None, None, 0));
     }
     fn seed_request(text: &[u8], cursors: Vec<SeedCursor>, primary: usize) -> SeedRequest {
         let mut buffer = kwil_core_text::Buffer::empty();
@@ -2410,9 +2491,11 @@ mod tests {
                 line_number: ordinal + 1,
                 line_offset: ordinal * 4,
                 line: b"hit".to_vec(),
+                preview_offset: 0,
                 line_truncated: false,
                 match_ranges: std::iter::once(0..3).collect(),
                 ranges_truncated: false,
+                utf16: false,
             });
             owner.append(slot, Edit { offset: ordinal, len: 0, new_bytes: encode_file_event(&row).unwrap() }).unwrap();
         }
