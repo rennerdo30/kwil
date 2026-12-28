@@ -14,6 +14,7 @@ const OVERLAY: NodeId = NodeId(6);
 const QUERY: NodeId = NodeId(7);
 const NEW_TAB: NodeId = NodeId(8);
 const WINDOW_BUTTONS: [NodeId; 3] = [NodeId(9), NodeId(10), NodeId(11)];
+const TAB_PLACE: NodeId = NodeId(12);
 const ROW: u64 = 1 << 32;
 const TAB: u64 = 2 << 32;
 const ITEM: u64 = 3 << 32;
@@ -116,7 +117,8 @@ mod tests {
         assert_eq!(snapshot.nodes[&TABS].size_of_set(), Some(2));
         assert_eq!((tab(0).position_in_set(), tab(1).position_in_set()), (Some(0), Some(1)));
         assert_eq!((tab(0).is_selected(), app.view.active_id()), (Some(true), moved));
-        assert!(snapshot.nodes[&STATUS].label().unwrap().contains("Tab 1 of 2"));
+        assert_eq!(snapshot.nodes[&TAB_PLACE].label(), Some("Tab 1 of 2"));
+        assert!(!snapshot.nodes[&STATUS].label().unwrap().contains("Tab 1"), "caret moves do not repeat it");
         assert_eq!(app.view.notice(), "", "nothing on screen is covered");
         document_ui::fixtures::settle_app(app);
     }
@@ -915,20 +917,23 @@ impl App {
             // The compare summary moved from the status bar into the compare
             // header; screen readers still hear it in the live status region.
             let compare = if self.view.compare.open { self.view.compare.header() } else { String::new() };
-            // Sighted users see where the active tab stands; the live region
-            // says it, so moving or switching a tab is heard as well.
-            let place = match self.view.session().tabs().iter().position(|tab| tab.id == self.view.active_id()) {
-                Some(index) if total > 1 => format!("Tab {} of {total}", index + 1),
-                _ => String::new(),
-            };
             let status = std::iter::once(compare)
-                .chain([notice, place])
+                .chain(std::iter::once(notice))
                 .chain(segments.into_iter().map(|s| s.text))
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
                 .join("; ");
             tree.insert(STATUS, Role::Status, status, None).set_live(accesskit::Live::Polite);
             root.extend([MENU, TABS, NEW_TAB, EDITOR, STATUS]);
+            // Sighted users see where the active tab stands; this says it when
+            // it changes. Apart from the status, which changes with every caret
+            // move and would repeat it.
+            let active = self.view.session().tabs().iter().position(|tab| tab.id == self.view.active_id());
+            if let Some(index) = active.filter(|_| total > 1) {
+                let place = format!("Tab {} of {total}", index + 1);
+                tree.insert(TAB_PLACE, Role::Status, place, None).set_live(accesskit::Live::Polite);
+                root.push(TAB_PLACE);
+            }
             // Buttons the system draws are announced by the system.
             if self.ui.caption.button > 0 {
                 let maximize = if self.title_state().maximized { "Restore" } else { "Maximize" };
