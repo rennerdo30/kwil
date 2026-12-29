@@ -248,6 +248,39 @@ mod tests {
         stop(app, rx, root);
     }
     #[test]
+    fn a_prompt_takes_the_keyboard_from_the_docked_search_and_opens_while_a_page_loads() {
+        let (mut app, rx, root, _) = host();
+        let original = data(&app);
+        let type_text = |app: &mut App, text: &str| {
+            app.mods = ModifiersState::empty();
+            for c in text.chars() {
+                let key = Key::Character(c.to_string().into());
+                app.key_after_settings(None, &HostKey { logical_key: key, text: None, repeat: false });
+            }
+            let enter = Key::Named(NamedKey::Enter);
+            app.key_after_settings(None, &HostKey { logical_key: enter, text: None, repeat: false });
+        };
+        // The keyboard is in Find in Files below the bytes.
+        assert!(app.dispatch_search("search.findInFiles"));
+        app.apply(Damage::default());
+        assert!(app.search_focused() && app.hex.blocked);
+        app.run_menu_command(None, "navigation.goToLine");
+        type_text(&mut app, "0x1f");
+        idle(&mut app, &rx, "prompt over the docked search");
+        assert_eq!(app.view.hex_session().unwrap().view().cursor(), 0x1f);
+        // A page is on its way: only changes have to wait for it.
+        assert!(app.hex_wheel(1));
+        assert!(app.hex_read_only());
+        assert!(app.dispatch_hex("navigation.goToLine"));
+        assert!(app.hex_status().contains("Go to offset"), "{}", app.hex_status());
+        idle(&mut app, &rx, "page after the prompt");
+        type_text(&mut app, "0x2");
+        idle(&mut app, &rx, "answer after the page");
+        assert_eq!(app.view.hex_session().unwrap().view().cursor(), 2);
+        assert_eq!(data(&app), original, "nothing was typed over the file");
+        stop(app, rx, root);
+    }
+    #[test]
     fn actual_gui_byte_keys_hold_cached_raw_body_during_worker_loan_and_share_undo() {
         let (mut app, rx, root, _) = host();
         let original = data(&app);
@@ -742,6 +775,10 @@ impl App {
         if chrome_command(id) {
             return false;
         }
+        // A prompt needs the keyboard, also when the docked search has it.
+        if matches!(id, "navigation.goToLine" | "search.find") {
+            self.search_unfocus();
+        }
         // The menu or the palette this command came from has just closed, which
         // cancels hex input. Settle that first: later it would close the prompt
         // the command opens, and what is typed would overwrite bytes.
@@ -753,7 +790,12 @@ impl App {
             // viewport changes while its immutable old page stays visible.
             // Mutations remain read-only, and Edit/Reopen loans lend no mutable
             // Session at all. Never route any of these to an ordinary Editor.
-            let navigation = matches!(input, Input::Move { .. } | Input::Home { .. } | Input::End { .. });
+            // Opening a prompt changes no byte either; refused, what is typed
+            // into it would reach the file.
+            let navigation = matches!(
+                input,
+                Input::Move { .. } | Input::Home { .. } | Input::End { .. } | Input::BeginGoto | Input::BeginFind
+            );
             if !navigation && self.hex_read_only() {
                 self.hex_notice("Physical bytes are read-only while the document worker is pending");
                 return true;
@@ -812,7 +854,9 @@ impl App {
             self.hex_cancel_input();
             return false;
         }
-        if self.hex_read_only() && editing_key(&event.logical_key, self.mods) {
+        // What is typed into an open prompt is no change to the bytes.
+        let to_prompt = !ctrl && self.view.hex_session().is_some_and(|session| session.prompt_open());
+        if self.hex_read_only() && !to_prompt && editing_key(&event.logical_key, self.mods) {
             self.hex_notice("Physical bytes are read-only while the document worker is pending");
             return true;
         }
