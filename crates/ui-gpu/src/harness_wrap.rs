@@ -30,6 +30,8 @@ pub(crate) enum Wrap {
     DragFrom,
     DragOver(usize),
     DragDone,
+    /// Whatever was painted row by row equals a full repaint.
+    Check(usize),
     Summary,
 }
 
@@ -50,7 +52,7 @@ pub(super) fn steps() -> Vec<(u64, Step)> {
     let step = |ms, wrap| (ms, Step::Wrap(wrap));
     let mut steps = vec![(1800, Step::DismissSetup), step(1500, Wrap::Middle)];
     steps.extend([step(1500, Wrap::Idle), step(1500, Wrap::Settle)]);
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         for action in [
             Wrap::Press,
             Wrap::DragStep,
@@ -64,16 +66,17 @@ pub(super) fn steps() -> Vec<(u64, Step)> {
         ] {
             steps.extend([step(30, action), step(QUIET_MS, Wrap::Settle)]);
         }
+        steps.push(step(10, Wrap::Check(round)));
     }
     for pause in [8, 2] {
         steps.push(step(200, Wrap::DragFrom));
         steps.extend((1..=DRAG_ROWS).map(|row| step(pause, Wrap::DragOver(row))));
-        steps.push(step(pause, Wrap::DragDone));
+        steps.extend([step(pause, Wrap::DragDone), step(100, Wrap::Check(ROUNDS))]);
     }
     for _ in 0..ROUNDS {
         steps.extend([step(30, Wrap::LetterEscape), step(QUIET_MS, Wrap::Settle)]);
     }
-    steps.extend([step(100, Wrap::Summary), (100, Step::End)]);
+    steps.extend([step(10, Wrap::Check(ROUNDS + 1)), step(100, Wrap::Summary), (100, Step::End)]);
     steps
 }
 
@@ -111,7 +114,7 @@ pub(super) fn step(app: &mut App, el: &ActiveEventLoop, dir: Option<&Path>, wrap
     if wrap == Wrap::Press {
         point(app, el, 4 + round, 3 + round);
     }
-    if !matches!(wrap, Wrap::Settle | Wrap::Summary) {
+    if !matches!(wrap, Wrap::Settle | Wrap::Check(_) | Wrap::Summary) {
         let before = top(app);
         app.metrics.wrap.action = Some((wrap, Instant::now(), app.metrics.times.len(), before));
     }
@@ -172,6 +175,21 @@ pub(super) fn step(app: &mut App, el: &ActiveEventLoop, dir: Option<&Path>, wrap
                 app.view.notice()
             );
             log(dir, &line);
+        }
+        Wrap::Check(round) => {
+            let ch = app.ch();
+            let (width, partial) = (app.size.0, app.gfx.as_ref().unwrap().pixels.clone());
+            app.pending.full = true;
+            app.render();
+            let full = &app.gfx.as_ref().unwrap().pixels;
+            let top = app.body_area().y;
+            let mut rows: Vec<_> = (0..full.len())
+                .filter(|&at| partial[at] != full[at])
+                .map(|at| (at / width).saturating_sub(top) / ch)
+                .collect();
+            rows.dedup();
+            assert!(rows.is_empty(), "round {round}: text rows {rows:?} differ from a full repaint");
+            log(dir, &format!("round {round}: the window equals a full repaint"));
         }
         Wrap::Summary => {
             for (name, mut seen) in std::mem::take(&mut app.metrics.wrap.seen) {

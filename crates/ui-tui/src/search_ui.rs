@@ -1061,7 +1061,7 @@ mod tests {
             self.until_stage("prepared first page", |h| h.wrap.as_ref().unwrap().host().unwrap().page().is_some());
         }
         /// Down to the last row on screen: the next step needs the worker.
-        fn to_last_row(&mut self, key: KeyCode, modifiers: KeyModifiers) -> u64 {
+        fn reach_last_row(&mut self, key: KeyCode, modifiers: KeyModifiers) -> u64 {
             let page = self.wrap.as_ref().unwrap().host().unwrap().page().unwrap();
             let rows = page.rows().len() as u64;
             assert!(rows > 1 && !page.at_end, "the fixture needs text below the screen: {rows} rows");
@@ -1658,7 +1658,7 @@ mod tests {
         h.enable_wrap();
         assert!(h.view.line(0).is_none(), "live prepared mode exposes no logical cache");
         let revision = h.view.editor().unwrap().document().revision();
-        let rows = h.to_last_row(KeyCode::Down, KeyModifiers::NONE);
+        let rows = h.reach_last_row(KeyCode::Down, KeyModifiers::NONE);
         assert!(matches!(h.press(KeyCode::Down, KeyModifiers::NONE), KeyResult::Changed(true)));
         assert_eq!(h.wrap.as_ref().unwrap().gate(), kwil_view_model::wrap_session::MutationGate::RefusedPending);
         h.press(KeyCode::Char('x'), KeyModifiers::NONE);
@@ -1714,7 +1714,7 @@ mod tests {
         .unwrap();
         assert!(matches!(h.press(KeyCode::Down, KeyModifiers::NONE), KeyResult::Changed(false)));
         assert_eq!(h.wrap.as_ref().unwrap().gate(), kwil_view_model::wrap_session::MutationGate::Allowed);
-        let rows = h.to_last_row(KeyCode::Char('j'), KeyModifiers::CONTROL);
+        let rows = h.reach_last_row(KeyCode::Char('j'), KeyModifiers::CONTROL);
         h.press(KeyCode::Char('j'), KeyModifiers::CONTROL);
         assert_eq!(h.wrap.as_ref().unwrap().gate(), kwil_view_model::wrap_session::MutationGate::RefusedPending);
         let mut palette =
