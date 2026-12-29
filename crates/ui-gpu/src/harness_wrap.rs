@@ -42,12 +42,17 @@ const ROUNDS: usize = 6;
 const DRAG_ROW: usize = 2;
 const DRAG_ROWS: usize = 18;
 const QUIET_MS: u64 = 270;
+/// A letter is on screen within a frame of a 60 Hz monitor, in any window. The
+/// colours of a very large page follow later.
+const LETTER_MS: f64 = 16.0;
 
 #[derive(Default)]
 pub(super) struct Probe {
     action: Option<(Wrap, Instant, usize, Option<u64>)>,
     /// Milliseconds to the last present, presents and full repaints.
     seen: BTreeMap<String, Vec<(f64, usize, usize)>>,
+    /// Milliseconds to the first present after a letter.
+    letters: Vec<f64>,
     round: usize,
 }
 
@@ -183,6 +188,9 @@ pub(super) fn step(app: &mut App, el: &ActiveEventLoop, dir: Option<&Path>, wrap
                     shown.join(" ")
                 ),
             );
+            if matches!(action, Wrap::LetterEscape) {
+                app.metrics.wrap.letters.extend(ms.first());
+            }
             let entry = (ms.last().copied().unwrap_or(0.0), ms.len(), full);
             app.metrics.wrap.seen.entry(format!("{action:?}")).or_default().push(entry);
         }
@@ -239,6 +247,11 @@ pub(super) fn step(app: &mut App, el: &ActiveEventLoop, dir: Option<&Path>, wrap
                     ),
                 );
             }
+            let mut letters = std::mem::take(&mut app.metrics.wrap.letters);
+            letters.sort_by(f64::total_cmp);
+            let median = letters[letters.len() / 2];
+            log(dir, &format!("SUMMARY letter on screen after {median:.1} ms"));
+            assert!(cfg!(debug_assertions) || median < LETTER_MS, "a letter takes {median:.1} ms");
         }
     }
 }
