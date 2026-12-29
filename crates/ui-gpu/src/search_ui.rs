@@ -1349,7 +1349,7 @@ pub(crate) mod host_dispatch_tests {
                     let (key, mods) = keys
                         .strip_prefix("ctrl+")
                         .map_or((*keys, ModifiersState::empty()), |key| (key, ModifiersState::CONTROL));
-                    press(&mut app, Key::Character(key.into()), Some(key).filter(|_| mods.is_empty()), mods);
+                    press(&mut app, Key::Character(key.into()), mods.is_empty().then_some(key), mods);
                     named(&mut app, NamedKey::Escape, false);
                     assert_eq!(count(&app), 3, "{preset:?}: {keys} is cancelled first");
                 }
