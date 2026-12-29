@@ -1096,4 +1096,5 @@ pub mod log_session;
 pub mod log_view;
 
 pub mod compare_source;
+pub mod late_keys;
 pub mod snapshot_layout_source;

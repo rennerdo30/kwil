@@ -57,18 +57,25 @@ impl App {
         matches!(self.surface_at(self.pointer), Layer::Page | Layer::Logs)
     }
 
+    /// Whether a press here goes to the rows of the text, not to its scrollbars.
+    pub(super) fn text_takes_press(&self) -> bool {
+        let body = self.body_area();
+        self.text_has_pointer()
+            && body.contains(self.pointer.0, self.pointer.1)
+            && self.pointer.0 - body.x < body.width.saturating_sub(self.ui.bar)
+            && self.pointer.1 - body.y < self.bars().0.length
+    }
+
     /// The left button goes down in the text or on its scrollbars.
     pub(super) fn text_press(&mut self) {
         if !self.text_has_pointer() {
             return;
         }
         self.pointer_down();
-        let body = self.body_area();
-        if self.drag.is_none()
-            && body.contains(self.pointer.0, self.pointer.1)
-            && self.pointer.0 - body.x < body.width.saturating_sub(self.ui.bar)
-            && self.pointer.1 - body.y < self.bars().0.length
-        {
+        if self.drag.is_none() && self.text_takes_press() {
+            if self.wrap_takes_text_press() {
+                return;
+            }
             self.box_drag = None;
             self.text_drag = mouse_ui::TextDrag::at(self.pointer);
             // Ctrl+Alt is AltGr on many keyboards, so it stays an ordinary click.
@@ -80,16 +87,16 @@ impl App {
                 self.place_caret(self.mods.shift_key());
             } else {
                 let slop = self.click_slop();
-                let clicks = self.click_count.register(std::time::Instant::now(), self.pointer, slop);
+                let clicks = self.click_count.register(self.input_time(), self.pointer, slop);
                 match clicks {
                     2 => {
                         self.selecting = false;
-                        self.place_click();
+                        self.place_caret(false);
                         self.edit(input::Action::Command("edit.selectWord"));
                     }
                     3 => {
                         self.selecting = false;
-                        self.place_click();
+                        self.place_caret(false);
                         self.edit(input::Action::Command("edit.selectLine"));
                     }
                     _ => {
@@ -111,9 +118,7 @@ impl App {
             self.box_extend();
         } else {
             self.text_extend();
-            // A wrapped selection arrives later; until then this is the old one.
-            let selected =
-                !self.wrap_owns_text() && self.view.editor().is_some_and(|editor| !editor.primary_cursor().is_caret());
+            let selected = self.view.editor().is_some_and(|editor| !editor.primary_cursor().is_caret());
             self.click_count.drag(self.pointer, self.click_slop(), selected);
         }
     }
@@ -168,20 +173,9 @@ impl App {
         self.box_publish(result);
     }
 
-    /// Put the caret under the pointer at once. The wrapped view otherwise
-    /// leaves that to its worker, and the word or line selection that comes
-    /// next would be refused until it answers.
-    pub(super) fn place_click(&mut self) {
-        self.wrap_sync_live();
-        if !self.wrap_owns_text() {
-            return self.place_caret(false);
-        }
-        if let Some(Ok(point)) = self.box_point(self.pointer)
-            && let Some(editor) = self.view.editor_mut()
-        {
-            let result = editor.set_cursors(vec![kwil_view_model::Cursor::caret(point.byte)], 0);
-            self.box_publish(result);
-        }
+    /// Where the button went down.
+    pub(super) fn text_drag_start(&self) -> (usize, usize) {
+        self.text_drag.from
     }
 
     pub(super) fn several_cursors(&self) -> bool {

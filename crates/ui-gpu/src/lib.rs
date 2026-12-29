@@ -79,6 +79,7 @@ mod titlebar;
 mod welcome;
 mod welcome_ui;
 mod wheel;
+mod wrap_input;
 mod wrap_ui;
 
 /// Both frontends call this only after presenting their first frame.
@@ -210,6 +211,13 @@ impl std::fmt::Display for GuiError {
     }
 }
 
+/// Without an event loop, in tests, the application goes on.
+fn exit(el: Option<&ActiveEventLoop>) {
+    if let Some(el) = el {
+        el.exit();
+    }
+}
+
 enum UserEvent {
     Accessibility(accesskit_winit::Event),
     FileDialog(notification::Receipt<file_dialog::Event>),
@@ -266,6 +274,13 @@ enum UserEvent {
 }
 
 impl UserEvent {
+    /// Something the user did, not a result that is ready.
+    fn is_input(&self) -> bool {
+        let action = |event: &accesskit_winit::Event| {
+            matches!(event.window_event, accesskit_winit::WindowEvent::ActionRequested(_))
+        };
+        matches!(self, Self::DroppedFile(_)) || matches!(self, Self::Accessibility(event) if action(event))
+    }
     fn notification_policy(&self) -> notification::Policy {
         use notification::Policy;
         match self {
@@ -1760,7 +1775,7 @@ impl App {
         match button {
             titlebar::Button::Minimize => gfx.window.set_minimized(true),
             titlebar::Button::Maximize => gfx.window.set_maximized(!gfx.window.is_maximized()),
-            titlebar::Button::Close => self.request_close(el, false),
+            titlebar::Button::Close => self.request_close(Some(el), false),
         }
     }
 
@@ -2154,10 +2169,11 @@ impl App {
                     if outcome.damage.status && !self.search_panel.is_open() {
                         self.view.set_notice(self.search_panel.status().to_owned());
                     }
-                    if self.wrap_owns_text() {
-                        d.rows.extend(0..self.text_rows());
-                    } else {
+                    if !self.wrap_owns_text() {
                         d.rows.extend(outcome.damage.hit_rows);
+                    } else if outcome.damage.changed() {
+                        // The rows of the hits are counted in whole lines.
+                        d.rows.extend(0..self.text_rows());
                     }
                 }
                 Err(error) => {
@@ -2259,11 +2275,8 @@ impl App {
         if ev.state != ElementState::Pressed {
             return;
         }
-        if self.binary_key(&HostKey {
-            logical_key: ev.logical_key.clone(),
-            text: ev.text.as_deref(),
-            repeat: ev.repeat,
-        }) {
+        let ev = &HostKey { logical_key: ev.logical_key.clone(), text: ev.text.as_deref(), repeat: ev.repeat };
+        if self.binary_key(ev) {
             return;
         }
         if matches!(ev.logical_key, Key::Named(NamedKey::Escape)) {
@@ -2277,10 +2290,7 @@ impl App {
         if self.save_path.is_none() && self.settings_key(ev) {
             return;
         }
-        self.key_after_settings(
-            Some(el),
-            &HostKey { logical_key: ev.logical_key.clone(), text: ev.text.as_deref(), repeat: ev.repeat },
-        );
+        self.key_after_settings(Some(el), ev);
     }
 
     fn key_after_settings(&mut self, el: Option<&ActiveEventLoop>, ev: &HostKey<'_>) {
@@ -2292,6 +2302,9 @@ impl App {
             return;
         }
         self.wrap_sync_live();
+        if self.wrap_takes_key(el, ev) {
+            return;
+        }
         if self.binary_key(ev) {
             return;
         }
@@ -2516,9 +2529,7 @@ impl App {
                                 return;
                             }
                             if call.id == "file.quit" {
-                                if let Some(el) = el {
-                                    self.request_close(el, false);
-                                }
+                                self.request_close(el, false);
                                 return;
                             }
                             if call.id == "file.saveAndQuit" {
@@ -2579,9 +2590,7 @@ impl App {
                         }
                         match fallback {
                             UnboundKey::Quit => {
-                                if !ev.repeat
-                                    && let Some(el) = el
-                                {
+                                if !ev.repeat {
                                     self.request_close(el, self.close_pending && self.mods.shift_key());
                                 }
                             }
@@ -2665,6 +2674,9 @@ impl App {
     }
 
     fn edit(&mut self, action: input::Action) {
+        if self.wrap_input_waits() {
+            return self.wrap_wait(wrap_input::Input::Action(action));
+        }
         if self.file_modal() || self.language_owns_input() {
             return;
         }
@@ -2704,9 +2716,17 @@ impl App {
         if self.markdown_mode() == markdown_ui::Mode::Preview && id.starts_with("edit.") && id != "edit.copy" {
             return;
         }
+        let action = match text {
+            Some(text) => input::Action::Text(text),
+            None => input::Action::Command(id),
+        };
         if self.wrap_command(id, 1, self.mods.shift_key()) {
             return;
         }
+        let text = match action {
+            input::Action::Text(text) => Some(text),
+            input::Action::Command(_) => None,
+        };
         let args = CommandArgs {
             text,
             typed,
@@ -2756,14 +2776,7 @@ impl App {
         }
         self.wrap_sync_live();
         if self.wrap_owns_text() {
-            if let Some(byte) = self.view.editor().map(|editor| editor.primary_cursor().head)
-                && self.wrap_caret(byte, kwil_view_model::visual_rows::CaretAffinity::Downstream).is_none()
-            {
-                let _ = self.wrap_reveal(kwil_view_model::visual_rows::SourcePoint {
-                    byte,
-                    affinity: kwil_view_model::visual_rows::CaretAffinity::Downstream,
-                });
-            }
+            self.wrap_reveal_cursor();
             return;
         }
         let Some(editor) = self.view.editor() else {
@@ -2816,14 +2829,17 @@ impl App {
         self.file_dialogs.force_exit(&mut self.view)
             && (self.document_input_blocked() || (self.wrap_shutdown_ready() && self.view.prepare_hex_shutdown()))
     }
-    fn request_close(&mut self, el: &ActiveEventLoop, discard: bool) {
+    fn request_close(&mut self, el: Option<&ActiveEventLoop>, discard: bool) {
+        if self.wrap_takes_close(el, discard) {
+            return;
+        }
         if self.document_input_blocked() {
             self.external_inbox.close();
             self.document
                 .deadline
                 .get_or_insert_with(|| std::time::Instant::now() + std::time::Duration::from_secs(35));
             if !self.confirmation_worker_busy() && self.file_dialogs.document_shutdown(&mut self.view) {
-                el.exit();
+                exit(el);
             }
             return;
         }
@@ -2832,7 +2848,7 @@ impl App {
         }
         if self.file_dialogs.exiting() {
             if self.may_exit() {
-                el.exit();
+                exit(el);
             }
             return;
         }
@@ -2844,8 +2860,238 @@ impl App {
         self.sync_file_ui();
         self.apply(Damage { full: true, status: true, ..Default::default() });
         if self.may_exit() {
-            el.exit();
+            exit(el);
         }
+    }
+
+    /// A mouse button goes down or up at the pointer.
+    fn mouse_button(&mut self, el: Option<&ActiveEventLoop>, state: ElementState, button: MouseButton) {
+        if self.wrap_takes_button(state, button) {
+            return;
+        }
+        match (state, button) {
+            _ if self.language_owns_input() => {
+                if state == ElementState::Pressed && button == MouseButton::Left {
+                    self.language_mouse();
+                }
+                self.update_pointer_cursor();
+            }
+            (ElementState::Pressed, MouseButton::Right) => {
+                if self.view.hex_active() && self.body_area().contains(self.pointer.0, self.pointer.1) {
+                    self.hex_cancel_input();
+                    return;
+                }
+                if self.folder_contains(self.pointer) {
+                    return;
+                }
+                self.open_context();
+                self.update_pointer_cursor();
+            }
+            _ if button != MouseButton::Left && self.logs.owns_point(self.pointer) && !self.logs_blocked() => {}
+            (state, MouseButton::Left) => {
+                if self.file_modal() {
+                    return;
+                }
+                if self.context.is_open() {
+                    if state == ElementState::Pressed {
+                        self.context_mouse();
+                    }
+                    return;
+                }
+                if state == ElementState::Pressed && self.menu.state.is_open() && self.menu_mouse(el) {
+                    return;
+                }
+                if state == ElementState::Released && (self.search_dock_release() || self.folder_release()) {
+                    return;
+                }
+                if self.panels_button(state == ElementState::Pressed) {
+                    return;
+                }
+                if self.settings_open() {
+                    if state == ElementState::Pressed {
+                        self.settings_mouse();
+                    }
+                    return;
+                }
+                if self.palette_open() {
+                    if state == ElementState::Pressed {
+                        self.palette_mouse();
+                    }
+                    if self.may_exit() {
+                        exit(el);
+                    }
+                    return;
+                }
+                if state == ElementState::Pressed {
+                    self.menu.alt_tap = false;
+                    // A file prompt card is modal: its clicks never reach menus or text.
+                    if self.save_path.is_some() && self.prompt_mouse() {
+                        return;
+                    }
+                    if self.menu_mouse(el) {
+                        return;
+                    }
+                    if self.folder_mouse() {
+                        self.click_count.clear();
+                        return;
+                    }
+                    let frame = self.tab_frame();
+                    if let Some(action) = frame.geometry.hit(self.pointer.0, self.pointer.1) {
+                        self.click_count.clear();
+                        if let kwil_view_model::TabAction::Activate(document) = action {
+                            self.tab_drag = Some(tabs::Drag::new(document, self.pointer));
+                        }
+                        let ids = tabs::ids(&self.view);
+                        if let Some(action) = chrome::resolve_page(&frame.geometry, action, &ids)
+                            && let Err(error) = self.view.tab_action(action, &frame.geometry)
+                        {
+                            self.view.set_notice(error.to_string());
+                        }
+                        self.sync_file_ui();
+                        self.apply(Damage { full: true, status: true, ..Default::default() });
+                        return;
+                    }
+                    if frame.plus.contains(self.pointer.0, self.pointer.1) {
+                        self.click_count.clear();
+                        self.run_menu_command(el, "file.new");
+                        return;
+                    }
+                    if let Some(&(_, _, command)) =
+                        self.status_hits.iter().find(|(rect, _, _)| rect.contains(self.pointer))
+                    {
+                        self.click_count.clear();
+                        self.run_menu_command(el, command);
+                        return;
+                    }
+                    if self.markdown_pointer() {
+                        self.click_count.clear();
+                        return;
+                    }
+                    self.text_press();
+                    self.view.checkpoint_session();
+                } else {
+                    let dragged = self.drag.take().is_some();
+                    self.text_release();
+                    if dragged {
+                        // Repaint the thumb in its resting colour.
+                        self.apply(Damage { status: true, ..Default::default() });
+                    }
+                    self.update_hover();
+                }
+            }
+            (ElementState::Pressed, MouseButton::Middle) => {
+                if self.file_modal() {
+                    return;
+                }
+                // Middle click closes a tab, as in browsers and other editors.
+                if self.settings_open() || self.palette_open() || self.menu.state.is_open() || self.save_path.is_some()
+                {
+                    return;
+                }
+                let frame = self.tab_frame();
+                if let Some(slot) =
+                    frame.geometry.slots.iter().find(|slot| slot.area.contains(self.pointer.0, self.pointer.1))
+                {
+                    if let Err(error) =
+                        self.view.tab_action(kwil_view_model::TabAction::Close(slot.document), &frame.geometry)
+                    {
+                        self.view.set_notice(error.to_string());
+                    }
+                    self.sync_file_ui();
+                    self.apply(Damage { full: true, status: true, ..Default::default() });
+                    if self.may_exit() {
+                        exit(el);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// An input method finished a text.
+    fn composed(&mut self, text: String) {
+        let elsewhere = self.logs_ime.is_some() || self.logs.is_open() || self.search_ime.is_some();
+        let here = matches!(self.ime_destination, None | Some(ime::Destination::Editor { .. }));
+        if here && !elsewhere && self.wrap_input_waits() {
+            self.composing = false;
+            self.ime_destination = None;
+            return self.wrap_wait(wrap_input::Input::Composed(text));
+        }
+        if let Some(token) = self.logs_ime.take() {
+            self.composing = false;
+            self.ime_destination = None;
+            self.logs_commit(token, &text);
+            return;
+        }
+        if self.logs.is_open() {
+            self.composing = false;
+            self.ime_destination = Some(ime::Destination::Cancelled);
+            return;
+        }
+        if let Some(destination) = self
+            .search_ime
+            .take()
+            .or_else(|| if self.ime_destination.is_none() { self.capture_search_composition() } else { None })
+        {
+            self.composing = false;
+            self.ime_destination = None;
+            self.search_commit(destination, &text);
+            return;
+        }
+
+        self.composing = false;
+        let destination = self.ime_destination.take().unwrap_or_else(|| self.ime_capture());
+        let (damage, follow_active) = match destination {
+            ime::Destination::Settings { epoch } => {
+                if self.settings_open() && self.settings_epoch == epoch {
+                    self.settings_input(kwil_view_model::settings_session::SettingsInput::Text(&text));
+                } else {
+                    self.view.set_notice("Typing cancelled: the setting changed".into());
+                }
+                (Damage::default(), false)
+            }
+            ime::Destination::Palette { epoch } if self.themes.is_open() => {
+                if epoch == self.goto_epoch {
+                    self.palette_input(kwil_view_model::palette_session::PaletteInput::Text(&text));
+                }
+                (Damage::default(), false)
+            }
+            ime::Destination::Palette { epoch } if self.goto.is_some() => {
+                if self.goto_epoch == epoch {
+                    self.palette_input(kwil_view_model::palette_session::PaletteInput::Text(&text));
+                } else {
+                    self.view.set_notice("Typing cancelled: Go to Line changed".into());
+                }
+                (Damage { status: true, ..Default::default() }, false)
+            }
+            ime::Destination::Palette { epoch } => {
+                if self
+                    .palette
+                    .as_ref()
+                    .is_some_and(|palette| palette.model().is_open() && palette.input_epoch() == epoch)
+                {
+                    self.palette_input(kwil_view_model::palette_session::PaletteInput::Text(&text));
+                    (Damage::default(), false)
+                } else {
+                    (self.view.set_notice("Typing cancelled: the palette changed".into()), false)
+                }
+            }
+            destination => {
+                self.wrap_sync_live();
+                if matches!(&destination, ime::Destination::Editor { .. }) && !self.wrap_mutation_allowed() {
+                    (Damage { status: true, ..Default::default() }, false)
+                } else {
+                    ime::commit(&mut self.view, destination, text, self.started.elapsed())
+                }
+            }
+        };
+        self.sync_file_ui();
+        let damage = self.wrap_model_damage(damage);
+        self.apply(damage);
+        if follow_active {
+            self.keep_caret_visible();
+        }
+        self.view.checkpoint_session();
     }
 
     fn save(&mut self) {
@@ -2965,6 +3211,13 @@ impl App {
         }
         self.wrap_sync_live();
         self.wrap_lend_source();
+        if self.wrap_hold_frame() {
+            // The frame that brings the page is drawn when it arrives.
+            if self.wrap_frame_painted() {
+                self.wrap_ready();
+            }
+            return true;
+        }
         if self.pending == Damage::default()
             && self.document.live.update.is_none()
             && !self.language_picker.dirty
@@ -3101,7 +3354,9 @@ impl App {
             || (self.menu_dirty && (self.menu_area.is_some() || self.context_area.is_some()))
             || (self.language_picker.dirty && !self.language_picker.is_open() && self.language_picker.area.is_some())
             || self.logs.blocks_copy();
-        let bars = will_draw_bars.then(|| self.bars());
+        // A slow page: the rows and the scrollbar of the one before stay.
+        let keeps_rows = self.wrap_keeps_rows();
+        let bars = (will_draw_bars && !keeps_rows).then(|| self.bars());
         let rows = geometry.text.height / ch;
         let palette_open = binary_pending
             || self.welcome.visible()
@@ -3132,6 +3387,15 @@ impl App {
                 || self.pending.scroll != 0
                 || !self.pending.rows.is_empty()
                 || self.document.live.update.is_some());
+        let kept_rows: Vec<usize> = if self.pending.full || self.document.live.update.is_some() {
+            (0..rows).collect()
+        } else {
+            self.pending.rows.clone()
+        };
+        if !keeps_rows {
+            let key = wrap_identity.filter(|_| wrap_active && text_body).map(|(key, _)| key);
+            self.wrap_rows_painted(key, &kept_rows);
+        }
         let mut spans: Vec<_> = Vec::new();
         if will_draw_editor && let Some(host) = self.highlighting.as_ref() {
             if wrap_active {
@@ -3155,7 +3419,12 @@ impl App {
         let cw_carets = caret_width(&self.ui);
         let show_ws = self.settings.editor.show_whitespace;
         let active_cursor_row = (!hex_active && !projection_owns_body && !self.view.compare.open)
-            .then(|| self.view.editor().and_then(|e| e.byte_position(e.primary_cursor().head).ok().map(|p| p.0)))
+            .then(|| {
+                if wrap_active {
+                    return self.wrap_active_line();
+                }
+                self.view.editor().and_then(|e| e.byte_position(e.primary_cursor().head).ok().map(|p| p.0))
+            })
             .flatten();
         let bracket_pair = (!hex_active && !wrap_active && !projection_owns_body && !self.view.compare.open)
             .then(|| {
@@ -3182,6 +3451,10 @@ impl App {
         let pixels = &mut gfx.pixels;
         let body_pixels = &mut self.body_pixels;
         let mut p = std::mem::take(&mut self.pending);
+        if keeps_rows {
+            self.pending.rows = kept_rows;
+        }
+        let text_rows = text_body && !keeps_rows;
         // Only fixed paint metadata moves here. Keep its original charge alive
         // throughout rasterization/presentation; never clone its row vector.
         let document_update = self.document.live.update.take();
@@ -3243,8 +3516,10 @@ impl App {
         if p.full {
             font.invalidate_rows();
             pixels.fill(bg());
-            body_pixels.fill(bg());
-            for row in (0..rows).filter(|_| text_body) {
+            if !keeps_rows {
+                body_pixels.fill(bg());
+            }
+            for row in (0..rows).filter(|_| text_rows) {
                 if wrap_active {
                     wrapped_paint.row(
                         body_pixels,
@@ -3266,7 +3541,7 @@ impl App {
                     draw_row_polished(body_pixels, bw, font, &self.view, row, self.horizontal, &spans, &row_paint(row));
                 }
             }
-            if text_body {
+            if text_rows {
                 // Less than one row is left above the horizontal scrollbar.
                 let (y, end) = (rows * ch, bh.saturating_sub(self.ui.bar));
                 let area = Rect { x: 0, y, w: (gutter_cols * font.cw).min(bw), h: end.saturating_sub(y) };
@@ -3299,7 +3574,7 @@ impl App {
             }
             p.rows.sort_unstable();
             p.rows.dedup();
-            for row in p.rows.iter().copied().chain(document_rows()).filter(|&r| r < rows && text_body) {
+            for row in p.rows.iter().copied().chain(document_rows()).filter(|&r| r < rows && text_rows) {
                 if wrap_active {
                     wrapped_paint.row(
                         body_pixels,
@@ -4866,6 +5141,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        self.wrap_run_waiting(Some(el));
         let allowed = self.policy.smooth_scrolling_allowed()
             && !self.settings_open()
             && !self.palette_open()
@@ -5011,6 +5287,9 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, el: &ActiveEventLoop, ev: UserEvent) {
+        if ev.is_input() && self.wrap_input_waits() {
+            return self.wrap_wait(wrap_input::Input::Event(Box::new(ev)));
+        }
         self.compare_ready();
         let d = match ev {
             UserEvent::Accessibility(event) => {
@@ -5093,6 +5372,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::HighlightsReady => self.language_highlights_ready(),
             UserEvent::WrapReady => {
                 self.wrap_ready();
+                self.wrap_run_waiting(Some(el));
                 self.wrap_update_highlights();
                 Damage::default()
             }
@@ -5686,7 +5966,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         match ev {
-            WindowEvent::CloseRequested => self.request_close(el, false),
+            WindowEvent::CloseRequested => self.request_close(Some(el), false),
             WindowEvent::Moved(_) => {
                 self.remember_placement();
             }
@@ -5795,141 +6075,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.update_pointer_cursor();
             }
-            WindowEvent::MouseInput { state, button, .. } if self.language_owns_input() => {
-                if state == ElementState::Pressed && button == MouseButton::Left {
-                    self.language_mouse();
-                }
-                self.update_pointer_cursor();
-            }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Right, .. } => {
-                if self.view.hex_active() && self.body_area().contains(self.pointer.0, self.pointer.1) {
-                    self.hex_cancel_input();
-                    return;
-                }
-                if self.folder_contains(self.pointer) {
-                    return;
-                }
-                self.open_context();
-                self.update_pointer_cursor();
-            }
-            WindowEvent::MouseInput { button, .. }
-                if button != MouseButton::Left && self.logs.owns_point(self.pointer) && !self.logs_blocked() => {}
-            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
-                if self.file_modal() {
-                    return;
-                }
-                if self.context.is_open() {
-                    if state == ElementState::Pressed {
-                        self.context_mouse();
-                    }
-                    return;
-                }
-                if state == ElementState::Pressed && self.menu.state.is_open() && self.menu_mouse(el) {
-                    return;
-                }
-                if state == ElementState::Released && (self.search_dock_release() || self.folder_release()) {
-                    return;
-                }
-                if self.panels_button(state == ElementState::Pressed) {
-                    return;
-                }
-                if self.settings_open() {
-                    if state == ElementState::Pressed {
-                        self.settings_mouse();
-                    }
-                    return;
-                }
-                if self.palette_open() {
-                    if state == ElementState::Pressed {
-                        self.palette_mouse();
-                    }
-                    if self.may_exit() {
-                        el.exit();
-                    }
-                    return;
-                }
-                if state == ElementState::Pressed {
-                    self.menu.alt_tap = false;
-                    // A file prompt card is modal: its clicks never reach menus or text.
-                    if self.save_path.is_some() && self.prompt_mouse() {
-                        return;
-                    }
-                    if self.menu_mouse(el) {
-                        return;
-                    }
-                    if self.folder_mouse() {
-                        self.click_count.clear();
-                        return;
-                    }
-                    let frame = self.tab_frame();
-                    if let Some(action) = frame.geometry.hit(self.pointer.0, self.pointer.1) {
-                        self.click_count.clear();
-                        if let kwil_view_model::TabAction::Activate(document) = action {
-                            self.tab_drag = Some(tabs::Drag::new(document, self.pointer));
-                        }
-                        let ids = tabs::ids(&self.view);
-                        if let Some(action) = chrome::resolve_page(&frame.geometry, action, &ids)
-                            && let Err(error) = self.view.tab_action(action, &frame.geometry)
-                        {
-                            self.view.set_notice(error.to_string());
-                        }
-                        self.sync_file_ui();
-                        self.apply(Damage { full: true, status: true, ..Default::default() });
-                        return;
-                    }
-                    if frame.plus.contains(self.pointer.0, self.pointer.1) {
-                        self.click_count.clear();
-                        self.run_menu_command(Some(el), "file.new");
-                        return;
-                    }
-                    if let Some(&(_, _, command)) =
-                        self.status_hits.iter().find(|(rect, _, _)| rect.contains(self.pointer))
-                    {
-                        self.click_count.clear();
-                        self.run_menu_command(Some(el), command);
-                        return;
-                    }
-                    if self.markdown_pointer() {
-                        self.click_count.clear();
-                        return;
-                    }
-                    self.text_press();
-                    self.view.checkpoint_session();
-                } else {
-                    let dragged = self.drag.take().is_some();
-                    self.text_release();
-                    if dragged {
-                        // Repaint the thumb in its resting colour.
-                        self.apply(Damage { status: true, ..Default::default() });
-                    }
-                    self.update_hover();
-                }
-            }
-            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Middle, .. } => {
-                if self.file_modal() {
-                    return;
-                }
-                // Middle click closes a tab, as in browsers and other editors.
-                if self.settings_open() || self.palette_open() || self.menu.state.is_open() || self.save_path.is_some()
-                {
-                    return;
-                }
-                let frame = self.tab_frame();
-                if let Some(slot) =
-                    frame.geometry.slots.iter().find(|slot| slot.area.contains(self.pointer.0, self.pointer.1))
-                {
-                    if let Err(error) =
-                        self.view.tab_action(kwil_view_model::TabAction::Close(slot.document), &frame.geometry)
-                    {
-                        self.view.set_notice(error.to_string());
-                    }
-                    self.sync_file_ui();
-                    self.apply(Damage { full: true, status: true, ..Default::default() });
-                    if self.may_exit() {
-                        el.exit();
-                    }
-                }
-            }
+            WindowEvent::MouseInput { state, button, .. } => self.mouse_button(Some(el), state, button),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 // Chrome follows the monitor; the editor font keeps its zoom.
                 self.monitor_scale_changed(scale_factor);
@@ -5982,81 +6128,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.ime_preedit(&text);
             }
             WindowEvent::Ime(Ime::Commit(text)) => {
-                if let Some(token) = self.logs_ime.take() {
-                    self.composing = false;
-                    self.ime_destination = None;
-                    self.logs_commit(token, &text);
-                    return;
-                }
-                if self.logs.is_open() {
-                    self.composing = false;
-                    self.ime_destination = Some(ime::Destination::Cancelled);
-                    return;
-                }
-                if let Some(destination) = self
-                    .search_ime
-                    .take()
-                    .or_else(|| if self.ime_destination.is_none() { self.capture_search_composition() } else { None })
-                {
-                    self.composing = false;
-                    self.ime_destination = None;
-                    self.search_commit(destination, &text);
-                    return;
-                }
-
-                self.composing = false;
-                let destination = self.ime_destination.take().unwrap_or_else(|| self.ime_capture());
-                let (damage, follow_active) = match destination {
-                    ime::Destination::Settings { epoch } => {
-                        if self.settings_open() && self.settings_epoch == epoch {
-                            self.settings_input(kwil_view_model::settings_session::SettingsInput::Text(&text));
-                        } else {
-                            self.view.set_notice("Typing cancelled: the setting changed".into());
-                        }
-                        (Damage::default(), false)
-                    }
-                    ime::Destination::Palette { epoch } if self.themes.is_open() => {
-                        if epoch == self.goto_epoch {
-                            self.palette_input(kwil_view_model::palette_session::PaletteInput::Text(&text));
-                        }
-                        (Damage::default(), false)
-                    }
-                    ime::Destination::Palette { epoch } if self.goto.is_some() => {
-                        if self.goto_epoch == epoch {
-                            self.palette_input(kwil_view_model::palette_session::PaletteInput::Text(&text));
-                        } else {
-                            self.view.set_notice("Typing cancelled: Go to Line changed".into());
-                        }
-                        (Damage { status: true, ..Default::default() }, false)
-                    }
-                    ime::Destination::Palette { epoch } => {
-                        if self
-                            .palette
-                            .as_ref()
-                            .is_some_and(|palette| palette.model().is_open() && palette.input_epoch() == epoch)
-                        {
-                            self.palette_input(kwil_view_model::palette_session::PaletteInput::Text(&text));
-                            (Damage::default(), false)
-                        } else {
-                            (self.view.set_notice("Typing cancelled: the palette changed".into()), false)
-                        }
-                    }
-                    destination => {
-                        self.wrap_sync_live();
-                        if matches!(&destination, ime::Destination::Editor { .. }) && !self.wrap_mutation_allowed() {
-                            (Damage { status: true, ..Default::default() }, false)
-                        } else {
-                            ime::commit(&mut self.view, destination, text, self.started.elapsed())
-                        }
-                    }
-                };
-                self.sync_file_ui();
-                let damage = self.wrap_model_damage(damage);
-                self.apply(damage);
-                if follow_active {
-                    self.keep_caret_visible();
-                }
-                self.view.checkpoint_session();
+                self.composed(text);
             }
             WindowEvent::Ime(Ime::Disabled) => {
                 self.hex_cancel_input();

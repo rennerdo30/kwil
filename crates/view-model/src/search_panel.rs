@@ -76,6 +76,12 @@ pub struct SearchDamage {
     pub signal: bool,
     pub restore_editor: bool,
 }
+impl SearchDamage {
+    /// Anything on screen looks different, the hits in the text included.
+    pub fn changed(&self) -> bool {
+        self.panel || self.status || self.signal || !self.hit_rows.is_empty()
+    }
+}
 #[derive(Default)]
 pub struct SearchOutcome {
     pub action: Option<SearchAction>,

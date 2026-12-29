@@ -949,7 +949,8 @@ impl App {
             self.composing = false;
         } else {
             if ime::starts_composition(self.composing, text) {
-                self.ime_destination = Some(self.ime_capture());
+                // While a step is on its way the caret is not known yet.
+                self.ime_destination = (!self.wrap_input_waits()).then(|| self.ime_capture());
             }
             // Empty preedit can precede Commit; retain its destination.
             self.composing = !text.is_empty();
@@ -1079,6 +1080,13 @@ impl App {
         if !alt || !std::mem::take(&mut self.menu.alt_tap) {
             return false;
         }
+        if self.wrap_input_waits() {
+            self.wrap_wait(wrap_input::Input::MenuBar);
+            return true;
+        }
+        self.menu_bar_toggle()
+    }
+    pub(super) fn menu_bar_toggle(&mut self) -> bool {
         if self.menu.state.is_open() {
             self.menu_set(State::Closed, false);
         } else if self.menu_allowed() {
@@ -1172,7 +1180,7 @@ impl App {
 
     /// Returns true when the click belonged to the menu (including a dismissing
     /// click outside an open menu, which is consumed like a native menu).
-    pub(super) fn menu_mouse(&mut self, el: &ActiveEventLoop) -> bool {
+    pub(super) fn menu_mouse(&mut self, el: Option<&ActiveEventLoop>) -> bool {
         if !self.menu_allowed() {
             return false;
         }
@@ -1183,7 +1191,7 @@ impl App {
         {
             if tool.enabled && enabled(&self.menu_available(), tool.command) {
                 self.menu_set(State::Closed, false);
-                self.run_menu_command(Some(el), tool.command);
+                self.run_menu_command(el, tool.command);
             }
             return true;
         }
@@ -1202,7 +1210,7 @@ impl App {
                 && enabled(&self.menu_available(), command)
             {
                 self.menu_set(State::Closed, false);
-                self.run_menu_command(Some(el), command);
+                self.run_menu_command(el, command);
             }
             return true;
         }
@@ -1296,6 +1304,9 @@ impl App {
 
     /// Runs a menu command through the same path as the palette and bindings.
     pub(super) fn run_menu_command(&mut self, el: Option<&ActiveEventLoop>, command: &'static str) {
+        if self.wrap_input_waits() {
+            return self.wrap_wait(wrap_input::Input::Command(command));
+        }
         if command == ABOUT {
             self.about.start(&self.proxy);
             if let Some(el) = el {
@@ -1305,10 +1316,7 @@ impl App {
             return;
         }
         if command == "file.quit" {
-            if let Some(el) = el {
-                self.request_close(el, false);
-            }
-            return;
+            return self.request_close(el, false);
         }
         if self.search_menu_edit(command) {
             return;

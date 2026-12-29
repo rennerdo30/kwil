@@ -274,10 +274,10 @@ fn wrap_boundary_affinity_selection_resize_and_scroll_within_one_logical_line() 
     let scrolled = engine.scroll(key, &source, page.anchor, 1, &NoCancellation).unwrap();
     assert_eq!(scrolled.anchor.source_byte, 4);
     assert_eq!(scrolled.rows()[0].logical_line, 0);
-    let delta = scrolled.delta_from(Some(&page));
-    assert!(!delta.full);
-    assert_eq!(delta.scroll, 1);
-    assert_eq!(delta.changed_rows().collect::<Vec<_>>(), vec![2]);
+    let cursors = [VisualCursor { anchor: 9, head: 9, ..VisualCursor::default() }];
+    let view = |page| PageView { page, cursors: &cursors, primary: 0 };
+    assert_eq!(view(&scrolled).scroll_from(&view(&page)), Some(1));
+    assert_eq!(view(&scrolled).rows_to_paint(&view(&page), 1).collect::<Vec<_>>(), vec![2]);
     let mut resized_key = key;
     resized_key.geometry.columns = 6;
     resized_key.layout_generation += 1;

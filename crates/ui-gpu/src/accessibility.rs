@@ -701,7 +701,8 @@ impl Snapshot {
 
 impl App {
     pub(super) fn accessibility_sync(&mut self) {
-        if !std::mem::take(&mut self.accessibility_dirty) {
+        // Text that is a moment away is not text that is gone.
+        if self.wrap_holds_frame() || !std::mem::take(&mut self.accessibility_dirty) {
             return;
         }
         if self.accessibility.as_ref().is_some_and(|host| host.active) {

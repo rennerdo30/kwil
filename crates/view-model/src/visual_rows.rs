@@ -22,8 +22,8 @@ use std::{
     },
 };
 pub use task::{
-    CooperativeSource, Provenance, SourceMetadata, TaskBytes, TaskError, TaskOutput, TaskPoll, TaskRequest, TaskStep,
-    VisualTask, WorkCredit,
+    CooperativeSource, PageTop, Provenance, SourceMetadata, TaskBytes, TaskError, TaskOutput, TaskPoll, TaskRequest,
+    TaskStep, VisualTask, WorkCredit,
 };
 #[cfg(test)]
 use unicode_width::UnicodeWidthStr;
@@ -60,7 +60,20 @@ pub enum WrapError {
 }
 impl fmt::Display for WrapError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{self:?}")
+        // Shown to the user after "Couldn't ...:", so no type names here.
+        match self {
+            Self::Io(error) => write!(f, "{error}"),
+            Self::Source(InputError::Io(error)) => write!(f, "{error}"),
+            Self::Source(InputError::SourceChanged) => f.write_str("the file changed on disk"),
+            Self::Admission(_) => f.write_str("there is too much text for one screen"),
+            Self::Stale | Self::Cancelled => f.write_str("the text has just changed"),
+            Self::Busy => f.write_str("the text is still being prepared"),
+            Self::Closed => f.write_str("word wrap is off"),
+            Self::TimedOut | Self::ThreadExitPending => f.write_str("it took too long"),
+            Self::Source(_) | Self::Invalid(_) | Self::NativeExit(_) | Self::WorkerPanicked => {
+                f.write_str("something went wrong")
+            }
+        }
     }
 }
 impl std::error::Error for WrapError {}
@@ -433,30 +446,6 @@ pub struct ScrollExtent {
     pub exact_visual_total: bool,
 }
 
-/// Allocation-free damage description for both hosts. `scroll` is visual-row
-/// displacement; overlays add their own bounded cursor/search/syntax damage.
-pub struct PageDelta<'a> {
-    pub full: bool,
-    pub scroll: i64,
-    previous: Option<&'a LayoutPage>,
-    current: &'a LayoutPage,
-}
-impl PageDelta<'_> {
-    pub fn changed_rows(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..usize::from(self.current.key.geometry.rows)).filter(move |&row| {
-            if self.full {
-                return true;
-            }
-            let Some(previous) = self.previous else { return true };
-            let before = row as i64 + self.scroll;
-            before < 0
-                || before >= previous.rows.len() as i64
-                || row >= self.current.rows.len()
-                || !self.current.same_row(row, previous, before as usize)
-        })
-    }
-}
-
 pub struct LayoutPage {
     pub key: LayoutKey,
     pub anchor: TopAnchor,
@@ -465,6 +454,8 @@ pub struct LayoutPage {
     syntax: AccountedVec<Range<u64>>,
     pub at_start: bool,
     pub at_end: bool,
+    /// Bytes between the start of the first row's logical line and that row.
+    pub top_offset: u64,
     _aggregate_header: AllocationCharge,
     _header: AllocationCharge,
 }
@@ -479,51 +470,6 @@ impl fmt::Debug for LayoutPage {
     }
 }
 impl LayoutPage {
-    pub fn delta_from<'a>(&'a self, previous: Option<&'a Self>) -> PageDelta<'a> {
-        let mut delta = PageDelta { full: true, scroll: 0, previous, current: self };
-        let Some(previous) = previous.filter(|previous| previous.key == self.key) else { return delta };
-        let candidate = self
-            .rows
-            .first()
-            .and_then(|first| {
-                previous.rows.iter().position(|row| {
-                    row.logical_line == first.logical_line && row.source_coverage == first.source_coverage
-                })
-            })
-            .map(|index| index as i64)
-            .or_else(|| {
-                previous
-                    .rows
-                    .first()
-                    .and_then(|first| {
-                        self.rows.iter().position(|row| {
-                            row.logical_line == first.logical_line && row.source_coverage == first.source_coverage
-                        })
-                    })
-                    .map(|index| -(index as i64))
-            });
-        let Some(scroll) = candidate else { return delta };
-        if scroll.unsigned_abs() >= u64::from(self.key.geometry.rows.max(1)) {
-            return delta;
-        }
-        let translation = (0..self.rows.len()).all(|row| {
-            let before = row as i64 + scroll;
-            before < 0 || before >= previous.rows.len() as i64 || self.same_row(row, previous, before as usize)
-        });
-        if translation {
-            delta.full = false;
-            delta.scroll = scroll;
-        }
-        delta
-    }
-    fn same_row(&self, row: usize, previous: &Self, before: usize) -> bool {
-        let (current, old) = (&self.rows[row], &previous.rows[before]);
-        current.logical_line == old.logical_line
-            && current.source_coverage == old.source_coverage
-            && current.continuation == old.continuation
-            && current.hard_line_end == old.hard_line_end
-            && self.atoms(row) == previous.atoms(before)
-    }
     pub fn rows(&self) -> &[VisualRow] {
         &self.rows
     }
@@ -585,6 +531,39 @@ impl LayoutPage {
         }
         Some(SourcePoint { byte: r.source_coverage.end, affinity: CaretAffinity::Upstream })
     }
+    /// The row a caret at this point belongs to, or None when that row is above
+    /// or below this page. The same rule as the worker's own search for a row.
+    pub fn row_of(&self, point: SourcePoint) -> Option<usize> {
+        let row = self.rows.iter().position(|row| {
+            row.source_coverage.start <= point.byte
+                && (point.byte < row.source_coverage.end
+                    || point.byte == row.source_coverage.end
+                        && (row.hard_line_end || point.affinity == CaretAffinity::Upstream))
+        })?;
+        // The end of the row above, which is not on this page.
+        let above = self.rows[row].continuation
+            && point.affinity == CaretAffinity::Upstream
+            && point.byte == self.rows[row].source_coverage.start;
+        (!above).then_some(row)
+    }
+    /// The row `count` rows further that is on this page too, stopping at the
+    /// first and last row of the document.
+    pub fn row_beside(&self, row: usize, motion: VisualMotion, count: u32) -> Option<usize> {
+        let (down, step) = match motion {
+            VisualMotion::Up => (false, 1),
+            VisualMotion::Down => (true, 1),
+            VisualMotion::PageUp => (false, u64::from(self.key.geometry.rows)),
+            VisualMotion::PageDown => (true, u64::from(self.key.geometry.rows)),
+        };
+        let distance = usize::try_from(u64::from(count.max(1)) * step).ok()?;
+        let last = self.rows.len().checked_sub(1)?;
+        if down {
+            let target = row.saturating_add(distance);
+            (target <= last || self.at_end).then_some(target.min(last))
+        } else {
+            (row >= distance || self.at_start).then_some(row.saturating_sub(distance))
+        }
+    }
     pub fn source_to_screen(&self, byte: u64, affinity: CaretAffinity) -> Option<VisualPoint> {
         for (row, r) in self.rows.iter().enumerate() {
             if byte < r.source_coverage.start || byte > r.source_coverage.end {
@@ -617,6 +596,103 @@ impl LayoutPage {
     }
     pub fn scroll_extent(&self, source_total: u64) -> ScrollExtent {
         ScrollExtent { source_position: self.anchor.source_byte, source_total, exact_visual_total: false }
+    }
+}
+
+/// What a frontend shows of the cursors on one page.
+#[derive(Clone, Copy)]
+pub struct PageView<'a> {
+    pub page: &'a LayoutPage,
+    pub cursors: &'a [VisualCursor],
+    pub primary: usize,
+}
+impl PageView<'_> {
+    /// How far the rows moved up between two pages of one document in the same
+    /// window, or None when they share too little to copy.
+    pub fn scroll_from(&self, old: &PageView<'_>) -> Option<i64> {
+        let (key, old_key) = (self.page.key, old.page.key);
+        if key.geometry != old_key.geometry
+            || key.source.document_id != old_key.source.document_id
+            || key.source.incarnation != old_key.source.incarnation
+        {
+            return None;
+        }
+        let find = |rows: &[VisualRow], first: &VisualRow| {
+            let same = |row: &VisualRow| {
+                row.logical_line == first.logical_line && row.ordinal_in_line == first.ordinal_in_line
+            };
+            rows.iter().position(same).map(|row| row as i64)
+        };
+        let (rows, old_rows) = (self.page.rows(), old.page.rows());
+        find(old_rows, rows.first()?).or_else(|| Some(-find(rows, old_rows.first()?)?))
+    }
+    /// Whether the row belongs to the line of the main caret. None when that
+    /// caret is below the page and its line may reach up into it.
+    fn active(&self, row: usize) -> Option<bool> {
+        let (rows, row) = (self.page.rows(), &self.page.rows()[row]);
+        let head = self.cursors.get(self.primary)?;
+        let point = SourcePoint { byte: head.head, affinity: head.head_affinity };
+        if let Some(caret) = self.page.row_of(point) {
+            return Some(rows[caret].logical_line == row.logical_line);
+        }
+        let (first, last) = (rows.first()?, rows.last()?);
+        if head.head <= first.source_coverage.start {
+            let line_start = first.source_coverage.start - self.page.top_offset;
+            return Some(head.head >= line_start && row.logical_line == first.logical_line);
+        }
+        (last.hard_line_end || row.logical_line != last.logical_line).then_some(false)
+    }
+    /// Selected cells and caret of every cursor that touches the row.
+    fn marks(&self, row: usize) -> impl Iterator<Item = (Option<Range<u16>>, Option<u16>)> + '_ {
+        let coverage = self.page.rows()[row].source_coverage.clone();
+        self.cursors.iter().filter_map(move |cursor| {
+            let selected = cursor.anchor.min(cursor.head)..cursor.anchor.max(cursor.head);
+            if selected.end < coverage.start || selected.start > coverage.end {
+                return None;
+            }
+            let mut cells = self.page.selection_cells(row, selected);
+            let cells = cells.next().map(|first| first.start..cells.last().map_or(first.end, |last| last.end));
+            let caret = self
+                .page
+                .source_to_screen(cursor.head, cursor.head_affinity)
+                .filter(|point| point.row == row)
+                .map(|point| point.cell);
+            (cells.is_some() || caret.is_some()).then_some((cells, caret))
+        })
+    }
+    /// The row looks as `before` looked in `old`: same text in the same cells,
+    /// line number, selection, caret and active line. Source offsets may differ.
+    fn row_looks_like(&self, row: usize, old: &PageView<'_>, before: usize) -> bool {
+        let (Some(new_row), Some(old_row)) = (self.page.rows().get(row), old.page.rows().get(before)) else {
+            return false;
+        };
+        let (atoms, old_atoms) = (self.page.atoms(row), old.page.atoms(before));
+        let active = self.active(row);
+        new_row.logical_line == old_row.logical_line
+            && new_row.continuation == old_row.continuation
+            && atoms.len() == old_atoms.len()
+            && atoms.iter().zip(old_atoms).all(|(a, b)| {
+                a.cells == b.cells
+                    && a.kind == b.kind
+                    && a.tab == b.tab
+                    && a.whitespace == b.whitespace
+                    && a.text() == b.text()
+            })
+            && active.is_some()
+            && active == old.active(before)
+            && self.marks(row).eq(old.marks(before))
+    }
+    /// Rows to paint when this view replaces `old`, whose rows moved up by
+    /// `scroll`. Rows below both pages are empty in both.
+    pub fn rows_to_paint<'a>(&'a self, old: &'a PageView<'a>, scroll: i64) -> impl Iterator<Item = usize> + 'a {
+        (0..usize::from(self.page.key.geometry.rows)).filter(move |&row| {
+            let before = row as i64 + scroll;
+            let (rows, old_rows) = (self.page.rows().len(), old.page.rows().len() as i64);
+            if row >= rows && before >= old_rows && before < i64::from(old.page.key.geometry.rows) {
+                return false;
+            }
+            before < 0 || before >= old_rows || !self.row_looks_like(row, old, before as usize)
+        })
     }
 }
 
@@ -1326,6 +1402,7 @@ impl LayoutEngine {
             )?,
             at_start: false,
             at_end: false,
+            top_offset: 0,
             _header: header,
             _aggregate_header: aggregate_header,
         };
@@ -1482,6 +1559,10 @@ impl CursorSet {
     }
     pub fn cursors(&self) -> &[VisualCursor] {
         &self.cursors
+    }
+    /// These cursors as `page` shows them.
+    pub fn on<'a>(&'a self, page: &'a LayoutPage) -> PageView<'a> {
+        PageView { page, cursors: &self.cursors, primary: self.primary }
     }
     pub fn retained_bytes(&self) -> usize {
         self.cursors.bytes()
@@ -2171,7 +2252,7 @@ impl LayoutEngine {
         command: NavigationCommand,
         control: &dyn LayoutControl,
     ) -> WrapResult<ResolvedNavigation> {
-        match fixtures::borrowed(self, source, TaskRequest::Navigate { fence, expected, command }, control)?
+        match fixtures::borrowed(self, source, TaskRequest::Navigate { fence, expected, command, top: None }, control)?
             .into_navigation()
         {
             ControlFlow::Continue(navigation) => Ok(navigation),

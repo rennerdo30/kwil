@@ -2569,35 +2569,14 @@ impl App {
         self.palette_redraw();
     }
 
-    pub(super) fn settings_key(&mut self, event: &KeyEvent) -> bool {
+    pub(super) fn settings_key(&mut self, event: &HostKey<'_>) -> bool {
         if !self.settings_open() {
             return false;
         }
-        if event.state == ElementState::Pressed
-            && !matches!(
-                event.logical_key,
-                Key::Named(
-                    NamedKey::Shift
-                        | NamedKey::Control
-                        | NamedKey::Alt
-                        | NamedKey::AltGraph
-                        | NamedKey::Super
-                        | NamedKey::Meta
-                        | NamedKey::CapsLock
-                        | NamedKey::NumLock
-                        | NamedKey::ScrollLock
-                        | NamedKey::Fn
-                        | NamedKey::FnLock
-                )
-            )
-        {
+        if !input::modifier(&event.logical_key) {
             self.settings_view.keyboard_focus = true;
         }
         if let Some(mut combo) = self.settings_view.combo.take() {
-            if event.state != ElementState::Pressed {
-                self.settings_view.combo = Some(combo);
-                return true;
-            }
             if combo.epoch != self.settings_epoch {
                 self.palette_redraw();
                 return true;
@@ -2648,7 +2627,7 @@ impl App {
             confirming: host.panel_is_confirming(),
             repeat: event.repeat,
         };
-        match key_route(&event.logical_key, event.text.as_deref(), self.mods, self.composing, mode) {
+        match key_route(&event.logical_key, event.text, self.mods, self.composing, mode) {
             KeyRoute::Panel(input) => self.settings_panel_input(input),
             KeyRoute::Settings(input) => self.settings_input(input),
             KeyRoute::ReviewPage(forward) => {

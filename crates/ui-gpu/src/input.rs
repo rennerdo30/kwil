@@ -1,7 +1,7 @@
 //! Logical input translation. IME commits bypass shortcut interpretation.
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Command(&'static str),
     Text(String),
@@ -100,6 +100,26 @@ pub fn commit(text: String, path: &mut Option<String>, insert_mode: bool) -> Opt
     } else {
         None
     }
+}
+
+/// A key that does nothing without another one.
+pub(super) fn modifier(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Named(
+            NamedKey::Shift
+                | NamedKey::Control
+                | NamedKey::Alt
+                | NamedKey::AltGraph
+                | NamedKey::Super
+                | NamedKey::Meta
+                | NamedKey::CapsLock
+                | NamedKey::NumLock
+                | NamedKey::ScrollLock
+                | NamedKey::Fn
+                | NamedKey::FnLock
+        )
+    )
 }
 
 pub fn translate(key: &Key, text: Option<&str>, mods: ModifiersState, composing: bool) -> Option<Action> {

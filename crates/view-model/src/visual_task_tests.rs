@@ -366,7 +366,12 @@ fn full_ordered_navigation_matches_affinity_goals_and_primary() {
             let reference = engine.reference_navigate(fence, &reference, expected, command, &NoCancellation).unwrap();
             let budget = AllocationBudget::default();
             let expected = CursorSet::new(&budget, &cursors, 1).unwrap();
-            let task = begin(Bytes::new(key, text, 1), TaskRequest::Navigate { fence, expected, command }, budget, 1);
+            let task = begin(
+                Bytes::new(key, text, 1),
+                TaskRequest::Navigate { fence, expected, command, top: None },
+                budget,
+                1,
+            );
             let (_, _, request, output) = run(task, ReadWork::new(1, 1));
             assert!(request.is_none());
             let ControlFlow::Continue(actual) = output.into_navigation() else { panic!("navigation output") };
@@ -746,8 +751,12 @@ fn output_wrong_tag_returns_complete_page_and_navigation_ownership_with_charge()
     let expected = CursorSet::new(&budget, &[cursor], 0).unwrap();
     let fence = NavigationFence { key, cursor_set_generation: 23, intent_generation: 29 };
     let command = NavigationCommand { motion: VisualMotion::Down, count: 1, extend: false };
-    let task =
-        begin(Bytes::new(key, b"abcd\nefgh", 1), TaskRequest::Navigate { fence, expected, command }, budget.clone(), 1);
+    let task = begin(
+        Bytes::new(key, b"abcd\nefgh", 1),
+        TaskRequest::Navigate { fence, expected, command, top: None },
+        budget.clone(),
+        1,
+    );
     let (_, _, _, output) = run(task, ReadWork::new(1, 1));
     let before = budget.retained_bytes();
     let carrier_charge = output._header.reserved_bytes();

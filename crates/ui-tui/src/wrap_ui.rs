@@ -8,21 +8,21 @@
 //! carry no owner; the frontend's one bounded receiver restores settlement.
 
 use super::theme_ui;
+use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 #[cfg(test)]
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
-use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use kwil_view_model::workspace_wrap::{WorkspaceWrap, WorkspaceWrapSettlementState, WorkspaceWrapSettlementTicket};
 use kwil_view_model::{
     Editor,
     highlighting::Span,
     visual_rows::{
-        AllocationBudget, AtomKind, CaretAffinity, LayoutKey, LayoutPage, SourcePoint, TopAnchor, VisualMotion,
-        WrapError, WrapResult,
+        AllocationBudget, AtomKind, CaretAffinity, LayoutKey, LayoutPage, PageView, SourcePoint, TopAnchor,
+        VisualMotion, WrapError, WrapResult,
     },
     wrap_host::{
         WrapHost, WrapHostAvailability, WrapHostContext, WrapHostInputError, WrapHostSettlementTicket, WrapHostSync,
     },
-    wrap_session::{CancelReason, CancelledInputs, MutationGate},
+    wrap_session::{CancelReason, CancelledInputs, MutationGate, SLOW_PAGE},
 };
 #[cfg(test)]
 use kwil_view_model::{
@@ -229,7 +229,7 @@ impl Host {
         if self.owns_body() && !self.synchronized { MutationGate::RefusedPending } else { self.shared.mutation_gate() }
     }
     pub fn cancel(&mut self) -> CancelledInputs {
-        self.shared.cancel(CancelReason::Escape)
+        self.shared.cancel_steps(CancelReason::Escape)
     }
     pub fn retry_relative(&mut self) -> WrapResult<()> {
         self.shared.retry_relative()
@@ -302,7 +302,7 @@ impl Host {
         };
         self.command(id, 1, key.modifiers.contains(KeyModifiers::SHIFT))
     }
-    pub fn mouse(&mut self, event: MouseEvent) -> Input {
+    pub fn mouse(&mut self, editor: Option<&mut Editor>, event: MouseEvent) -> Input {
         if self.input_blocked || !self.owns_body() {
             return Input::Pass;
         }
@@ -323,7 +323,8 @@ impl Host {
             MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left) => {
                 let extend =
                     event.modifiers.contains(KeyModifiers::SHIFT) || matches!(event.kind, MouseEventKind::Drag(_));
-                match self.shared.hit(row, cell, extend) {
+                let hit = editor.ok_or(WrapError::Busy).and_then(|editor| self.shared.hit(editor, row, cell, extend));
+                match hit {
                     Ok(()) => Input::Accepted,
                     Err(error) => Input::Refused(WrapHostInputError::Wrap(error)),
                 }
@@ -348,7 +349,8 @@ impl Host {
                 buffer[(x, y)].set_style(theme_ui::base());
             }
         }
-        let Some(page) = self.page() else {
+        // While a new page takes long this is the one from before the edit.
+        let Some(PageView { page, cursors, primary }) = self.shared.on_screen().filter(|_| self.synchronized) else {
             return true;
         };
         let valid_paint = paint.key == page.key;
@@ -403,7 +405,7 @@ impl Host {
                         style = style.bg(CURRENT_SEARCH);
                     }
                 }
-                if let Some(cursors) = self.shared.visual_cursors() {
+                {
                     let index = cursors.partition_point(|cursor| cursor.anchor.max(cursor.head) <= atom.source.start);
                     if cursors[index..]
                         .iter()
@@ -431,11 +433,8 @@ impl Host {
             }
         }
         if !self.input_blocked
-            && let Some(primary) = self
-                .shared
-                .primary_index()
-                .and_then(|index| self.shared.visual_cursors().and_then(|cursors| cursors.get(index)))
-            && let Some(point) = self.shared.caret(primary.head, primary.head_affinity)
+            && let Some(primary) = cursors.get(primary)
+            && let Some(point) = page.source_to_screen(primary.head, primary.head_affinity)
         {
             let x = self.geometry.text.x.saturating_add(point.cell.min(self.geometry.text.width.saturating_sub(1)));
             let y = self.geometry.text.y.saturating_add(point.row as u16);
@@ -521,6 +520,10 @@ pub(super) struct Runtime {
     syntax_fence: Option<(WrapHostContext, TopAnchor, kwil_view_model::highlighting::LanguageChoice)>,
     progress: Option<(u64, u64)>,
     closed: bool,
+    /// The page takes long or failed: draw without it.
+    slow: bool,
+    /// Since when drawing waits for the next page.
+    held: Option<std::time::Instant>,
 }
 impl Runtime {
     pub fn new(host: Host) -> Self {
@@ -534,6 +537,8 @@ impl Runtime {
             syntax_fence: None,
             progress: None,
             closed: false,
+            slow: false,
+            held: None,
         }
     }
     pub fn attach(&mut self, view: &mut kwil_view_model::Workspace) -> WrapResult<()> {
@@ -542,6 +547,32 @@ impl Runtime {
     }
     pub fn host(&self) -> Option<&Host> {
         self.host.as_ref()
+    }
+    /// The page after an edit is a moment away. Drawing waits for it, so the
+    /// rows never lose their text or colours in between.
+    pub fn holds_frame(&mut self) -> bool {
+        let kept = self.host().is_some_and(|host| host.synchronized && host.shared.keeps_rows());
+        let holds = !self.slow && kept && self.held.is_none_or(|since| since.elapsed() < SLOW_PAGE);
+        if holds {
+            self.held.get_or_insert_with(std::time::Instant::now);
+        }
+        holds
+    }
+    /// This input needs a page or a cursor position that is not there yet.
+    pub fn waits(&self, event: &Event) -> bool {
+        let Some(host) = self.host().filter(|host| host.owns_body() && !host.input_blocked && !self.closed) else {
+            return false;
+        };
+        let moving = self.gate() == MutationGate::RefusedPending;
+        match event {
+            Event::Key(_) => moving,
+            Event::Paste(_) => moving,
+            Event::Mouse(mouse) => {
+                let text = matches!(mouse.kind, MouseEventKind::Down(_) | MouseEventKind::Drag(_));
+                text && (moving || !self.slow && host.page().is_none())
+            }
+            _ => false,
+        }
     }
     pub fn suspend_syntax(&mut self) {
         self.syntax_fence = None;
@@ -616,9 +647,7 @@ impl Runtime {
         };
         if external_reveal
             && sync.availability == WrapHostAvailability::Ready
-            && let Some(editor) = view.editor()
-            && let Err(error) = host
-                .request_reveal(SourcePoint { byte: editor.primary_cursor().head, affinity: CaretAffinity::Downstream })
+            && let Err(error) = host.shared.reveal_cursor()
         {
             return Self::feedback(view, &error);
         }
@@ -630,8 +659,16 @@ impl Runtime {
             ));
             changed = true;
         }
-        if let Err(error) = source.lend_source(view, context, host.shared_mut()) {
-            changed |= Self::feedback(view, &error);
+        if host.synchronized
+            && let Some(editor) = view.editor_mut()
+        {
+            changed |= host.shared.answer_steps(editor);
+        }
+        changed |= host.shared.take_changed().is_some();
+        match source.lend_source(view, context, host.shared_mut()) {
+            // The step above moved a cursor; the next event brings the context.
+            Ok(()) | Err(WrapError::Stale | WrapError::Busy) => {}
+            Err(error) => changed |= Self::feedback(view, &error),
         }
         changed
     }
@@ -642,6 +679,10 @@ impl Runtime {
         let (Some(host), Some(source)) = (&mut self.host, &mut self.source) else { return false };
         match source.drain_host(host.shared_mut(), view.editor_mut()) {
             Ok(update) => {
+                self.slow |= update.progress.is_some() || update.failure.is_some();
+                if update.publication.is_some() {
+                    (self.slow, self.held) = (false, None);
+                }
                 let mut changed = update.publication.is_some() || update.progress.is_some();
                 if update.publication.is_some() {
                     if let Some((scanned, target)) = self.progress.take()
@@ -669,6 +710,11 @@ impl Runtime {
         self.host
             .as_mut()
             .map_or(Input::Refused(WrapHostInputError::Wrap(WrapError::Closed)), |host| host.command(id, count, extend))
+    }
+    pub fn drop_failed(&mut self) {
+        if !self.closed && self.gate() == MutationGate::RefusedFailed {
+            self.cancel();
+        }
     }
     pub fn cancel(&mut self) {
         if let Some(host) = &mut self.host {
@@ -698,8 +744,8 @@ impl Runtime {
         self.rollback_error = None;
         Ok(())
     }
-    pub fn mouse(&mut self, event: MouseEvent) -> Input {
-        self.host.as_mut().map_or(Input::Pass, |host| host.mouse(event))
+    pub fn mouse(&mut self, view: &mut kwil_view_model::Workspace, event: MouseEvent) -> Input {
+        self.host.as_mut().map_or(Input::Pass, |host| host.mouse(view.editor_mut(), event))
     }
     pub fn scroll_rows(&mut self, delta: i64) -> Input {
         let Some(host) = self.host.as_mut() else {
@@ -1885,32 +1931,54 @@ mod tests {
         let text = fixture.host().geometry().text;
         let mouse = |x, y, kind| MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE };
         assert!(matches!(
-            fixture.host_mut().mouse(mouse(text.x - 1, text.y, MouseEventKind::Down(MouseButton::Left))),
+            fixture
+                .host
+                .as_mut()
+                .unwrap()
+                .mouse(Some(&mut fixture.editor), mouse(text.x - 1, text.y, MouseEventKind::Down(MouseButton::Left))),
             Input::Pass
         ));
         assert!(matches!(
-            fixture.host_mut().mouse(mouse(text.right(), text.y, MouseEventKind::Down(MouseButton::Left))),
+            fixture
+                .host
+                .as_mut()
+                .unwrap()
+                .mouse(Some(&mut fixture.editor), mouse(text.right(), text.y, MouseEventKind::Down(MouseButton::Left))),
             Input::Pass
         ));
         assert!(matches!(
-            fixture.host_mut().mouse(mouse(text.x + 1, text.y, MouseEventKind::Down(MouseButton::Left))),
+            fixture
+                .host
+                .as_mut()
+                .unwrap()
+                .mouse(Some(&mut fixture.editor), mouse(text.x + 1, text.y, MouseEventKind::Down(MouseButton::Left))),
             Input::Accepted
         ));
-        assert_eq!(fixture.host().mutation_gate(), MutationGate::RefusedPending);
-        let _ = fixture.publication();
+        assert_eq!(fixture.host().mutation_gate(), MutationGate::Allowed);
+        assert!(!fixture.host().needs_source(), "the page on screen answers a click");
         assert_eq!(
             fixture.editor.primary_cursor().head,
             0,
             "wide-cell interior hits the complete source cluster start"
         );
         assert!(matches!(
-            fixture.host_mut().mouse(mouse(text.x + 2, text.y, MouseEventKind::Down(MouseButton::Left))),
+            fixture
+                .host
+                .as_mut()
+                .unwrap()
+                .mouse(Some(&mut fixture.editor), mouse(text.x + 2, text.y, MouseEventKind::Down(MouseButton::Left))),
             Input::Accepted
         ));
-        let _ = fixture.publication();
         assert_eq!(fixture.editor.primary_cursor().head, 3, "tab uses its one-byte source endpoint");
-        assert!(matches!(fixture.host_mut().mouse(mouse(text.x, text.y, MouseEventKind::ScrollDown)), Input::Accepted));
-        assert_eq!(fixture.host().mutation_gate(), MutationGate::RefusedPending);
+        assert!(matches!(
+            fixture
+                .host
+                .as_mut()
+                .unwrap()
+                .mouse(Some(&mut fixture.editor), mouse(text.x, text.y, MouseEventKind::ScrollDown)),
+            Input::Accepted
+        ));
+        assert_eq!(fixture.host().mutation_gate(), MutationGate::Allowed, "scrolling does not hold up typing");
         let _ = fixture.publication();
     }
 
@@ -1927,13 +1995,14 @@ mod tests {
         assert_eq!(primary.head, 9);
         assert_eq!(primary.head_affinity, CaretAffinity::Upstream);
         let page = fixture.host().page().unwrap();
-        assert_eq!(page.rows()[0].source_coverage, 5..9);
-        assert_eq!(page.rows()[1].source_coverage, 9..13);
+        assert_eq!(page.rows()[0].source_coverage, 0..4, "the page stays where it is");
+        assert_eq!(page.rows()[1].source_coverage, 5..9);
+        assert_eq!(page.rows()[2].source_coverage, 9..13);
         let mut terminal = Terminal::new(TestBackend::new(24, 8)).unwrap();
         fixture.paint(&mut terminal, &Paint::empty(page.key));
         assert_eq!(
             terminal.backend().cursor_position(),
-            ratatui::layout::Position::new(13, 1),
+            ratatui::layout::Position::new(13, 2),
             "terminal margin clamps the caret on its upstream row, never the next continuation"
         );
     }
@@ -1944,12 +2013,15 @@ mod tests {
         fixture.fill();
         let text = fixture.host().geometry().text;
         assert!(matches!(
-            fixture.host_mut().mouse(MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: text.x,
-                row: text.y,
-                modifiers: KeyModifiers::NONE
-            }),
+            fixture.host.as_mut().unwrap().mouse(
+                Some(&mut fixture.editor),
+                MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: text.x,
+                    row: text.y,
+                    modifiers: KeyModifiers::NONE
+                }
+            ),
             Input::Accepted
         ));
         let publication = fixture.publication();
