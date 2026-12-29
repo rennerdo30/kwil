@@ -844,7 +844,7 @@ impl App {
                 self.markdown.scroll = if old == self.view.top() { offset } else { offset.saturating_sub(height) };
             }
         } else {
-            if !self.wrap_scroll_rows(-1, 0) {
+            if !self.wrap_scroll_rows(-1) {
                 self.view.scroll(-1);
             }
             self.markdown.scroll = 0;

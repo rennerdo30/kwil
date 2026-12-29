@@ -383,6 +383,14 @@ impl App {
         }
         self.request_frame();
     }
+    /// Escape in the text closes an open search before it changes the cursors.
+    pub(super) fn search_escape(&mut self) -> bool {
+        let open = self.search_panel.is_open();
+        if open {
+            self.search_input(SearchInput::Cancel);
+        }
+        open
+    }
     /// Follow the pointer while the top edge of the docked panel is dragged.
     pub(super) fn search_dock_drag(&mut self) -> bool {
         let Some(grip) = self.search_view.dock.drag else { return false };
@@ -1317,23 +1325,40 @@ pub(crate) mod host_dispatch_tests {
         press(app, Key::Named(key), None, if shift { ModifiersState::SHIFT } else { ModifiersState::empty() });
     }
     #[test]
-    fn escape_closes_the_panel_first_then_a_shortcut_then_the_extra_cursors() {
-        let (mut app, _rx) = host("one\ntwo\nthree");
-        let several = |app: &mut App| {
-            let cursors = [0, 4, 8].map(kwil_view_model::Cursor::caret).to_vec();
-            app.view.editor_mut().unwrap().set_cursors(cursors, 1).unwrap();
-        };
-        let count = |app: &App| app.view.editor().unwrap().cursors().len();
-        assert!(app.dispatch_search("search.find"));
-        several(&mut app);
-        named(&mut app, NamedKey::Escape, false);
-        assert_eq!((app.search_panel.is_open(), count(&app)), (false, 3), "the panel keeps its Escape");
-        press(&mut app, Key::Character("k".into()), None, ModifiersState::CONTROL);
-        named(&mut app, NamedKey::Escape, false);
-        assert_eq!(count(&app), 3, "a begun shortcut is cancelled first");
-        named(&mut app, NamedKey::Escape, false);
-        assert_eq!(count(&app), 1);
-        assert_eq!(app.view.editor().unwrap().primary_cursor().head, 4, "the main cursor stays");
+    fn escape_ends_the_search_then_a_begun_command_then_the_extra_cursors() {
+        use kwil_core_commands::Preset;
+        let begun = [(Preset::VsCode, vec!["ctrl+k"]), (Preset::Vim, vec!["d", "3", "\"", "g"])];
+        for (preset, begun) in begun {
+            for search in ["search.find", "search.findInFiles"] {
+                let (mut app, _rx) = host("one\ntwo\nthree");
+                app.settings.keymap = preset;
+                let cursors = [0, 4, 8].map(kwil_view_model::Cursor::caret).to_vec();
+                app.view.editor_mut().unwrap().set_cursors(cursors, 1).unwrap();
+                let count = |app: &App| app.view.editor().unwrap().cursors().len();
+                // With the keyboard in the search, and after a click into the text.
+                for in_text in [false, true] {
+                    assert!(app.dispatch_search(search));
+                    if in_text {
+                        app.search_unfocus();
+                    }
+                    named(&mut app, NamedKey::Escape, false);
+                    let state = (app.search_panel.is_open(), count(&app));
+                    assert_eq!(state, (false, 3), "{preset:?} {search}, keyboard in the text: {in_text}");
+                }
+                for keys in &begun {
+                    let (key, mods) = keys
+                        .strip_prefix("ctrl+")
+                        .map_or((*keys, ModifiersState::empty()), |key| (key, ModifiersState::CONTROL));
+                    press(&mut app, Key::Character(key.into()), Some(key).filter(|_| mods.is_empty()), mods);
+                    named(&mut app, NamedKey::Escape, false);
+                    assert_eq!(count(&app), 3, "{preset:?}: {keys} is cancelled first");
+                }
+                named(&mut app, NamedKey::Escape, false);
+                assert_eq!(count(&app), 1);
+                assert_eq!(app.view.editor().unwrap().primary_cursor().head, 4, "the main cursor stays");
+                assert_eq!(bytes(&app), b"one\ntwo\nthree");
+            }
+        }
     }
 
     pub(crate) fn text(app: &mut App, value: &str) {

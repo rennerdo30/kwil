@@ -55,7 +55,9 @@ impl App {
         }
     }
     pub(super) fn surface_at(&self, point: (usize, usize)) -> Layer {
-        TOP_DOWN.into_iter().find(|surface| self.surface_takes(*surface, point)).unwrap_or(Layer::Page)
+        let surface = TOP_DOWN.into_iter().find(|surface| self.surface_takes(*surface, point)).unwrap_or(Layer::Page);
+        // A drag that began in the text keeps the pointer, also over the search.
+        if surface == Layer::Search && self.selecting { Layer::Page } else { surface }
     }
     /// Something is open above the search surface, over it or beside it.
     pub(super) fn search_covered(&self) -> bool {
@@ -142,6 +144,112 @@ mod tests {
         app.pointer = (area.x + 5, area.y - 5);
         assert_eq!(app.surface_at(app.pointer), Layer::Page);
         document_ui::fixtures::settle_app(app);
+    }
+
+    #[test]
+    fn nothing_in_the_text_reacts_under_an_open_surface() {
+        let mut app = crate::aids_ui::tests::app(&"0123456789 line\n".repeat(60), 30);
+        app.chrome_frame = Some(app.tab_frame());
+        let find: Cover = (
+            Layer::Search,
+            |app| {
+                assert!(app.dispatch_search("search.find"));
+                app.search_area = Some(Rect { x: 0, y: 0, w: 600, h: 300 });
+            },
+            |app| app.close_search(),
+        );
+        for (surface, open, close) in COVERS.into_iter().chain([find]) {
+            for mods in [ModifiersState::empty(), ModifiersState::ALT, ModifiersState::SHIFT] {
+                let body = app.body_area();
+                let state = |app: &App| {
+                    let editor = app.view.editor().unwrap();
+                    (editor.cursors().to_vec(), app.selecting, app.drag.is_some(), app.view.top(), app.edge_scroll_at)
+                };
+                app.mods = mods;
+                // In the text, and on its scrollbar.
+                for x in [body.x + 100, body.x + body.width - 3] {
+                    app.pointer = (x, body.y + 50);
+                    open(&mut app);
+                    assert_eq!(app.surface_at(app.pointer), surface);
+                    let before = state(&app);
+                    app.text_press();
+                    assert_eq!(state(&app), before, "{surface:?} {mods:?}");
+                    close(&mut app);
+                }
+            }
+            // Something opens while the text is being dragged: the drag ends.
+            app.mods = ModifiersState::empty();
+            app.pointer = (app.body_area().x + 100, app.body_area().y + 50);
+            app.text_press();
+            assert!(app.selecting, "{surface:?} is closed again");
+            if surface != Layer::Search {
+                app.pointer = (app.pointer.0, app.size.1 - 1);
+                app.text_drag_to();
+                open(&mut app);
+                app.selecting = true;
+                let now = std::time::Instant::now();
+                app.edge_scroll(now);
+                app.edge_scroll(now + std::time::Duration::from_secs(1));
+                app.text_drag_to();
+                assert_eq!((app.selecting, app.view.top(), app.edge_scroll_at), (false, 0, None), "{surface:?}");
+                close(&mut app);
+            }
+            app.text_release();
+        }
+    }
+
+    #[test]
+    fn a_text_drag_over_the_search_stays_a_text_drag() {
+        for command in ["search.find", "search.findInFiles"] {
+            for alt in [false, true] {
+                let mut app = crate::aids_ui::tests::app(&"0123456789 line\n".repeat(60), 30);
+                assert!(app.dispatch_search(command));
+                app.search_unfocus();
+                app.chrome_frame = Some(app.tab_frame());
+                let body = app.body_area();
+                let area = if app.search_covers_text() {
+                    Rect { x: body.x + 200, y: body.y + 32, w: 300, h: 60 }
+                } else {
+                    app.search_dock_area().expect("docked")
+                };
+                app.search_area = Some(area);
+                app.search_view.area = Some(area);
+                app.search_view.epoch = app.search_panel.epoch();
+                app.search_view.hits = Default::default();
+                app.search_view.hits.push(area, search_view::Target::ToggleReplace);
+                app.pointer = (body.x + app.text_start_px(8) + 20, body.y + 5);
+                app.text_drag = mouse_ui::TextDrag::at(app.pointer);
+                if alt {
+                    app.box_press();
+                } else {
+                    app.selecting = true;
+                    app.place_caret(false);
+                }
+                app.pointer = (area.x + 100, area.y + 40);
+                if alt {
+                    app.box_extend()
+                } else {
+                    app.text_extend()
+                }
+                let selected = |app: &App| {
+                    let cursors = app.view.editor().unwrap().cursors();
+                    cursors.iter().map(|cursor| cursor.selection().end).max().unwrap()
+                };
+                let reached = selected(&app);
+                assert!(reached > 16, "{command}, Alt {alt}: the selection goes on under the pointer");
+                app.search_hover();
+                assert_eq!(app.surface_at(app.pointer), Layer::Page, "{command}: the wheel scrolls the text");
+                assert_eq!((app.search_view.hover, app.pointer_cursor()), (None, winit::window::CursorIcon::Text));
+                let now = std::time::Instant::now();
+                app.edge_scroll(now);
+                app.edge_scroll(now + std::time::Duration::from_secs(1));
+                assert_eq!(app.view.top() > 0, !app.search_covers_text(), "below the text it scrolls");
+                app.selecting = false;
+                assert_eq!(app.surface_at(app.pointer), Layer::Search, "after the release the search has the pointer");
+                app.search_hover();
+                assert_eq!(app.search_view.hover, Some(search_view::Target::ToggleReplace));
+            }
+        }
     }
 
     #[test]

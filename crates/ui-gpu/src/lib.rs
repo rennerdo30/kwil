@@ -1867,6 +1867,9 @@ impl App {
         if self.tab_drag.is_some_and(|drag| drag.drop.is_some()) {
             return CursorIcon::Grabbing;
         }
+        if self.selecting && !self.view.hex_active() && self.surface_at(pointer) == Layer::Page {
+            return CursorIcon::Text;
+        }
         if self.context.is_open() {
             return if self.context.interactive_at(pointer) { CursorIcon::Pointer } else { CursorIcon::Default };
         }
@@ -2445,9 +2448,17 @@ impl App {
                 });
                 use kwil_core_commands::vim::VimResult;
                 let chord_begun = keys.is_pending();
+                let mode = keys.mode();
                 match keys.feed_with_selection(chord) {
                     VimResult::Pending => return,
                     VimResult::Command(call) => {
+                        if call.id == "mode.normal"
+                            && mode == kwil_core_commands::Mode::Normal
+                            && self.several_cursors()
+                            && self.search_escape()
+                        {
+                            return;
+                        }
                         if self.dispatch_hex(call.id) {
                             return;
                         }
@@ -2529,7 +2540,9 @@ impl App {
                             && !chord_begun
                             && self.several_cursors()
                         {
-                            self.edit(input::Action::Command("edit.singleCursor"));
+                            if !self.search_escape() {
+                                self.edit(input::Action::Command("edit.singleCursor"));
+                            }
                             return;
                         }
                         if self.view.hex_active() {
@@ -5699,14 +5712,8 @@ impl ApplicationHandler<UserEvent> for App {
                         self.pointer.0.saturating_sub(body.x)
                     };
                     self.scroll_bar(drag.vertical, drag.position(pixel));
-                } else if self.selecting && self.box_drag.is_some() {
-                    self.box_extend();
                 } else if self.selecting {
-                    self.text_extend();
-                    // A wrapped selection arrives later; until then this is the old one.
-                    let selected = !self.wrap_owns_text()
-                        && self.view.editor().is_some_and(|editor| !editor.primary_cursor().is_caret());
-                    self.click_count.drag(self.pointer, self.click_slop(), selected);
+                    self.text_drag_to();
                 }
                 if self.drag.is_some() {
                     self.view.checkpoint_session();
@@ -5817,49 +5824,11 @@ impl ApplicationHandler<UserEvent> for App {
                         self.click_count.clear();
                         return;
                     }
-                    self.pointer_down();
-                    let body = self.body_area();
-                    if self.drag.is_none()
-                        && body.contains(self.pointer.0, self.pointer.1)
-                        && self.pointer.0 - body.x < body.width.saturating_sub(self.ui.bar)
-                        && self.pointer.1 - body.y < self.bars().0.length
-                    {
-                        self.box_drag = None;
-                        self.text_drag = mouse_ui::TextDrag::at(self.pointer);
-                        // Ctrl+Alt is AltGr on many keyboards, so it stays an ordinary click.
-                        if self.mods.alt_key() && !self.mods.control_key() && !self.view.hex_active() {
-                            self.box_press();
-                        } else if self.mods.shift_key() || self.view.hex_active() {
-                            self.click_count.clear();
-                            self.selecting = !self.view.hex_active() || !self.view.document_busy(self.view.active_id());
-                            self.place_caret(self.mods.shift_key());
-                        } else {
-                            let slop = self.click_slop();
-                            let clicks = self.click_count.register(std::time::Instant::now(), self.pointer, slop);
-                            match clicks {
-                                2 => {
-                                    self.selecting = false;
-                                    self.place_click();
-                                    self.edit(input::Action::Command("edit.selectWord"));
-                                }
-                                3 => {
-                                    self.selecting = false;
-                                    self.place_click();
-                                    self.edit(input::Action::Command("edit.selectLine"));
-                                }
-                                _ => {
-                                    self.selecting = true;
-                                    self.place_caret(false);
-                                }
-                            }
-                        }
-                    } else {
-                        self.click_count.clear();
-                    }
+                    self.text_press();
                     self.view.checkpoint_session();
                 } else {
                     let dragged = self.drag.take().is_some();
-                    self.selecting = false;
+                    self.text_release();
                     if dragged {
                         // Repaint the thumb in its resting colour.
                         self.apply(Damage { status: true, ..Default::default() });
