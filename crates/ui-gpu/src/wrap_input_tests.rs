@@ -302,6 +302,9 @@ fn a_release_after_a_drag_at_the_edge_leaves_the_next_tab_its_first_page() {
     assert!(window.app.wrap_waiting(), "a scroll step is on its way");
     window.app.view.file_command("file.new").unwrap();
     window.app.apply(Damage::default());
+    // The new tab has asked for its page; it has not arrived.
+    until(&mut window.app, &window.wakes, App::wrap_live);
+    assert!(window.app.wrap_page().is_none());
     window.app.text_release();
     window.settle();
     assert!(window.app.wrap_page().is_some());
