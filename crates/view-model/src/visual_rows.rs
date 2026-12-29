@@ -43,7 +43,11 @@ pub const MAX_OVERSCAN: usize = 8;
 pub const MAX_CHECKPOINTS: usize = 4096;
 pub const MAX_CHECKPOINT_BYTES: usize = 1024 * 1024;
 pub const MAX_SYNTAX_WINDOWS: usize = 128;
-pub const MAX_SYNTAX_BYTES: usize = 256 * 1024;
+/// How much text of a page is given to the highlighter: every cell of a large
+/// window may hold a character of its own, which has up to four bytes.
+const SYNTAX_BYTES_PER_CELL: usize = 4;
+const MIN_SYNTAX_BYTES: usize = 256 * 1024;
+const MAX_SYNTAX_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_CURSORS: usize = 4096;
 pub const MAX_SESSION_BYTES: usize = 32 * 1024 * 1024;
 
@@ -451,6 +455,7 @@ impl LayoutPage {
     /// line breaks lie between two of them, and one window for all rows is one
     /// request instead of one per line.
     fn find_syntax(&mut self) -> WrapResult<()> {
+        let limit = self.syntax_limit() as u64;
         let mut windows: Vec<Range<u64>> = Vec::new();
         let (mut bytes, mut joined) = (0, false);
         'rows: for row in 0..self.rows.len() {
@@ -463,14 +468,14 @@ impl LayoutPage {
                 let fits = windows.last().is_some_and(|window| {
                     joined
                         && stretch.source.end - window.start <= SOURCE_WINDOW as u64
-                        && bytes + (stretch.source.end - window.end) <= MAX_SYNTAX_BYTES as u64
+                        && bytes + (stretch.source.end - window.end) <= limit
                 });
                 let step = if fits { stretch.source.end - stretch.source.start } else { stretch.bytes };
                 let mut at = stretch.source.start;
                 while at < stretch.source.end {
                     let end = at + step;
                     let from = windows.last().filter(|_| joined).map_or(at, |window| window.end);
-                    if bytes + (end - from) > MAX_SYNTAX_BYTES as u64 {
+                    if bytes + (end - from) > limit {
                         break 'rows;
                     }
                     let full = windows.len() == MAX_SYNTAX_WINDOWS;
@@ -512,6 +517,10 @@ impl LayoutPage {
             }
         }
         Some(column)
+    }
+    pub fn syntax_limit(&self) -> usize {
+        let cells = usize::from(self.key.geometry.columns) * usize::from(self.key.geometry.rows);
+        (cells * SYNTAX_BYTES_PER_CELL).clamp(MIN_SYNTAX_BYTES, MAX_SYNTAX_BYTES)
     }
     /// Admitted normal-atom windows, with ZERO additional syntax margin. ROOT's
     /// wrapped request policy must preserve the unwrapped policy separately.
@@ -1454,7 +1463,7 @@ impl LayoutEngine {
             joined = true;
             let bytes = usize::try_from(source.end - from).map_err(|_| WrapError::Admission("syntax span overflow"))?;
             let Some(next_bytes) = syntax_bytes.checked_add(bytes) else { break };
-            if next_bytes > MAX_SYNTAX_BYTES {
+            if next_bytes > page.syntax_limit() {
                 break;
             }
             if let Some(last) = page.syntax.data.last_mut()

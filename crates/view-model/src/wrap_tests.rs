@@ -941,6 +941,8 @@ fn wrap_a_page_as_large_as_the_largest_window_is_small_and_complete() {
             let shown: String =
                 (0..page.rows().len()).flat_map(|row| page.atoms(row)).map(|atom| atom.text()).collect();
             assert!(text.starts_with(&shown), "{name}: every character is there");
+            let coloured: u64 = page.syntax_windows().iter().map(|window| window.end - window.start).sum();
+            assert_eq!(coloured, shown.len() as u64, "{name}: every character can get its colour");
             let bytes = page.retained_bytes() as u64;
             assert!(bytes <= limit * cells + 256 * u64::from(rows) + 4096, "{name} {columns} x {rows}: {bytes} bytes");
             assert!(page.aggregate_peak_bytes() <= MAX_PAGE_BYTES);
