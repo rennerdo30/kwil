@@ -24,6 +24,7 @@ pub use index_memory::INDEX_MEMORY_BYTES;
 pub use line_index::LineIndex;
 pub use newlines::line_ends;
 pub use piece_tree::Chunks;
+pub use piece_tree::compose::Composer;
 pub use piece_tree::worker_layout;
 pub use piece_tree::{SourceChunk, SourceChunks, StorageResources};
 pub use piece_tree::{SpillRetirement, SpillRetirementLimits, SpillRetirementReport};

@@ -51,7 +51,11 @@ commands! {
         "edit.insertLineStart" => "Insert at First Nonblank", "edit.appendLineEnd" => "Append at Line End"
         , "edit.newline" => "Insert Newline", "edit.backspace" => "Delete Previous Character",
         "edit.delete" => "Delete Next Character", "edit.deleteWordBackward" => "Delete Previous Word",
-        "edit.deleteWordForward" => "Delete Next Word", "edit.selectWord" => "Select Word", "edit.selectLine" => "Select Line"
+        "edit.deleteWordForward" => "Delete Next Word", "edit.selectWord" => "Select Word", "edit.selectLine" => "Select Line",
+        "edit.selectAllMatches" => "Select All Matches", "edit.insertLineBelow" => "Insert Line Below",
+        "edit.insertLineAbove" => "Insert Line Above", "edit.sortLinesAscending" => "Sort Lines Ascending",
+        "edit.sortLinesDescending" => "Sort Lines Descending", "edit.upperCase" => "Change to Upper Case",
+        "edit.lowerCase" => "Change to Lower Case", "edit.titleCase" => "Change to Title Case"
     },
     "Navigation" => {
         "navigation.goToLine" => "Go to Line", "navigation.matchBracket" => "Go to Matching Bracket",

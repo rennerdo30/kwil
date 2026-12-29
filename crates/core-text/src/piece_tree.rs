@@ -30,6 +30,8 @@ pub(crate) type OriginalUses = BTreeMap<(u8, usize), (SourceRef, u64)>;
 
 // Separate worker cursor: SourceChunks retains its historical terminal-error
 // semantics for search/save callers, including the KW-53 admission oracles.
+#[path = "compose.rs"]
+pub(crate) mod compose;
 #[path = "worker_layout.rs"]
 pub mod worker_layout;
 #[path = "worker_source.rs"]
@@ -1155,6 +1157,16 @@ fn validate_detached_endpoint(bytes: &[u8], table: &[u8], at: usize) -> io::Resu
     Ok(())
 }
 
+/// Whether encoding `text`, one short atom, gives exactly `raw`.
+fn is_canonical(encoding: Encoding, encoder: &mut crate::encoding::Encoder, text: &str, raw: &[u8]) -> bool {
+    if encoding == Encoding::UTF8 || text.is_ascii() && encoding.ascii_compatible() {
+        return text.as_bytes() == raw;
+    }
+    let mut scratch = [0u8; 32];
+    let (result, read, written) = encoder.encode_from_utf8_without_replacement(text, &mut scratch, false);
+    matches!(result, encoding_rs::EncoderResult::InputEmpty) && read == text.len() && &scratch[..written] == raw
+}
+
 /// One bounded packing buffer across all short valid/opaque runs. Valid-only
 /// blocks can fill ADD_BLOCK; mixed blocks leave room for a u32 per logical
 /// byte plus the final endpoint. The table stays flat over valid UTF-8 bytes.
@@ -1175,12 +1187,18 @@ struct ImportBuilder<'a> {
 }
 impl<'a> ImportBuilder<'a> {
     fn new(encoding: Encoding, budget: &'a Arc<AddBudget>) -> Self {
+        let mut builder = Self::sized(encoding, budget, ADD_BLOCK);
+        builder.raw.reserve_exact(ADD_BLOCK);
+        builder.offsets.reserve_exact(ADD_BLOCK);
+        builder
+    }
+    fn sized(encoding: Encoding, budget: &'a Arc<AddBudget>, logical: usize) -> Self {
         Self {
             encoding,
             budget,
-            logical: Vec::with_capacity(ADD_BLOCK),
-            raw: Vec::with_capacity(ADD_BLOCK),
-            offsets: Vec::with_capacity(ADD_BLOCK),
+            logical: Vec::with_capacity(logical),
+            raw: Vec::new(),
+            offsets: Vec::new(),
             opaque_atoms: 0,
             encoder: encoding.encoder(),
             tree: None,
@@ -1188,6 +1206,17 @@ impl<'a> ImportBuilder<'a> {
             allocation: None,
             worker_cancel: None,
         }
+    }
+    /// The encoding of the original bytes that follow. A block has only one.
+    fn switch(&mut self, encoding: Encoding) -> io::Result<()> {
+        if self.encoding != encoding {
+            if !self.raw.is_empty() {
+                self.flush()?;
+            }
+            self.encoding = encoding;
+            self.encoder = encoding.encoder();
+        }
+        Ok(())
     }
     fn flush(&mut self) -> io::Result<()> {
         if self.logical.is_empty() {
@@ -1260,14 +1289,11 @@ impl<'a> ImportBuilder<'a> {
         if self.encoding.iso2022() {
             return self.text(text.as_bytes());
         }
-        let mut scratch = [0u8; 32];
-        let canonical = if self.encoding == Encoding::UTF8 || text.is_ascii() && self.encoding.ascii_compatible() {
-            text.as_bytes() == raw
+        if is_canonical(self.encoding, &mut self.encoder, text, raw) {
+            self.text(text.as_bytes())
         } else {
-            let (result, read, written) = self.encoder.encode_from_utf8_without_replacement(text, &mut scratch, false);
-            matches!(result, encoding_rs::EncoderResult::InputEmpty) && read == text.len() && &scratch[..written] == raw
-        };
-        if canonical { self.text(text.as_bytes()) } else { self.preserved(text.as_bytes(), raw) }
+            self.preserved(text.as_bytes(), raw)
+        }
     }
     fn preserved(&mut self, bytes: &[u8], raw: &[u8]) -> io::Result<()> {
         assert!(!bytes.is_empty() && bytes.len() < ADD_BLOCK / 4 && !raw.is_empty() && raw.len() <= ADD_BLOCK);

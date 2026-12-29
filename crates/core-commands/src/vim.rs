@@ -182,6 +182,20 @@ impl Vim {
         self.register = None;
     }
 
+    /// Escape in Normal mode, or in a command line opened from it, first ends
+    /// what has begun. `chord` is a begun shortcut of several keys.
+    pub(crate) fn end_begun(&mut self, chord: bool) -> bool {
+        let begun = match self.mode {
+            Mode::Normal => chord || self.is_begun(),
+            Mode::Command => self.return_mode == Mode::Normal,
+            _ => false,
+        };
+        if begun {
+            self.cancel_input();
+        }
+        begun
+    }
+
     /// Cancel focus-dependent input, including an unfinished ex/search line.
     /// Insert and Visual modes survive focus changes.
     pub fn cancel_input(&mut self) {

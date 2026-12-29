@@ -231,6 +231,14 @@ pub const SCHEMA: &[SettingSpec] = &[
         |s| SettingValue::Bool(s.editor.highlight_occurrences)
     ),
     spec!(
+        "editor.auto_close_brackets",
+        "Close brackets and quotes",
+        Editor,
+        "Typing an opening bracket or quote adds the closing one.",
+        SettingKind::Bool,
+        |s| SettingValue::Bool(s.editor.auto_close_brackets)
+    ),
+    spec!(
         "editor.trim_trailing_whitespace_on_save",
         "Trim spaces on save",
         Editor,

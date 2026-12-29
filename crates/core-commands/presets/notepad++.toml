@@ -109,6 +109,14 @@ context = "palette"
 keys = "ctrl+alt+s"
 command = "file.saveAs"
 [[bindings]]
+keys = "ctrl+u"
+command = "edit.lowerCase"
+context = "editor"
+[[bindings]]
+keys = "ctrl+shift+u"
+command = "edit.upperCase"
+context = "editor"
+[[bindings]]
 keys = "ctrl+shift+l"
 command = "edit.deleteLine"
 context = "editor"

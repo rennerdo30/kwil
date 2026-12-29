@@ -388,13 +388,8 @@ fn selected_word(editor: &Editor, snapshot: &Snapshot) -> Option<Vec<u8>> {
     }
     let word = text::read(snapshot, selection.clone(), WORD_BYTES).ok()?;
     let whole = std::str::from_utf8(&word).is_ok_and(|word| word.chars().all(text::is_word))
-        && word_ends(snapshot, &selection).unwrap_or(false);
+        && text::whole_word(snapshot, &selection).unwrap_or(false);
     whole.then_some(word)
-}
-fn word_ends(snapshot: &Snapshot, range: &Range<u64>) -> std::io::Result<bool> {
-    let word = |at| text::character(snapshot, at).map(|(character, _)| text::is_word(character));
-    Ok((range.start == 0 || !word(text::previous(snapshot, range.start)?)?)
-        && (range.end == snapshot.len() || !word(range.end)?))
 }
 fn find_word(snapshot: &Snapshot, bytes: &[u8], start: u64, word: &[u8], hits: &mut Vec<Range<u64>>) {
     let mut at = 0;
@@ -412,7 +407,7 @@ fn find_word(snapshot: &Snapshot, bytes: &[u8], start: u64, word: &[u8], hits: &
             let whole = match (word_at(at.checked_sub(1)), word_at(Some(at + word.len()))) {
                 (Some(true), _) | (_, Some(true)) => false,
                 (Some(false), Some(false)) => true,
-                _ => word_ends(snapshot, &hit).unwrap_or(false),
+                _ => text::whole_word(snapshot, &hit).unwrap_or(false),
             };
             if whole {
                 hits.push(hit);
