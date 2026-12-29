@@ -18,6 +18,8 @@ pub(super) struct BoxDrag {
     head: Option<(u64, u64)>,
     /// Pointer position to follow. It waits here while a wrapped page is prepared.
     pub pointer: Option<(usize, usize)>,
+    /// That page is a scroll step, so it no longer counts after the release.
+    step: bool,
     revision: u64,
 }
 
@@ -120,7 +122,8 @@ impl App {
     pub(super) fn text_release(&mut self) {
         self.selecting = false;
         self.edge_scroll_at = None;
-        let rectangle = self.box_drag.as_mut().and_then(|drag| drag.pointer.take());
+        // The last place of a quick rectangle still counts. A scroll step does not.
+        let rectangle = self.box_drag.as_mut().filter(|drag| drag.step).and_then(|drag| drag.pointer.take());
         if self.text_drag.follow.take().is_some() || rectangle.is_some() {
             self.wrap_drag_cancel();
         }
@@ -150,7 +153,7 @@ impl App {
                 Ok(anchor) => {
                     let cell = self.wrap_caret(head, Default::default()).map_or(0, |point| usize::from(point.cell));
                     let start = (head, cell);
-                    self.box_drag = Some(BoxDrag { anchor, start, head: None, pointer: None, revision });
+                    self.box_drag = Some(BoxDrag { anchor, start, head: None, pointer: None, step: false, revision });
                 }
                 Err(error) => return self.box_error(error),
             }
@@ -159,7 +162,7 @@ impl App {
             return;
         }
         let (anchor, start) = ((point.line, point.column), (point.byte, point.cell));
-        self.box_drag = Some(BoxDrag { anchor, start, head: None, pointer: None, revision });
+        self.box_drag = Some(BoxDrag { anchor, start, head: None, pointer: None, step: false, revision });
         self.selecting = true;
         let result = self.view.editor_mut().expect("checked editor").toggle_cursor(point.byte);
         self.box_publish(result);
@@ -240,7 +243,7 @@ impl App {
 
     /// Also called when a wrapped page arrives.
     pub(super) fn box_follow(&mut self) {
-        let ready = self.selecting && !self.wrap_waiting();
+        let ready = !self.wrap_waiting() && (self.selecting || self.box_drag.is_some_and(|drag| !drag.step));
         let Some((drag, pointer)) = self.box_drag.filter(|_| ready).and_then(|drag| Some((drag, drag.pointer?))) else {
             return;
         };
@@ -254,13 +257,14 @@ impl App {
             Ok(Some(point)) => point,
             Ok(None) => return,
             Err(error) => {
-                self.box_drag = Some(BoxDrag { pointer: None, ..drag });
+                self.box_drag = Some(BoxDrag { pointer: None, step: false, ..drag });
                 return self.box_error(error);
             }
         };
         let head = (point.line, point.column);
         let still = drag.head == Some(head) || (drag.head.is_none() && head == drag.anchor);
-        self.box_drag = Some(BoxDrag { head: if still { drag.head } else { Some(head) }, pointer: None, ..drag });
+        let head_now = if still { drag.head } else { Some(head) };
+        self.box_drag = Some(BoxDrag { head: head_now, pointer: None, step: false, ..drag });
         if still {
             return;
         }
@@ -463,7 +467,7 @@ impl App {
             if !self.wrap_drag_scroll(rows) {
                 self.text_drag.stuck = Some(self.pointer);
             } else if let Some(drag) = &mut self.box_drag {
-                drag.pointer = Some(self.pointer);
+                (drag.pointer, drag.step) = (Some(self.pointer), true);
             } else {
                 let revision = self.view.editor().map(|editor| editor.document().revision());
                 self.text_drag.follow = revision.map(|revision| (self.pointer, revision));

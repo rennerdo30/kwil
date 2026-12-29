@@ -2009,11 +2009,40 @@ mod tests {
         app.pointer.1 += 1;
         app.text_extend();
         assert_eq!(app.view.notice(), "");
-        app.selecting = false;
+        app.text_release();
         app.edge_scroll(now);
         settle(&mut app, &rx);
         assert_eq!((cursor(&app), app.view.notice()), (selected, ""), "nothing is selected after the release");
-        assert!(shown(&app) - top <= 16, "one step at most");
+        assert_eq!(shown(&app), top, "and the page stays");
+        assert!(app.wrap_wheel(1, 0));
+        settle(&mut app, &rx);
+        assert!(shown(&app) > top, "the wheel still scrolls");
+        stop(&mut app);
+    }
+
+    #[test]
+    fn a_quick_rectangle_is_there_when_its_page_arrives() {
+        let (mut app, rx) = host(&"0123456\n".repeat(20), 10, 6);
+        fill(&mut app, &rx);
+        let body = app.body_area();
+        let at =
+            |app: &App, row: usize, cell: usize| (body.x + app.text_start_px(8) + cell * 8 + 1, body.y + row * 16 + 1);
+        app.pointer = at(&app, 1, 1);
+        app.box_press();
+        // The added cursor needs a new page. The button is up before it arrives.
+        app.wrap_sync(context(&app)).unwrap();
+        app.pointer = at(&app, 4, 3);
+        app.text_drag_to();
+        app.text_release();
+        app.pointer = (0, 0);
+        let source = Source::capture(&app, None);
+        drop(app.wrap_drive(source));
+        until(&mut app, &rx, |app| app.view.editor().unwrap().cursors().len() == 4);
+        let cursors = app.view.editor().unwrap().cursors().to_vec();
+        assert_eq!((cursors[0].anchor, cursors[3].head), (9, 35), "the last place of the drag counts");
+        let current = context(&app);
+        sync(&mut app, &rx, current);
+        fill(&mut app, &rx);
         stop(&mut app);
     }
 
