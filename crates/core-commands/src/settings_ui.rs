@@ -215,6 +215,22 @@ pub const SCHEMA: &[SettingSpec] = &[
         |s| { SettingValue::Bool(s.editor.show_whitespace) }
     ),
     spec!(
+        "editor.indent_guides",
+        "Indent guides",
+        Editor,
+        "Thin lines that show which block a line belongs to.",
+        SettingKind::Bool,
+        |s| SettingValue::Bool(s.editor.indent_guides)
+    ),
+    spec!(
+        "editor.highlight_occurrences",
+        "Highlight the selected word",
+        Editor,
+        "Mark the other places on screen where the selected word appears.",
+        SettingKind::Bool,
+        |s| SettingValue::Bool(s.editor.highlight_occurrences)
+    ),
+    spec!(
         "editor.trim_trailing_whitespace_on_save",
         "Trim spaces on save",
         Editor,

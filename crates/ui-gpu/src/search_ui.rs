@@ -213,11 +213,9 @@ fn input_for_key<'a>(
 fn accept(panel: &SearchPanel) -> SearchInput<'static> {
     if panel.folder_preview() { SearchInput::SelectRow(panel.selected()) } else { SearchInput::OpenResult }
 }
+/// Search hits over the strip the body has already painted.
 pub(super) fn draw_signal(panel: &SearchPanel, pixels: &mut [u32], stride: usize, area: Rect, theme: &Theme) {
-    let has_marks = panel.signal().iter().any(|&count| count != 0);
-    let bg = if has_marks { UiRole::GutterBackground } else { UiRole::Background };
-    Canvas::new(pixels, stride).fill(area, theme_ui::rgb(theme, bg));
-    if area.h == 0 || !has_marks {
+    if area.h == 0 {
         return;
     }
     let color = theme_ui::rgb(theme, UiRole::SearchMatch);
@@ -257,8 +255,9 @@ mod tests {
         let rect = draw(&panel, &mut pixels, size, &mut font, &theme).unwrap();
         assert_eq!(pixels[rect.y * size.0 + rect.x], theme_ui::rgb(&theme, UiRole::PanelBackground));
         let strip = Rect { x: 0, y: 0, w: 2, h: size.1 };
+        pixels[0] = 0x123456;
         draw_signal(&panel, &mut pixels, size.0, strip, &theme);
-        assert_eq!(pixels[0], theme_ui::rgb(&theme, UiRole::Background));
+        assert_eq!(pixels[0], 0x123456, "without hits the strip keeps the row's own colour");
     }
 }
 
@@ -1276,6 +1275,7 @@ pub(crate) mod host_dispatch_tests {
                 composing: false,
                 ime_destination: None,
                 selecting: false,
+                aids: Default::default(),
                 close_pending: false,
                 save_path: None,
                 keys: None,

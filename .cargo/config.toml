@@ -1,6 +1,10 @@
-# Build output stays outside the repo (spec §9). No environment or PATH changes.
+# Build output stays outside the repo (spec §9).
 [build]
 target-dir = "E:/Development/_cache/cargo-target/kwil"
+
+# Cargo's job limit does not cover the threads inside each test binary.
+[env]
+RUST_TEST_THREADS = "4"
 
 # rust-lld is not the Windows default; it links much faster than link.exe.
 [target.x86_64-pc-windows-msvc]

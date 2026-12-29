@@ -103,6 +103,22 @@ fn vscode_import_preserves_order_alpha_and_scopes_contract() {
     assert_eq!(theme_parse::parse_toml(theme_parse::to_toml(&t).unwrap().as_bytes()).unwrap(), t);
 }
 #[test]
+fn vscode_import_maps_guides_word_highlight_and_change_marks() {
+    for (key, role) in [
+        ("editor.selectionHighlightBackground", UiRole::Occurrence),
+        ("editorGutter.modifiedBackground", UiRole::Changed),
+        ("editorGutter.deletedBackground", UiRole::Deleted),
+        ("editorIndentGuide.background", UiRole::IndentGuide),
+        ("editorIndentGuide.background1", UiRole::IndentGuide),
+        ("editorIndentGuide.activeBackground", UiRole::ActiveIndentGuide),
+        ("editorIndentGuide.activeBackground1", UiRole::ActiveIndentGuide),
+    ] {
+        let source = format!(r##"{{"colors":{{"{key}":"#123456"}}}}"##);
+        let theme = theme_parse::import(ImportFormat::VsCodeJson, Scheme::Dark, source.as_bytes()).unwrap();
+        assert_eq!(theme.ui.get(role), Rgba(0x12, 0x34, 0x56, 255), "{key}");
+    }
+}
+#[test]
 fn vscode_import_rejects_unsupported_instead_of_discarding_contract() {
     for source in [
         r##"{"include":"other.json"}"##,
@@ -165,7 +181,7 @@ fn binary_cache_validated_round_trip_contract() {
     let bytes = theme_cache::encode(&cached).unwrap();
     assert_eq!(theme_cache::decode(&bytes).unwrap(), cached);
     let mut wrong_version = bytes.clone();
-    wrong_version[8] = 2;
+    wrong_version[8] -= 1;
     assert!(theme_cache::decode(&wrong_version).is_err());
     let mut damaged = bytes.clone();
     // Change a valid RGBA byte, not a tag that structural validation could

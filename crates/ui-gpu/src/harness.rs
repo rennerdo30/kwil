@@ -175,6 +175,7 @@ pub(crate) enum Step {
     HandbackFailed,
     HandbackFailedCheck,
     ResizeCheck,
+    Editing(u8),
     DailyProbe,
     DailyType,
     DailyTyped,
@@ -416,6 +417,27 @@ pub(crate) fn start(proxy: super::HostProxy) {
             (100, Step::Command("view.zoomReset")),
             (400, Step::UsabilityCapture("daily-zoom-reset.bmp")),
             (200, Step::End),
+        ];
+        let editing = [
+            (1800, Step::DismissSetup),
+            (200, Step::Editing(0)),
+            (400, Step::UsabilityCapture("editing-words-dark.bmp")),
+            (100, Step::Command("view.toggleIndentGuides")),
+            (700, Step::Editing(11)),
+            (100, Step::Command("view.toggleIndentGuides")),
+            (700, Step::Editing(12)),
+            (100, Step::Editing(2)),
+            (1200, Step::Editing(3)),
+            (1500, Step::UsabilityCapture("editing-wrap-words-dark.bmp")),
+            (100, Step::Editing(6)),
+            (1500, Step::UsabilityCapture("editing-wrap-words-light.bmp")),
+            (100, Step::Editing(7)),
+            (900, Step::Editing(8)),
+            (400, Step::UsabilityCapture("editing-words-light.bmp")),
+            (100, Step::Editing(9)),
+            (700, Step::Editing(10)),
+            (100, Step::UsabilityCapture("editing-saved-light.bmp")),
+            (100, Step::End),
         ];
         let handback = [
             (1800, Step::DismissSetup),
@@ -905,6 +927,8 @@ pub(crate) fn start(proxy: super::HostProxy) {
             desktop.as_slice()
         } else if std::env::var_os("KWIL_HANDBACK_PROBE").is_some() {
             handback.as_slice()
+        } else if std::env::var_os("KWIL_EDITING_PROBE").is_some() {
+            editing.as_slice()
         } else if std::env::var_os("KWIL_DAILY_USE_PROBE").is_some() {
             daily.as_slice()
         } else if std::env::var_os("KWIL_RESIZE_PROBE").is_some() {
@@ -1561,6 +1585,7 @@ fn step_inner(app: &mut App, el: &ActiveEventLoop, step: Step) {
             app.metrics.resize_settled = Some(app.metrics.per[app.metrics.phase].presents);
             println!("kwil-resize final_geometry=1196x748 capture=resize-final.bmp");
         }
+        Step::Editing(phase) => editing_probe(app, phase),
         Step::DailyProbe => daily_probe(app, el, dir.as_deref()),
         Step::DailyType => daily_type(app, el, dir.as_deref()),
         Step::DailyTyped => {
@@ -2989,6 +3014,46 @@ fn daily_probe(app: &mut App, el: &ActiveEventLoop, dir: Option<&Path>) {
     button(app, el, ElementState::Released);
     assert_eq!((app.view.top(), app.horizontal), (0, 0));
     assert!(app.render());
+}
+
+/// Guides, word highlight and change marks on the fixture `sample_editing` of
+/// `scripts/ui-shot.py`.
+fn editing_probe(app: &mut App, phase: u8) {
+    use kwil_core_commands::settings_ui::SettingValue;
+    let set = |app: &mut App, id: &str, value: SettingValue| {
+        app.settings_panel.as_mut().unwrap().edit_document(|doc| doc.edit(id, value)).unwrap();
+    };
+    let edit = |app: &mut App, line, column, action| {
+        let args = super::CommandArgs { line: Some(line), column: Some(column), ..Default::default() };
+        let result = app.view.execute("navigation.goToLine", &args, 1).unwrap();
+        app.apply(result.damage);
+        app.edit(action);
+    };
+    // Line 5: `    let mut words = ...`
+    let words = |app: &mut App| edit(app, 5, 15, super::input::Action::Command("edit.selectWord"));
+    match phase {
+        0 => {
+            edit(app, 7, 1, super::input::Action::Text("        let added = true;\n".into()));
+            edit(app, 11, 5, super::input::Action::Text("mut_".into()));
+            edit(app, 16, 1, super::input::Action::Command("edit.deleteLine"));
+            assert_eq!(app.view.editor().unwrap().changed_lines().len(), 3);
+            words(app);
+        }
+        2 => set(app, "editor.word_wrap", SettingValue::Bool(true)),
+        3 | 8 => words(app),
+        6 => set(app, "theme.name", SettingValue::Text("light".into())),
+        7 => set(app, "editor.word_wrap", SettingValue::Bool(false)),
+        9 => app.save(),
+        11 | 12 => {
+            let on = phase == 12;
+            assert_eq!(app.settings.editor.indent_guides, on, "the command reaches the renderer's settings");
+            assert_eq!(app.aids.row(5).is_some_and(|row| row.guides.levels > 0), on);
+        }
+        _ => {
+            assert!(!app.view.editor().unwrap().document().is_dirty(), "{}", app.view.notice());
+            assert!(app.view.editor().unwrap().changed_lines().is_empty(), "saving clears the marks");
+        }
+    }
 }
 
 fn daily_type(app: &mut App, el: &ActiveEventLoop, dir: Option<&Path>) {

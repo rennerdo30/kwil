@@ -508,6 +508,98 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// Lines with a change mark; a place with deleted lines shows as `(line, line)`.
+    fn marks(workspace: &Workspace) -> Vec<(u64, u64)> {
+        workspace.editor().unwrap().changed_lines().iter().map(|run| (run.new.start, run.new.end)).collect()
+    }
+    fn type_at_line(workspace: &mut Workspace, line: u64, text: &str) {
+        let place = crate::CommandArgs { line: Some(line), column: Some(1), ..Default::default() };
+        workspace.execute("navigation.goToLine", &place, 1).unwrap();
+        let args = crate::CommandArgs { text: Some(text.into()), ..Default::default() };
+        workspace.execute("edit.insert", &args, 1).unwrap();
+    }
+
+    #[test]
+    fn change_marks_follow_save_reload_format_and_session_restore_in_every_line_ending() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        for ending in ["\n", "\r\n", "\r"] {
+            let root = std::env::temp_dir().join(format!(
+                "kwil-change-marks-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let path = root.join("data.json");
+            let text = ["{", "    \"a\": 1,", "    \"b\": 2,", "    \"c\": 3", "}", ""].join(ending);
+            std::fs::write(&path, &text).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let mut workspace = Workspace::new(View::new(None)).unwrap();
+            workspace.set_session_restore(true);
+            workspace
+                .start_document_worker_at(Some(root.join("state")), move |result| {
+                    let _ = tx.send(result);
+                })
+                .unwrap();
+            drive(&mut workspace, &rx, Workspace::recovery_ready);
+            let id = workspace.open_path(path.clone()).unwrap();
+            drive(&mut workspace, &rx, |w| w.editor().is_some() && !w.document_busy(id));
+            assert_eq!(marks(&workspace), [], "{ending:?}: a file just opened");
+
+            type_at_line(&mut workspace, 2, " ");
+            type_at_line(&mut workspace, 4, " ");
+            assert_eq!(marks(&workspace), [(1, 2), (3, 4)], "{ending:?}");
+            workspace.save_document(id, None).unwrap();
+            drive(&mut workspace, &rx, |w| !w.file_saves_pending());
+            assert_eq!(marks(&workspace), [], "{ending:?}: saved");
+            workspace.execute("edit.undo", &crate::CommandArgs::default(), 1).unwrap();
+            assert_eq!(marks(&workspace), [(3, 4)], "{ending:?}: undo below the save");
+            workspace.execute("edit.redo", &crate::CommandArgs::default(), 1).unwrap();
+            assert_eq!(marks(&workspace), [], "{ending:?}");
+
+            type_at_line(&mut workspace, 3, " ");
+            assert_eq!(marks(&workspace), [(2, 3)], "{ending:?}");
+            workspace.file_command("file.reload").unwrap();
+            choose(&mut workspace, "1");
+            drive(&mut workspace, &rx, |w| !w.document_busy(id));
+            assert_eq!(marks(&workspace), [], "{ending:?}: reloaded");
+            type_at_line(&mut workspace, 5, " ");
+            assert_eq!(marks(&workspace), [(4, 5)], "{ending:?}: the reloaded text is the new reference");
+            workspace.execute("edit.undo", &crate::CommandArgs::default(), 1).unwrap();
+            assert_eq!(marks(&workspace), [], "{ending:?}");
+
+            // The formatter puts the two indented lines back.
+            workspace.format_command(false, Some("json".into())).unwrap();
+            drive(&mut workspace, &rx, |w| !w.document_busy(id));
+            assert_eq!(marks(&workspace), [(1, 2), (3, 4)], "{ending:?}: {}", workspace.notice());
+            workspace.execute("edit.undo", &crate::CommandArgs::default(), 1).unwrap();
+            assert_eq!(marks(&workspace), [], "{ending:?}: undo of the formatting");
+            assert!(!workspace.editor().unwrap().document().is_dirty());
+
+            workspace.request_window_close(false).unwrap();
+            drive(&mut workspace, &rx, Workspace::wants_exit);
+            drop(workspace);
+            while !matches!(rx.recv_timeout(Duration::from_secs(15)).unwrap(), DocumentResult::Stopped(Ok(()))) {}
+            let (tx, rx) = mpsc::channel();
+            let mut restarted = Workspace::new(View::new(None)).unwrap();
+            restarted.set_session_restore(true);
+            restarted
+                .start_document_worker_at(Some(root.join("state")), move |result| {
+                    let _ = tx.send(result);
+                })
+                .unwrap();
+            drive(&mut restarted, &rx, Workspace::recovery_ready);
+            restarted.activate(id);
+            drive(&mut restarted, &rx, |w| w.editor().is_some() && !w.document_busy(id));
+            assert_eq!(restarted.editor().unwrap().document().path(), Some(path.as_path()), "{ending:?}");
+            assert_eq!(marks(&restarted), [], "{ending:?}: restored");
+            type_at_line(&mut restarted, 2, "x");
+            assert_eq!(marks(&restarted), [(1, 2)], "{ending:?}: marks go on after a restart");
+            drop(restarted);
+            while !matches!(rx.recv_timeout(Duration::from_secs(15)).unwrap(), DocumentResult::Stopped(Ok(()))) {}
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
     #[test]
     fn file_commands_picker_lists_supported_endings_and_encodings_without_iso2022jp() {
         for label in ENCODINGS {

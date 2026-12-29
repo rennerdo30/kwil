@@ -614,7 +614,9 @@ impl App {
         let replacement = update.replacement;
         let damage = update.damage();
         let paint_owned = damage.full || damage.scroll != 0 || !damage.rows.is_empty();
-        let scalar = Damage { full: damage.full, status: damage.status, scroll: damage.scroll, rows: Vec::new() };
+        let (full, status, scroll) = (damage.full, damage.status, damage.scroll);
+        // Only the rows whose marks or guides changed, as after a save.
+        let scalar = Damage { full, status, scroll, rows: self.sync_aids(scroll) };
         let rows = self.text_rows();
         queue_damage(&mut self.pending, scalar, rows, self.font.as_mut());
         self.document.live.row_shift = 0;

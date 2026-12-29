@@ -8,7 +8,7 @@ The fast loop for GUI work: edit, run this, look at the PNGs.
     python -X utf8 scripts/ui-shot.py --no-build daily
     python -X utf8 scripts/ui-shot.py --list
 
-The build goes through the shared unity-tools machine queue into its own
+Cargo builds directly with four jobs at below-normal priority in a separate
 target directory, so it never thrashes the normal dev build. The window is
 DWM-cloaked (`--hidden`), and settings, profile and workspace live in the
 output directory. Each probe gets the fixture its harness assertions expect.
@@ -33,17 +33,13 @@ import uuid
 import zlib
 
 REPO = Path(__file__).resolve().parent.parent
-QUEUE = Path("E:/Development/renner-unity-tools/scripts/unity_tools.py")
 CACHE = Path("E:/Development/_cache")
 SMOKE = REPO / "examples" / "smoke"
 TARGET_PREFIX = "kwil-uishot"
 BUILD_TIMEOUT_S = 1800
-LEASE_TIMEOUT_S = 900
-QUEUE_MARGIN_S = 120
 RUN_TIMEOUT_S = 60
 KILL_WAIT_S = 5
-BUILD_JOBS = 8
-QUEUE_CPU = 4
+BUILD_JOBS = 4
 PNG_LEVEL = 6
 WIDE_LINES = 200
 WIDE_REPEAT = 35
@@ -70,6 +66,33 @@ fn main() {
 }
 """
 
+EDITING_TEXT = """// Editing aids: guides, word highlight, change marks, column selection.
+use std::collections::HashMap;
+
+fn count(text: &str) -> HashMap<&str, usize> {
+    let mut words = HashMap::new();
+    for word in text.split_whitespace() {
+        *words.entry(word).or_insert(0) += 1; // Grüße, 日本語
+
+        if words.len() > 100 {
+\t\t\treport(&words); // three tabs
+        }
+    }
+    words
+}
+
+fn main() {
+    let text = "the quick brown fox jumps over the lazy dog the end";
+    match count(text).len() {
+        0 => println!("no words"),
+        // A long line that wraps: """ + "words and more words, " * 12 + """
+        n => {
+            println!("{n} words");
+        }
+    }
+}
+"""
+
 FOLDER_PROBE_TEXT = "first\nkwil-native-folder-needle\n"
 
 TAB_FILES = [
@@ -86,6 +109,12 @@ SETTINGS_LIGHT = SETTINGS_DEFAULT + '[theme]\nname = "light"\n'
 def sample_code(output):
     path = output / "sample.rs"
     path.write_text(SAMPLE_TEXT, encoding="utf-8")
+    return path
+
+
+def sample_editing(output):
+    path = output / "editing.rs"
+    path.write_bytes(EDITING_TEXT.encode("utf-8"))
     return path
 
 
@@ -169,6 +198,7 @@ PROBES = {
     "desktop": ({"KWIL_DESKTOP_WINDOW_PROBE": "1"}, sample_code, SETTINGS_DEFAULT, "welcome, file types, settings dark/light, editor"),
     "welcome": ({"KWIL_WELCOME_PROBE": "dismiss"}, sample_code, SETTINGS_DEFAULT, "welcome page and dismissal"),
     "daily": ({"KWIL_DAILY_USE_PROBE": "1"}, sample_wide, SETTINGS_NO_WRAP, "typing, undo/redo, save, zoom"),
+    "editing": ({"KWIL_EDITING_PROBE": "1"}, sample_editing, SETTINGS_NO_WRAP, "guides, word highlight, change marks, wrapped, dark and light"),
     "markdown": ({"KWIL_MARKDOWN_PROBE": "1"}, sample_smoke, SETTINGS_DEFAULT, "markdown split, menu, preview, sections (later gzip/folder/presenter checks fail on CPU)"),
     "title": ({"KWIL_TITLE_PROBE": "1"}, sample_tabs, SETTINGS_DEFAULT, "title row: 1/4/20 tabs, window buttons, narrow, maximised, vertical, both themes, hit codes"),
     "settings-categories": ({"KWIL_SETTINGS_CATEGORIES_CAPTURE": "1"}, sample_code, SETTINGS_DEFAULT, "every settings category"),
@@ -182,22 +212,34 @@ def target_dir():
 
 def build():
     command = [
-        sys.executable, "-X", "utf8", str(QUEUE), "queue", "run",
-        "--game", "kwil", "--workload", "heavy", "--cpu", str(QUEUE_CPU),
-        "--process-priority", "below-normal", "--timeout", str(BUILD_TIMEOUT_S),
-        "--lease-timeout", str(LEASE_TIMEOUT_S), "--",
         "cargo", "build", "-p", "kwil", "--features", "kwil-ui-gpu/frame-harness",
         "--locked", "-j", str(BUILD_JOBS), "--target-dir", str(target_dir()),
     ]
-    print("build: " + " ".join(command[3:]), flush=True)
+    print("build: " + subprocess.list2cmdline(command), flush=True)
     started = time.monotonic()
+    process = subprocess.Popen(
+        command, cwd=REPO, stdin=subprocess.DEVNULL,
+        creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW,
+    )
     try:
-        # The queue enforces both budgets; this outer limit only guards a hung queue client.
-        result = subprocess.run(command, cwd=REPO, timeout=LEASE_TIMEOUT_S + BUILD_TIMEOUT_S + QUEUE_MARGIN_S)
+        print(f"build: started owned PID {process.pid}", flush=True)
+        code = process.wait(timeout=BUILD_TIMEOUT_S)
     except subprocess.TimeoutExpired:
-        raise SystemExit("build: the queue client did not return in time; check the unity-tools queue before retrying")
-    if result.returncode != 0:
-        raise SystemExit(f"build failed with exit code {result.returncode}")
+        raise SystemExit(f"build timed out after {BUILD_TIMEOUT_S} s") from None
+    finally:
+        if process.poll() is None:
+            # Cargo may be a rustup proxy. Stop its compiler tree before the proxy exits.
+            try:
+                subprocess.run(
+                    ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                    timeout=KILL_WAIT_S, check=True, creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=KILL_WAIT_S)
+    if code != 0:
+        raise SystemExit(f"build failed with exit code {code}")
     return time.monotonic() - started
 
 

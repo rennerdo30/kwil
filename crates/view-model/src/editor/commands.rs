@@ -117,6 +117,10 @@ impl Editor {
                 self.settings.editor.show_whitespace = !self.settings.editor.show_whitespace;
                 Damage { full: true, status: true, ..Damage::default() }
             }
+            "view.toggleIndentGuides" => {
+                self.settings.editor.indent_guides = !self.settings.editor.indent_guides;
+                Damage { full: true, status: true, ..Damage::default() }
+            }
             "view.zoomIn" | "view.zoomOut" | "view.zoomReset" => {
                 self.settings.font.size = match id {
                     "view.zoomIn" => (self.settings.font.size + count as f32).min(128.0),
