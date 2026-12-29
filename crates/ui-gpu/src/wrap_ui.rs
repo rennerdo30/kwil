@@ -604,25 +604,32 @@ impl App {
         let had_page = host.page().is_some() || host.keeps_rows();
         let result = host.sync(self.view.editor(), context);
         let hidden = host.page().is_none() && !host.keeps_rows();
-        let cursors = host.take_changed();
         if changed || hidden && had_page {
+            host.take_changed();
             self.wrap_queue_damage(Damage {
                 rows: (0..usize::from(context.key.geometry.rows)).collect(),
                 status: true,
                 ..Default::default()
             });
-        } else if let Some(damage) = cursors {
-            self.wrap_queue_damage(Damage {
-                rows: damage.changed_rows().collect(),
-                status: true,
-                ..Default::default()
-            });
+        } else {
+            self.wrap_queue_changed();
         }
         let sync = result?;
         if sync.cancelled.is_some_and(|cancelled| cancelled.records != 0) {
             self.wrap_notice("The text changed; press the key again".into());
         }
         Ok(sync)
+    }
+
+    /// Rows whose cursors changed without a new page.
+    fn wrap_queue_changed(&mut self) {
+        if let Some(damage) = self.wrap.shared.as_mut().and_then(WrapHost::take_changed) {
+            self.wrap_queue_damage(Damage {
+                rows: damage.changed_rows().collect(),
+                status: true,
+                ..Default::default()
+            });
+        }
     }
 
     /// Cheap last-moment fence, including unsynchronized body/tab/revision changes.
@@ -775,6 +782,7 @@ impl App {
             && let (Some(host), Some(editor)) = (&mut self.wrap.shared, self.view.editor_mut())
             && host.answer_steps(editor)
         {
+            self.wrap_queue_changed();
             self.wrap_sync_live();
         }
         self.wrap_lend_source();
@@ -984,6 +992,7 @@ impl App {
         if let Err(error) = host.navigate(motion, count, extend) {
             self.wrap_refused("The cursor couldn't move there", &error);
         } else if host.answer_steps(editor) {
+            self.wrap_queue_changed();
             self.apply(Damage { status: true, ..Default::default() });
         }
         self.wrap_lend_source();
@@ -1049,15 +1058,6 @@ impl App {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(super) fn wrap_reveal(&mut self, point: SourcePoint) -> WrapResult<()> {
-        if !self.wrap_live() {
-            return Err(WrapError::Stale);
-        }
-        self.wrap.shared.as_mut().expect("live host").request_reveal(point)?;
-        self.wrap_lend_source();
-        Ok(())
-    }
     /// The main cursor stays on screen, with as little scrolling as possible.
     pub(super) fn wrap_reveal_cursor(&mut self) {
         if self.wrap_live() && self.wrap.shared.as_mut().expect("live host").reveal_cursor().is_ok() {
@@ -1102,6 +1102,7 @@ impl App {
         if let Err(error) = host.hit(editor, row, cell, extend) {
             self.wrap_notice(format!("Couldn't select that: {error}"));
         } else if cursors != editor.external_cursor_generation().ok() {
+            self.wrap_queue_changed();
             self.apply(Damage { status: true, ..Default::default() });
         }
         true
@@ -1886,8 +1887,10 @@ mod tests {
 
     fn fill(app: &mut App, rx: &mpsc::Receiver<UserEvent>) -> Arc<Source> {
         let source = Source::capture(app, None);
-        submit(app, source.clone());
-        until(app, rx, |app| app.wrap_page().is_some());
+        if app.wrap_page().is_none() {
+            submit(app, source.clone());
+            until(app, rx, |app| app.wrap_page().is_some());
+        }
         source
     }
 
@@ -1975,7 +1978,7 @@ mod tests {
         let (mut app, rx) = host("abcdefghijklmno", 3, 3);
         fill(&mut app, &rx);
         paint(&mut app);
-        assert!(app.wrap_navigate("motion.down", 1, true));
+        assert!(app.wrap_navigate("motion.pageDown", 1, true));
         let (entered, held) = mpsc::sync_channel(1);
         let gate = Arc::new(Gate { entered, release: Mutex::new(false), changed: Condvar::new() });
         let source = Source::capture(&app, Some(gate.clone()));
@@ -2117,10 +2120,9 @@ mod tests {
         let text_x = app.text_start_px(8);
         app.pointer = (body.x + text_x + 2 * 8, body.y + 1);
         assert!(app.wrap_pointer(true));
-        assert!(!app.wrap_mutation_allowed());
-        let source = Source::capture(&app, None);
-        submit(&mut app, source.clone());
-        until(&mut app, &rx, |app| app.wrap.shared.as_ref().unwrap().mutation_gate() == MutationGate::Allowed);
+        assert!(app.wrap_mutation_allowed(), "the page on screen answers, without the worker");
+        assert_eq!((app.pending.rows.clone(), app.pending.scroll, app.pending.full), (vec![0], 0, false));
+        paint(&mut app);
         assert_eq!(app.view.editor().unwrap().primary_cursor().anchor, 0);
         assert_eq!(app.view.editor().unwrap().primary_cursor().head, "界".len() as u64);
         let theme = &theme_ui::chrome();
@@ -2138,16 +2140,19 @@ mod tests {
     /// Let the worker answer everything that was asked of it.
     fn settle(app: &mut App, rx: &mpsc::Receiver<UserEvent>) {
         let asked = |app: &App| app.wrap.shared.as_ref().unwrap().pending_inputs();
-        while app.wrap_waiting() || asked(app) != 0 {
+        loop {
+            if !app.wrap_live() {
+                let current = context(app);
+                sync(app, rx, current);
+            }
+            if !app.wrap_waiting() && asked(app) == 0 {
+                break;
+            }
             let before = asked(app);
             let source = Source::capture(app, None);
             drop(app.wrap_drive(source));
-            until(app, rx, |app| !app.wrap_waiting() && asked(app) == 0 || asked(app) < before);
-        }
-        if !app.wrap_live() {
-            let current = context(app);
-            sync(app, rx, current);
-            fill(app, rx);
+            let answered = |app: &App| !app.wrap_waiting() && asked(app) == 0 || asked(app) < before;
+            until(app, rx, |app| !app.wrap_live() || answered(app));
         }
     }
     /// 40 lines, and a drag from the first one to below the text.
@@ -2324,13 +2329,18 @@ mod tests {
     fn full_fifo_refuses_only_newest_app_input_and_escape_cancels_explicitly() {
         let (mut app, rx) = host("abcdefgh", 2, 3);
         fill(&mut app, &rx);
+        // The first steps stay on the page and are done at once.
+        assert!(app.wrap_navigate("motion.down", 2, false));
+        assert_eq!(app.wrap.shared.as_ref().unwrap().pending_inputs(), 0);
+        let current = context(&app);
+        sync(&mut app, &rx, current);
         for _ in 0..kwil_view_model::wrap_session::RELATIVE_CAPACITY {
             assert!(app.wrap_navigate("motion.down", 1, false));
         }
         let accepted = app.wrap.shared.as_ref().unwrap().pending_inputs();
         assert!(app.wrap_navigate("motion.up", 1, false));
         assert_eq!(app.wrap.shared.as_ref().unwrap().pending_inputs(), accepted);
-        assert!(app.view.notice().contains("Full"));
+        assert_eq!(app.view.notice(), "Still wrapping the text; try again in a moment");
         assert!(!app.wrap_mutation_allowed());
         assert!(app.wrap_cancel());
         assert_eq!(app.wrap.shared.as_ref().unwrap().pending_inputs(), 0);

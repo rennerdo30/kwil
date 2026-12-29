@@ -1060,6 +1060,18 @@ mod tests {
             self.sync_wrap();
             self.until_stage("prepared first page", |h| h.wrap.as_ref().unwrap().host().unwrap().page().is_some());
         }
+        /// Down to the last row on screen: the next step needs the worker.
+        fn to_last_row(&mut self, key: KeyCode, modifiers: KeyModifiers) -> u64 {
+            let page = self.wrap.as_ref().unwrap().host().unwrap().page().unwrap();
+            let rows = page.rows().len() as u64;
+            assert!(rows > 1 && !page.at_end, "the fixture needs text below the screen: {rows} rows");
+            for row in 1..rows {
+                self.press(key, modifiers);
+                assert_eq!(self.selection(), row * 4..row * 4, "a row on screen is reached at once");
+                assert_eq!(self.wrap.as_ref().unwrap().gate(), kwil_view_model::wrap_session::MutationGate::Allowed);
+            }
+            rows
+        }
         fn until(&mut self, ready: impl Fn(&Self) -> bool) {
             self.until_stage("worker condition", ready);
         }
@@ -1642,20 +1654,22 @@ mod tests {
 
     #[test]
     fn wrapped_real_keys_refuse_mutation_until_worker_publication_and_use_prepared_search_paint() {
-        let mut h = Harness::new("abcdefghijklmnopqrstuvwxyz0123456789");
+        let mut h = Harness::new(&format!("abcdefghijklmnopqrstuvwxyz0123456789{}", "-".repeat(80)));
         h.enable_wrap();
         assert!(h.view.line(0).is_none(), "live prepared mode exposes no logical cache");
         let revision = h.view.editor().unwrap().document().revision();
+        let rows = h.to_last_row(KeyCode::Down, KeyModifiers::NONE);
         assert!(matches!(h.press(KeyCode::Down, KeyModifiers::NONE), KeyResult::Changed(true)));
         assert_eq!(h.wrap.as_ref().unwrap().gate(), kwil_view_model::wrap_session::MutationGate::RefusedPending);
         h.press(KeyCode::Char('x'), KeyModifiers::NONE);
         assert_eq!(h.view.editor().unwrap().document().revision(), revision);
-        assert_eq!(h.selection(), 0..0, "typing never applies at the old caret");
+        let caret = (rows - 1) * 4;
+        assert_eq!(h.selection(), caret..caret, "typing never applies at the old caret");
         h.host.input(&mut h.view, &mut h.keys, SearchInput::ReplaceAll);
         assert!(h.view.notice().contains("Wrapped movement is pending"));
         assert_eq!(h.view.editor().unwrap().document().revision(), revision);
         h.until_stage("wrapped Down worker publication", |h| {
-            h.selection() == (4..4)
+            h.selection() == (caret + 4..caret + 4)
                 && h.wrap.as_ref().unwrap().gate() == kwil_view_model::wrap_session::MutationGate::Allowed
         });
         h.ctrl('f');
@@ -1691,7 +1705,7 @@ mod tests {
 
     #[test]
     fn wrapped_resolved_tombstone_custom_motion_and_palette_goto_share_the_busy_gate() {
-        let mut h = Harness::new("abcdefghijklmnop\nsecond line");
+        let mut h = Harness::new(&format!("{}\nsecond line", "abcdefghijklmnop".repeat(8)));
         h.enable_wrap();
         h.keys = KeymapEngine::new(
             Preset::VsCode,
@@ -1700,6 +1714,7 @@ mod tests {
         .unwrap();
         assert!(matches!(h.press(KeyCode::Down, KeyModifiers::NONE), KeyResult::Changed(false)));
         assert_eq!(h.wrap.as_ref().unwrap().gate(), kwil_view_model::wrap_session::MutationGate::Allowed);
+        let rows = h.to_last_row(KeyCode::Char('j'), KeyModifiers::CONTROL);
         h.press(KeyCode::Char('j'), KeyModifiers::CONTROL);
         assert_eq!(h.wrap.as_ref().unwrap().gate(), kwil_view_model::wrap_session::MutationGate::RefusedPending);
         let mut palette =
@@ -1715,12 +1730,13 @@ mod tests {
         );
         assert!(matches!(&intent, KeyResult::BodyExecute("navigation.goToLine", _, _)));
         let _ = resolve_wrap(&mut h.view, h.wrap.as_mut(), intent, Duration::ZERO, Preset::VsCode);
-        assert_eq!(h.selection(), 0..0, "palette GoTo cannot discard accepted movement");
+        let caret = (rows - 1) * 4;
+        assert_eq!(h.selection(), caret..caret, "palette GoTo cannot discard accepted movement");
         assert!(h.view.notice().contains("pending"));
         for handle in palette.stop() {
             handle.join().unwrap();
         }
-        h.until_stage("custom bound visual motion", |h| h.selection() == (4..4));
+        h.until_stage("custom bound visual motion", |h| h.selection().start > caret);
         h.finish();
     }
 
@@ -1738,11 +1754,10 @@ mod tests {
         h.press(KeyCode::Char('2'), KeyModifiers::NONE);
         h.press(KeyCode::Char('g'), KeyModifiers::NONE);
         h.press(KeyCode::Char('j'), KeyModifiers::NONE);
-        assert_eq!(h.wrap.as_ref().unwrap().gate(), kwil_view_model::wrap_session::MutationGate::RefusedPending);
-        h.until_stage("counted gj visual publication", |h| h.selection() == (8..8));
+        assert_eq!(h.selection(), 8..8, "counted gj follows the rows on screen");
         h.press(KeyCode::Char('g'), KeyModifiers::NONE);
         h.press(KeyCode::Char('k'), KeyModifiers::NONE);
-        h.until_stage("gk visual publication", |h| h.selection() == (4..4));
+        assert_eq!(h.selection(), 4..4);
         h.finish();
     }
 

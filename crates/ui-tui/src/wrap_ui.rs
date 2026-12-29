@@ -1915,32 +1915,54 @@ mod tests {
         let text = fixture.host().geometry().text;
         let mouse = |x, y, kind| MouseEvent { kind, column: x, row: y, modifiers: KeyModifiers::NONE };
         assert!(matches!(
-            fixture.host_mut().mouse(mouse(text.x - 1, text.y, MouseEventKind::Down(MouseButton::Left))),
+            fixture
+                .host
+                .as_mut()
+                .unwrap()
+                .mouse(Some(&mut fixture.editor), mouse(text.x - 1, text.y, MouseEventKind::Down(MouseButton::Left))),
             Input::Pass
         ));
         assert!(matches!(
-            fixture.host_mut().mouse(mouse(text.right(), text.y, MouseEventKind::Down(MouseButton::Left))),
+            fixture
+                .host
+                .as_mut()
+                .unwrap()
+                .mouse(Some(&mut fixture.editor), mouse(text.right(), text.y, MouseEventKind::Down(MouseButton::Left))),
             Input::Pass
         ));
         assert!(matches!(
-            fixture.host_mut().mouse(mouse(text.x + 1, text.y, MouseEventKind::Down(MouseButton::Left))),
+            fixture
+                .host
+                .as_mut()
+                .unwrap()
+                .mouse(Some(&mut fixture.editor), mouse(text.x + 1, text.y, MouseEventKind::Down(MouseButton::Left))),
             Input::Accepted
         ));
-        assert_eq!(fixture.host().mutation_gate(), MutationGate::RefusedPending);
-        let _ = fixture.publication();
+        assert_eq!(fixture.host().mutation_gate(), MutationGate::Allowed);
+        assert!(!fixture.host().needs_source(), "the page on screen answers a click");
         assert_eq!(
             fixture.editor.primary_cursor().head,
             0,
             "wide-cell interior hits the complete source cluster start"
         );
         assert!(matches!(
-            fixture.host_mut().mouse(mouse(text.x + 2, text.y, MouseEventKind::Down(MouseButton::Left))),
+            fixture
+                .host
+                .as_mut()
+                .unwrap()
+                .mouse(Some(&mut fixture.editor), mouse(text.x + 2, text.y, MouseEventKind::Down(MouseButton::Left))),
             Input::Accepted
         ));
-        let _ = fixture.publication();
         assert_eq!(fixture.editor.primary_cursor().head, 3, "tab uses its one-byte source endpoint");
-        assert!(matches!(fixture.host_mut().mouse(mouse(text.x, text.y, MouseEventKind::ScrollDown)), Input::Accepted));
-        assert_eq!(fixture.host().mutation_gate(), MutationGate::RefusedPending);
+        assert!(matches!(
+            fixture
+                .host
+                .as_mut()
+                .unwrap()
+                .mouse(Some(&mut fixture.editor), mouse(text.x, text.y, MouseEventKind::ScrollDown)),
+            Input::Accepted
+        ));
+        assert_eq!(fixture.host().mutation_gate(), MutationGate::Allowed, "scrolling does not hold up typing");
         let _ = fixture.publication();
     }
 
@@ -1957,13 +1979,14 @@ mod tests {
         assert_eq!(primary.head, 9);
         assert_eq!(primary.head_affinity, CaretAffinity::Upstream);
         let page = fixture.host().page().unwrap();
-        assert_eq!(page.rows()[0].source_coverage, 5..9);
-        assert_eq!(page.rows()[1].source_coverage, 9..13);
+        assert_eq!(page.rows()[0].source_coverage, 0..4, "the page stays where it is");
+        assert_eq!(page.rows()[1].source_coverage, 5..9);
+        assert_eq!(page.rows()[2].source_coverage, 9..13);
         let mut terminal = Terminal::new(TestBackend::new(24, 8)).unwrap();
         fixture.paint(&mut terminal, &Paint::empty(page.key));
         assert_eq!(
             terminal.backend().cursor_position(),
-            ratatui::layout::Position::new(13, 1),
+            ratatui::layout::Position::new(13, 2),
             "terminal margin clamps the caret on its upstream row, never the next continuation"
         );
     }
@@ -1974,12 +1997,15 @@ mod tests {
         fixture.fill();
         let text = fixture.host().geometry().text;
         assert!(matches!(
-            fixture.host_mut().mouse(MouseEvent {
-                kind: MouseEventKind::ScrollDown,
-                column: text.x,
-                row: text.y,
-                modifiers: KeyModifiers::NONE
-            }),
+            fixture.host.as_mut().unwrap().mouse(
+                Some(&mut fixture.editor),
+                MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: text.x,
+                    row: text.y,
+                    modifiers: KeyModifiers::NONE
+                }
+            ),
             Input::Accepted
         ));
         let publication = fixture.publication();
