@@ -22,12 +22,17 @@ impl Editor {
             )?));
         }
         let damage = match id {
-            "edit.insert" if args.text.is_some() => self.insert_text(args.text.as_deref().unwrap(), args.at)?,
+            "edit.insert" if args.text.is_some() => {
+                let text = args.text.as_deref().unwrap();
+                if args.typed { self.type_text(text, args.at)? } else { self.insert_text(text, args.at)? }
+            }
             "edit.insert" | "mode.insert" => {
                 self.start_insert(None);
                 Damage::default()
             }
             "edit.newline" => self.newline()?,
+            "edit.insertLineBelow" => self.insert_line(false)?,
+            "edit.insertLineAbove" => self.insert_line(true)?,
             "edit.backspace" => self.delete(true, false)?,
             "edit.delete" | "edit.deleteCharacter" => {
                 if count == 1 {
@@ -130,6 +135,7 @@ impl Editor {
                 };
                 Damage { full: true, status: true, ..Damage::default() }
             }
+            _ if TextCommand::from_id(id).is_some() => self.run_text_command(TextCommand::from_id(id).unwrap())?,
             _ => {
                 return Ok(CommandResult {
                     damage: Damage { status: true, ..Damage::default() },
@@ -148,6 +154,7 @@ impl Editor {
     }
     fn finish_insert(&mut self) {
         if !self.inserted.is_empty() {
+            self.repeat_open_pairs();
             self.repeat = Some(if let Some(prefix) = self.insert_prefix.take() {
                 Repeat::Vim(prefix, std::mem::take(&mut self.inserted))
             } else {

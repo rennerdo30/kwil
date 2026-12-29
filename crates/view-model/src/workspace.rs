@@ -233,12 +233,21 @@ struct EditorLoan {
     key: kwil_core_search::worker::SearchKey,
     operation: u64,
     formatting: bool,
+    text: Option<crate::TextCommand>,
     file_action: Option<crate::document_worker::FileAction>,
+}
+impl EditorLoan {
+    /// The result line of a sort, case change or match selection.
+    fn text_notice(&self, result: &io::Result<Damage>) -> Option<String> {
+        let command = self.text?;
+        Some(result.as_ref().map_or_else(ToString::to_string, |_| command.done().into()))
+    }
 }
 
 enum PendingEditorAction {
     File(crate::document_worker::FileAction),
     Format { selection: bool, language: Option<String> },
+    Text(crate::TextCommand),
     Replace(kwil_core_search::worker::ReplaceRecipe),
 }
 
@@ -580,6 +589,24 @@ impl Workspace {
         self.submit_editor_job(key, PendingEditorAction::Format { selection, language })
     }
 
+    /// Sorting, case changes and match selection run at once while they are
+    /// small. True when the worker took the command and will report back.
+    pub fn start_text_command(&mut self, id: &str) -> io::Result<bool> {
+        let Some(command) = crate::TextCommand::from_id(id) else { return Ok(false) };
+        let Some(editor) = self.editor().filter(|_| self.files.worker.is_some()) else { return Ok(false) };
+        if !editor.text_command_needs_worker(command)? {
+            return Ok(false);
+        }
+        if self.wrap_input_blocked() {
+            return Err(io::Error::other("The wrapped view is closing. Try again in a moment."));
+        }
+        let id = self.active_id();
+        let revision = self.editor_job_revision(id);
+        let key = kwil_core_search::worker::SearchKey { document_id: id.0, revision, generation: 0 };
+        self.submit_editor_job(key, PendingEditorAction::Text(command))?;
+        Ok(true)
+    }
+
     fn editor_job_revision(&self, id: DocumentId) -> u64 {
         self.views[&id].editor().map_or_else(
             || {
@@ -641,7 +668,7 @@ impl Workspace {
                 if file {
                     "File worker is busy; retry after opening or saving completes"
                 } else {
-                    "Document/recovery worker is busy; retry replacement"
+                    "The file is busy right now. Try again in a moment."
                 },
             ));
         }
@@ -660,7 +687,7 @@ impl Workspace {
             return Err(io::Error::other(if file {
                 "File worker is busy; retry after opening or saving completes"
             } else {
-                "Replacement requires an admitted recovery observer"
+                "This file can't be changed now because its recovery copy isn't ready. Try again in a moment."
             }));
         }
         if let Some(editor) = view.editor() {
@@ -702,6 +729,7 @@ impl Workspace {
         self.sync_all();
         let formatting = matches!(action, PendingEditorAction::Format { .. });
         let file_action = if let PendingEditorAction::File(action) = &action { Some(*action) } else { None };
+        let text = if let PendingEditorAction::Text(command) = &action { Some(*command) } else { None };
         let editor = Box::new(self.views.get_mut(&id).unwrap().editor.take().unwrap());
         let request = match action {
             PendingEditorAction::Replace(recipe) => {
@@ -710,6 +738,7 @@ impl Workspace {
             PendingEditorAction::Format { selection, language } => {
                 DocumentRequest::Format { key, operation, editor, selection, language }
             }
+            PendingEditorAction::Text(command) => DocumentRequest::Text { key, operation, editor, command },
             PendingEditorAction::File(action) => DocumentRequest::FileAction {
                 key,
                 operation,
@@ -720,13 +749,15 @@ impl Workspace {
         };
         match self.files.worker.as_ref().unwrap().try_submit(request) {
             Ok(()) => {
-                self.files.loans.insert(id, EditorLoan { key, operation, formatting, file_action });
+                self.files.loans.insert(id, EditorLoan { key, operation, formatting, text, file_action });
                 self.input_epoch = self.input_epoch.wrapping_add(1);
                 self.views.get_mut(&id).unwrap().set_notice(
                     if file_action.is_some() {
                         "Updating file..."
                     } else if formatting {
                         "Formatting..."
+                    } else if text.is_some() {
+                        "Working..."
                     } else {
                         "Replacing..."
                     }
@@ -744,6 +775,7 @@ impl Workspace {
                     DocumentRequest::Format { editor, selection, language, .. } => {
                         (editor, PendingEditorAction::Format { selection, language })
                     }
+                    DocumentRequest::Text { editor, command, .. } => (editor, PendingEditorAction::Text(command)),
                     DocumentRequest::FileAction { editor, action, .. } => (editor, PendingEditorAction::File(action)),
                     _ => unreachable!(),
                 };
@@ -2510,6 +2542,7 @@ impl Workspace {
                     return std::ops::ControlFlow::Continue(damage);
                 }
                 let formatting = self.files.loans.get(&id).is_some_and(|loan| loan.formatting);
+                let text = self.files.loans.get(&id).and_then(|loan| loan.text_notice(&result));
                 let action = self.finish_file_action(id, result.is_ok());
                 let view = self.views.get_mut(&id).expect("loan target cannot close");
                 debug_assert!(view.editor.is_none());
@@ -2527,6 +2560,7 @@ impl Workspace {
                 prepare_view_publication(view, intended_wrap, false);
                 self.input_epoch = self.input_epoch.wrapping_add(1);
                 let notice = match result {
+                    _ if text.is_some() => text.unwrap(),
                     Ok(_) if formatting => "Formatting complete".to_string(),
                     Err(error) if formatting => format!("Format: {error}"),
                     Ok(_) => action.map_or("Replacement complete", |action| action.notice()).to_string(),

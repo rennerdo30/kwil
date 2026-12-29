@@ -2457,10 +2457,7 @@ impl App {
                 match keys.feed_with_selection(chord) {
                     VimResult::Pending => return,
                     VimResult::Command(call) => {
-                        if call.id == "mode.normal"
-                            && mode == kwil_core_commands::Mode::Normal
-                            && self.several_cursors()
-                            && self.search_escape()
+                        if call.id == "mode.normal" && mode == kwil_core_commands::Mode::Normal && self.search_escape()
                         {
                             return;
                         }
@@ -2540,15 +2537,14 @@ impl App {
                     VimResult::Unbound => {
                         let suppressed = keys.suppresses_fallback();
                         let fallback = Self::unbound_key(keys, &ev.logical_key, ev.text, self.mods);
-                        if matches!(ev.logical_key, Key::Named(NamedKey::Escape))
-                            && !suppressed
-                            && !chord_begun
-                            && self.several_cursors()
-                        {
-                            if !self.search_escape() {
-                                self.edit(input::Action::Command("edit.singleCursor"));
+                        if matches!(ev.logical_key, Key::Named(NamedKey::Escape)) && !suppressed && !chord_begun {
+                            if self.search_escape() {
+                                return;
                             }
-                            return;
+                            if self.several_cursors() {
+                                self.edit(input::Action::Command("edit.singleCursor"));
+                                return;
+                            }
                         }
                         if self.view.hex_active() {
                             if suppressed {
@@ -2600,9 +2596,29 @@ impl App {
         input::translate(key, text, mods, false).map_or(UnboundKey::Ignore, UnboundKey::Edit)
     }
 
+    /// Large sorts, case changes and match searches go to the worker.
+    fn dispatch_text_command(&mut self, id: &str) -> bool {
+        let other_body = self.view.hex_active() || self.view.compare.open || self.logs.owns_body();
+        if other_body || kwil_view_model::TextCommand::from_id(id).is_none() {
+            return false;
+        }
+        if self.preview_blocks_command(id) || self.wrap_command(id, 1, false) {
+            return true;
+        }
+        match self.view.start_text_command(id) {
+            Ok(false) => return false,
+            Ok(true) => self.apply(Damage { status: true, ..Default::default() }),
+            Err(error) => {
+                let damage = self.view.set_notice(error.to_string());
+                self.apply(damage);
+            }
+        }
+        true
+    }
+
     fn dispatch_format(&mut self, id: &str) -> bool {
         if !matches!(id, "edit.formatDocument" | "edit.formatSelection") {
-            return false;
+            return self.dispatch_text_command(id);
         }
         if self.preview_blocks_command(id) || self.wrap_command(id, 1, false) {
             return true;
@@ -2631,6 +2647,10 @@ impl App {
         }
         if self.hex_edit(&action) {
             return;
+        }
+        let typed = matches!(action, input::Action::Text(_));
+        if typed && let Some(host) = &self.highlighting {
+            host.share_language(&mut self.view);
         }
         let (id, text) = match action {
             input::Action::Command(id) => (id, None),
@@ -2662,8 +2682,13 @@ impl App {
         if self.wrap_command(id, 1, self.mods.shift_key()) {
             return;
         }
-        let args =
-            CommandArgs { text, at: self.started.elapsed(), extend: self.mods.shift_key(), ..Default::default() };
+        let args = CommandArgs {
+            text,
+            typed,
+            at: self.started.elapsed(),
+            extend: self.mods.shift_key(),
+            ..Default::default()
+        };
         let result = if matches!(id, "edit.copy" | "edit.cut" | "edit.paste") {
             let hwnd = self.gfx.as_ref().map_or(0, |gfx| gfx.hwnd);
             self.view

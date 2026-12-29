@@ -174,6 +174,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn typing_closes_brackets_and_a_composed_one_stays_single() {
+        let mut app = app("", 4);
+        let content = |app: &App| {
+            let mut bytes = Vec::new();
+            app.view.editor().unwrap().document().snapshot().write_to(&mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        app.edit(input::Action::Text("(".into()));
+        assert_eq!(content(&app), "()");
+        app.edit(input::Action::Command("edit.backspace"));
+        assert_eq!(content(&app), "");
+        let destination = ime::capture(&app.view, true);
+        ime::commit(&mut app.view, destination, "(".into(), std::time::Duration::ZERO);
+        assert_eq!(content(&app), "(");
+        app.edit(input::Action::Command("edit.selectAll"));
+        app.edit(input::Action::Command("edit.sortLinesAscending"));
+        app.edit(input::Action::Command("edit.lowerCase"));
+        assert_eq!(content(&app), "(", "commands without an effect change nothing");
+        assert!(!app.view.notice().contains("not implemented"));
+
+        app.view.editor_mut().unwrap().set_language(Some("markdown".into()));
+        assert!(app.dispatch_markdown("view.markdownPreview"));
+        assert!(app.dispatch_format("edit.upperCase"), "the preview is read-only for text of any size");
+        assert_eq!(app.view.notice(), "Switch to Text or Split to edit");
+    }
+
+    #[test]
     fn only_rows_with_a_new_look_are_drawn_again() {
         let mut app = app("fn a {\n    word\n    other\n}\nplain\nword\nlast", 8);
         app.sync_aids(0);

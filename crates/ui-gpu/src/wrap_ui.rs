@@ -2083,6 +2083,40 @@ mod tests {
     }
 
     #[test]
+    fn closing_pairs_and_text_commands_work_on_wrapped_rows() {
+        let (mut app, rx) = host("bb aa\ncc dd aa\n", 5, 5);
+        fill(&mut app, &rx);
+        let step = |app: &mut App, cursors: &[(u64, u64)], action: input::Action| {
+            let cursors = cursors
+                .iter()
+                .map(|&(anchor, head)| kwil_view_model::Cursor { anchor, head, desired_column: None })
+                .collect();
+            app.view.editor_mut().unwrap().set_cursors(cursors, 0).unwrap();
+            let current = context(app);
+            sync(app, &rx, current);
+            fill(app, &rx);
+            app.edit(action);
+            let mut bytes = Vec::new();
+            app.view.editor().unwrap().document().snapshot().write_to(&mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        // Behind both `aa`; the second one stands on the third row.
+        let typed = step(&mut app, &[(5, 5), (14, 14)], input::Action::Text("(".into()));
+        assert_eq!(typed, "bb aa()\ncc dd aa()\n");
+        let upper = step(&mut app, &[(3, 5), (14, 16)], input::Action::Command("edit.upperCase"));
+        assert_eq!(upper, "bb AA()\ncc dd AA()\n");
+        let sorted = step(&mut app, &[(0, 0)], input::Action::Command("edit.sortLinesDescending"));
+        assert_eq!(sorted, "cc dd AA()\nbb AA()\n");
+        let inserted = step(&mut app, &[(7, 7)], input::Action::Command("edit.insertLineBelow"));
+        assert_eq!(inserted, "cc dd AA()\n\nbb AA()\n");
+        step(&mut app, &[(7, 7)], input::Action::Command("edit.selectAllMatches"));
+        let editor = app.view.editor().unwrap();
+        let places: Vec<_> = editor.cursors().iter().map(|cursor| cursor.selection()).collect();
+        assert_eq!(places, [6..8, 15..17]);
+        stop(&mut app);
+    }
+
+    #[test]
     fn markdown_split_uses_actual_text_width_and_preview_excludes_wrap_body() {
         let (mut app, rx) = host("# Markdown\nparagraph", 20, 3);
         app.view.editor_mut().unwrap().set_language(Some("markdown".into()));

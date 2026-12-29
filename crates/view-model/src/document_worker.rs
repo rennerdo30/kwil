@@ -376,6 +376,13 @@ pub enum DocumentRequest {
         selection: bool,
         language: Option<String>,
     },
+    /// Sort, change case or select matches in more text than fits a frame.
+    Text {
+        key: kwil_core_search::worker::SearchKey,
+        operation: u64,
+        editor: Box<crate::Editor>,
+        command: crate::TextCommand,
+    },
     Prepare {
         root: Option<PathBuf>,
     },
@@ -1535,6 +1542,10 @@ impl DocumentWorker {
                         }
                         DocumentRequest::Format { key, operation, mut editor, selection, language } => {
                             let result = editor.apply_formatting(selection, language);
+                            complete(DocumentResult::Replaced { key, operation, editor, result });
+                        }
+                        DocumentRequest::Text { key, operation, mut editor, command } => {
+                            let result = editor.run_text_command(command);
                             complete(DocumentResult::Replaced { key, operation, editor, result });
                         }
                         DocumentRequest::Prepare { root } => {

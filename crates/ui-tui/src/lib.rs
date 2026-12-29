@@ -578,6 +578,9 @@ fn run_workspace_with_terminal_init(
                                 keys.cancel_pending();
                                 view.set_notice("Wrapped movement cancelled".into());
                             }
+                            if let Some(host) = &highlighting {
+                                host.share_language(view);
+                            }
                             let intent = if wrap_cancelled {
                                 KeyResult::Changed(true)
                             } else if themes.is_open() {
@@ -2427,7 +2430,7 @@ fn key(
         KeyCode::Tab => "edit.indent",
         KeyCode::BackTab => "edit.outdent",
         KeyCode::Char(c) if !ctrl && !k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER) => {
-            return body_execute(view, "edit.insert", Some(c.to_string()), false, elapsed);
+            return type_character(view, c, elapsed);
         }
         _ => return KeyResult::Changed(false),
     };
@@ -2436,6 +2439,15 @@ fn key(
 
 fn prepared_body(view: &View) -> bool {
     view.editor().is_some_and(|editor| editor.settings.editor.word_wrap)
+}
+/// One key press. Bracketed paste keeps using `body_execute`.
+fn type_character(view: &mut View, character: char, at: std::time::Duration) -> KeyResult {
+    let args = CommandArgs { text: Some(character.to_string()), typed: true, at, ..Default::default() };
+    if prepared_body(view) {
+        KeyResult::BodyExecute("edit.insert", args, 1)
+    } else {
+        KeyResult::Changed(execute_args(view, "edit.insert", &args))
+    }
 }
 fn body_execute(
     view: &mut View,
@@ -2641,7 +2653,10 @@ fn chord(event: KeyEvent) -> Option<kwil_core_commands::KeyChord> {
 }
 
 fn execute(view: &mut View, id: &str, text: Option<String>, extend: bool, at: std::time::Duration) -> bool {
-    match view.execute(id, &CommandArgs { text, extend, at, ..Default::default() }, 1) {
+    execute_args(view, id, &CommandArgs { text, extend, at, ..Default::default() })
+}
+fn execute_args(view: &mut View, id: &str, args: &CommandArgs) -> bool {
+    match view.execute(id, args, 1) {
         Ok(result) => match result.status {
             CommandStatus::Message(message) | CommandStatus::NotImplemented(message) => {
                 view.set_notice(message);
@@ -2786,6 +2801,18 @@ fn resolve_wrap(
     if let Some(message) = wrap_ui::mutation_notice(runtime.gate()) {
         view.set_notice(message.into());
         return KeyResult::Changed(true);
+    }
+    if let KeyResult::BodyInvoke(kwil_core_commands::vim::Invocation { id, .. }, _) | KeyResult::BodyExecute(id, ..) =
+        &intent
+    {
+        match view.start_text_command(id) {
+            Ok(false) => {}
+            Ok(true) => return KeyResult::Changed(true),
+            Err(error) => {
+                view.set_notice(error.to_string());
+                return KeyResult::Changed(true);
+            }
+        }
     }
     match intent {
         KeyResult::BodyInvoke(call, extend) => invoke_body(view, call, extend, at, preset),
@@ -3338,6 +3365,21 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_that_arrives_as_key_presses_adds_no_closing_characters() {
+        let mut view = View::new(None);
+        view.set_rows(8);
+        let mut keys = KeymapEngine::new(Preset::VsCode, &[]).unwrap();
+        // Windows terminals send no paste events.
+        for character in "if (a[0]) {\nb = \"c\";\n}\nend".chars() {
+            let code = if character == '\n' { KeyCode::Enter } else { KeyCode::Char(character) };
+            key(&mut view, KeyEvent::new(code, KeyModifiers::NONE), Duration::ZERO, &mut keys, Preset::VsCode);
+        }
+        let mut bytes = Vec::new();
+        view.editor().unwrap().document().snapshot().write_to(&mut bytes).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), "if (a[0]) {\n    b = \"c\";\n}\nend");
+    }
+
+    #[test]
     fn escape_goes_back_to_one_cursor_after_a_begun_shortcut() {
         let mut view = View::new(None);
         view.set_rows(3);
@@ -3806,6 +3848,34 @@ mod tests {
             ),
             "tombstone must suppress quit fallback"
         );
+    }
+
+    #[test]
+    fn typed_brackets_close_themselves_and_pasted_ones_stay_exact() {
+        let content = |view: &View| {
+            let mut bytes = Vec::new();
+            view.editor().unwrap().document().snapshot().write_to(&mut bytes).unwrap();
+            String::from_utf8(bytes).unwrap()
+        };
+        let mut view = View::new(None);
+        view.set_rows(3);
+        let mut keys = KeymapEngine::new(Preset::VsCode, &[]).unwrap();
+        let mut press = |view: &mut View, code, modifiers| {
+            key(view, KeyEvent::new(code, modifiers), Duration::ZERO, &mut keys, Preset::VsCode);
+        };
+        for character in "f(x)".chars() {
+            press(&mut view, KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        assert_eq!(content(&view), "f(x)", "the closing bracket is typed over");
+        press(&mut view, KeyCode::Char('['), KeyModifiers::NONE);
+        assert_eq!(content(&view), "f(x)[]");
+        press(&mut view, KeyCode::Backspace, KeyModifiers::NONE);
+        body_execute(&mut view, "edit.insert", Some("{".into()), false, Duration::ZERO);
+        assert_eq!(content(&view), "f(x){", "pasted text gets nothing added");
+        press(&mut view, KeyCode::Char('l'), KeyModifiers::CONTROL);
+        assert_eq!(view.editor().unwrap().primary_cursor().selection(), 0..5);
+        execute(&mut view, "edit.upperCase", None, false, Duration::ZERO);
+        assert_eq!(content(&view), "F(X){");
     }
 
     /// Every command the palette offers runs in the TUI: none may answer

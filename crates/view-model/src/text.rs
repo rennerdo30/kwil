@@ -231,6 +231,12 @@ pub(crate) fn word_backward(s: &Snapshot, at: u64) -> io::Result<u64> {
     Ok(p)
 }
 
+/// No word character touches either end of `range`.
+pub(crate) fn whole_word(s: &Snapshot, range: &Range<u64>) -> io::Result<bool> {
+    let word = |at| character(s, at).map(|(character, _)| is_word(character));
+    Ok((range.start == 0 || !word(previous(s, range.start)?)?) && (range.end == s.len() || !word(range.end)?))
+}
+
 pub(crate) fn word_range(s: &Snapshot, at: u64, around: bool) -> io::Result<Range<u64>> {
     let mut start = at.min(s.len());
     let initial = class(character(s, start)?.0);

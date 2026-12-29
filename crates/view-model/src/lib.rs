@@ -55,7 +55,7 @@ pub use editor::{
     Clipboard, ClipboardData, CommandArgs, CommandResult, CommandStatus, Cursor, Editor, Motion, SelectionSize,
 };
 pub use editor::{EditObserverRefusal, EditObserverRefusalReason};
-pub use editor::{LineChange, LineRun};
+pub use editor::{LineChange, LineRun, MATCH_SCAN_BYTES, TEXT_COMMAND_BYTES, TextCommand};
 pub use editor::{SaveCompletionRefusal, SaveCompletionRefusalReason};
 
 /// A message from a worker thread for the status bar (update notices,

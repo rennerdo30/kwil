@@ -35,6 +35,14 @@ pub struct SnapshotImporter {
 }
 
 impl SnapshotImporter {
+    /// Rebuild `range` of a snapshot of this document from kept parts and new
+    /// text. Reads the range into memory: bound it, and use a worker above a
+    /// few blocks.
+    pub fn composer(&self, source: &Snapshot, range: Range<u64>) -> io::Result<crate::Composer<'_>> {
+        source.check_range(&range)?;
+        crate::Composer::new(source.root.clone(), range, &self.added)
+    }
+
     pub fn prepare(&self, source: &Snapshot, range: Range<u64>) -> io::Result<Snapshot> {
         source.check_range(&range)?;
         piece_tree::recovery_cut(&source.root, range.start, &mut || Ok(()))?;

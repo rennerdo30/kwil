@@ -2530,6 +2530,7 @@ dependencies = [
  "kwil-core-syntax",
  "kwil-core-text",
  "kwil-core-workspace",
+ "memchr",
  "unicode-segmentation",
  "unicode-width",
 ]
