@@ -91,6 +91,9 @@ roles! {
     Border => "border.foreground", Accent => "accent.foreground",
     SearchMatch => "search.background", Added => "diff.added.background",
     Removed => "diff.removed.background", Error => "error.foreground",
+    Occurrence => "occurrence.background", Changed => "change.foreground",
+    Deleted => "change.deleted.foreground", IndentGuide => "indentGuide.foreground",
+    ActiveIndentGuide => "indentGuide.active.foreground",
 }
 pub const UI_ROLE_COUNT: usize = UiRole::ALL.len();
 
@@ -149,7 +152,7 @@ impl Theme {
                 [
                     0x191a1e, 0xe5e7eb, 0x16171b, 0x7c818c, 0x16171b, 0xb9c1cf, 0x304765, 0xe5e7eb, 0x22242a, 0x7c818c,
                     0x0f1013, 0x9ba1ac, 0x24262c, 0xf4f5f7, 0x202126, 0xe5e7eb, 0x35373f, 0x78aaff, 0x695522, 0x183d30,
-                    0x482832, 0xff8080,
+                    0x482832, 0xff8080, 0x363b47, 0x4fae7d, 0xd0687a, 0x2f323b, 0x565c6b,
                 ],
             ),
             Scheme::Light => (
@@ -157,7 +160,7 @@ impl Theme {
                 [
                     0xf7f9fc, 0x202c40, 0xecf0f6, 0x5c6a80, 0xe7edf5, 0x3b4b63, 0xc9dff5, 0x202c40, 0xeef2f8, 0x758399,
                     0xd9e0ea, 0x46546a, 0xf7f9fc, 0x202c40, 0xecf0f6, 0x202c40, 0xc2ccda, 0x165b85, 0xf4e0a1, 0xd8eee0,
-                    0xf5dce0, 0xb52d40,
+                    0xf5dce0, 0xb52d40, 0xdfe4ec, 0x3a9663, 0xc24a5e, 0xd9dfe9, 0xa3afc1,
                 ],
             ),
         };

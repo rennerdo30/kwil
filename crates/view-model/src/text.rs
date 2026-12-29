@@ -199,6 +199,10 @@ fn class(c: char) -> u8 {
     }
 }
 
+pub(crate) fn is_word(c: char) -> bool {
+    class(c) == 1
+}
+
 pub(crate) fn word_forward(s: &Snapshot, at: u64) -> io::Result<u64> {
     let mut p = at;
     let initial = class(character(s, p)?.0);

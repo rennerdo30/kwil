@@ -498,9 +498,48 @@ impl Buffer {
         Snapshot { originals: Arc::new(piece_tree::original_uses(&root, 0..len)), root, retained_storage }
     }
 
+    /// A staged snapshot with one range replaced by prepared text. Its storage
+    /// bookkeeping follows the edit, as in `insert` and `delete`: computing it
+    /// from the whole tree for every replayed edit would be quadratic, in time
+    /// and in what the undo entries hold.
+    pub(crate) fn recovery_replaced(before: &Snapshot, range: Range<u64>, fragment: Tree) -> io::Result<Snapshot> {
+        let (left, tail) = piece_tree::split(before.root.clone(), range.start).map_err(io::Error::other)?;
+        let (_, right) = piece_tree::split(tail, range.end - range.start).map_err(io::Error::other)?;
+        let added = 0..fragment.as_ref().map_or(0, |node| node.metrics.bytes);
+        let mut retained_storage = before.retained_storage.clone();
+        retained_storage.change_range(&before.root, range.clone(), true);
+        retained_storage.change_range(&fragment, added.clone(), false);
+        let mut originals = before.originals.clone();
+        if !range.is_empty() {
+            for (id, (_, bytes)) in piece_tree::original_uses(&before.root, range) {
+                let uses = Arc::make_mut(&mut originals);
+                if let Some((_, remaining)) = uses.get_mut(&id) {
+                    *remaining -= bytes;
+                    if *remaining == 0 {
+                        uses.remove(&id);
+                    }
+                }
+            }
+        }
+        for (id, (source, bytes)) in piece_tree::original_uses(&fragment, added) {
+            Arc::make_mut(&mut originals).entry(id).or_insert((source, 0)).1 += bytes;
+        }
+        let root = piece_tree::join(piece_tree::join(left, fragment), right);
+        Ok(Snapshot { root, originals, retained_storage })
+    }
+
     pub(crate) fn recovery_install(&mut self, snapshot: Snapshot) {
         self.advance_worker_epoch().expect("core mutation epoch exhausted before mutation");
         self.snapshot = snapshot;
+    }
+
+    /// The bookkeeping kept per edit equals a full recount of the tree.
+    #[cfg(test)]
+    pub(crate) fn assert_bookkeeping(snapshot: &Snapshot) {
+        snapshot.retained_storage.assert_matches_tree(&snapshot.root);
+        let bytes = |uses: &OriginalUses| uses.iter().map(|(id, (_, bytes))| (*id, *bytes)).collect::<Vec<_>>();
+        let recount = piece_tree::original_uses(&snapshot.root, 0..snapshot.len());
+        assert_eq!(bytes(&snapshot.originals), bytes(&recount));
     }
 
     #[cfg(test)]

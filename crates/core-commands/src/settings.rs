@@ -103,6 +103,8 @@ group!(EditorSettings {
     insert_spaces: bool = true,
     auto_indent: bool = true,
     show_whitespace: bool = false,
+    indent_guides: bool = true,
+    highlight_occurrences: bool = true,
     trim_trailing_whitespace_on_save: bool = false
 });
 group!(FilesSettings {
@@ -459,6 +461,8 @@ fn known(path: &str) -> &'static [&'static str] {
             "insert_spaces",
             "auto_indent",
             "show_whitespace",
+            "indent_guides",
+            "highlight_occurrences",
             "trim_trailing_whitespace_on_save",
         ],
         "files" => &["small_file_threshold_bytes", "backup", "restore_session", "journal_interval_seconds"],

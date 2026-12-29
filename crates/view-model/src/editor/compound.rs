@@ -135,9 +135,10 @@ impl Editor {
         let result = result.and_then(|result| {
             let first = compound.shapes.first().map(|s| text::row(&snapshot, s.range.start)).transpose()?;
             let last = compound.shapes.last().map(|s| text::row(&snapshot, s.range.end)).transpose()?;
-            Ok((result, first.zip(last)))
+            let lines = EditLines::compound(&snapshot, &self.document.snapshot(), &compound.shapes)?;
+            Ok((result, first.zip(last), lines))
         });
-        let (result, rows) = match result {
+        let (result, rows, lines) = match result {
             Ok(result) => result,
             Err(error) => {
                 self.document.buffer.cancel();
@@ -162,6 +163,7 @@ impl Editor {
                 after: self.document.snapshot(),
                 recipe: Recipe::Explicit(Arc::new(compound.shapes)),
             };
+            self.track_edit(&lines, false);
             self.redo.clear();
             self.undo.push_back(HistoryEntry {
                 before: before.clone(),
@@ -169,6 +171,7 @@ impl Editor {
                 edited: first..last + 1,
                 structural: snapshot.line_count() != self.document.buffer.line_count(),
                 transition: transition.clone(),
+                lines,
             });
             self.charge_model_history();
             self.publish(transition, before.revision, self.document.revision, EditKind::Edit);
