@@ -241,15 +241,21 @@ fn wrap_syntax_consumer_refuses_default_margin_before_any_source_read() {
 #[test]
 fn wrap_syntax_window_cap_does_not_omit_text_rows_or_expand_a_coverage_gap() {
     let key = key(1, 130);
-    let bytes = "X\n".repeat(129);
+    // An opaque cluster on every line: its text is never a syntax request.
+    let bytes = format!("XA{}\n", "\u{301}".repeat(160)).repeat(64);
     let source = Bytes::new(key, bytes.as_bytes(), 7);
     let mut engine = LayoutEngine::with_chunk_limit(AllocationBudget::default(), 7).unwrap();
     let page = engine.fill(key, &source, TopAnchor::default(), &NoCancellation).unwrap();
-    assert_eq!(page.rows().len(), 130);
+    assert_eq!(page.rows().len(), 129);
     assert!(page.at_end);
-    assert_eq!(page.syntax_windows().len(), MAX_SYNTAX_WINDOWS);
-    assert_eq!(page.syntax_windows().iter().map(|range| range.end - range.start).sum::<u64>(), 128);
-    assert!(page.check_syntax_request(0..3, 0).is_err(), "logical coverage/newline gaps are not read admission");
+    assert_eq!(page.syntax_windows().len(), 64);
+    assert!(page.syntax_windows().iter().all(|range| range.end - range.start == 1));
+    assert!(page.check_syntax_request(0..3, 0).is_err(), "opaque coverage is not read admission");
+    // Line breaks do not split a window, so a tall page is one request.
+    let source = Bytes::new(key, "X\n".repeat(129).as_bytes(), 7);
+    let page = engine.fill(key, &source, TopAnchor::default(), &NoCancellation).unwrap();
+    assert_eq!(page.rows().len(), 130);
+    assert_eq!(page.syntax_windows(), std::slice::from_ref(&(0..257)));
 }
 
 #[test]
@@ -839,6 +845,24 @@ fn wrap_page_aggregate_refuses_before_allocator_and_counts_transient_replacement
         "all real page buffers and metadata must participate in aggregate admission"
     );
     assert!(page.aggregate_peak_bytes() <= MAX_PAGE_BYTES);
+}
+
+#[test]
+fn wrap_page_fits_beside_a_budget_that_is_lent_out_for_a_moment() {
+    let budget = AllocationBudget::default();
+    let mut engine = LayoutEngine::new(budget.clone()).unwrap();
+    let key = key(20, 10);
+    let text = "some words in a row\n".repeat(20);
+    let source = Bytes::new(key, text.as_bytes(), SOURCE_WINDOW);
+    // Less than the 8 MB a page may have at most, and much more than it needs.
+    let lent = budget.reserve(MAX_SESSION_BYTES - budget.retained_bytes() - 2 * 1024 * 1024).unwrap();
+    let page = engine.fill(key, &source, TopAnchor::default(), &NoCancellation).unwrap();
+    assert_eq!(page.rows().len(), 10);
+    assert!(budget.peak_bytes() <= MAX_SESSION_BYTES);
+    drop(lent);
+    let _lent = budget.reserve(MAX_SESSION_BYTES - budget.retained_bytes() - 4096).unwrap();
+    let refused = engine.fill(key, &source, TopAnchor::default(), &NoCancellation);
+    assert!(matches!(refused, Err(WrapError::Admission(_))), "the limit itself stands");
 }
 
 struct DroppingSource {

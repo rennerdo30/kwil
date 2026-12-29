@@ -195,6 +195,7 @@ pub struct WorkerSourceCursor {
     stopped: bool,
     comparison_runs: bool,
     comparison_prefix: Option<usize>,
+    logical_only: bool,
     _worker: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -274,6 +275,7 @@ impl WorkerSourceCursor {
             stopped: false,
             comparison_runs: false,
             comparison_prefix: None,
+            logical_only: false,
             _worker: std::marker::PhantomData,
         })
     }
@@ -282,6 +284,13 @@ impl WorkerSourceCursor {
         // SAFETY: consumes the sole cursor; no custom Drop reads this field.
         // The Arc slots drop on this worker while the returned root stays live.
         unsafe { ManuallyDrop::take(&mut self.snapshot) }
+    }
+
+    /// The caller wants the text and nothing about the bytes it came from, so a
+    /// window holds as much of it as fits. Otherwise a decoded or recovered
+    /// source is handed out character by character.
+    pub(crate) fn logical_text_only(&mut self) {
+        self.logical_only = true;
     }
 
     pub(crate) fn comparison_text_runs(&mut self) {
@@ -409,7 +418,7 @@ impl WorkerSourceCursor {
         }
         if self.item.is_none() {
             let item = match piece.storage.as_ref() {
-                Storage::Opaque { encoding, logical: text, offsets, .. } => {
+                Storage::Opaque { encoding, logical: text, offsets, .. } if !self.logical_only => {
                     let state = self.detached.get_or_insert(Detached { first: None, begin: None, scan: start + 1 });
                     if state.first.is_none() {
                         if !visit(1, cancel, admit)? {
@@ -447,7 +456,7 @@ impl WorkerSourceCursor {
                     let raw = if kind == WorkerSourceKind::Text { 0..0 } else { u64::from(begin)..u64::from(finish) };
                     Item::new(start..state.scan, raw, kind, Some(*encoding), None)
                 }
-                Storage::Decoded(source) => {
+                Storage::Decoded(source) if !self.logical_only => {
                     if self.decoding.is_none() {
                         self.decoding = Some(match self.decoded_next {
                             Some((at, raw, state)) if at == start => {

@@ -624,7 +624,10 @@ impl LayoutReadQuery {
                 self.at..self.at + self.length as u64,
                 |_| Ok(true),
             ) {
-                Ok(cursor) => Some(cursor),
+                Ok(mut cursor) => {
+                    cursor.logical_text_only();
+                    Some(cursor)
+                }
                 Err(error) => return Step::Failed(cursor_error(error.error)),
             };
         }
@@ -654,9 +657,24 @@ pub struct LayoutProvenance {
     pub source: Range<u64>,
     pub opaque: bool,
 }
+/// Ordinary text is all alike, so one answer covers up to this many bytes of it.
+/// Finding the place again for every character replays the decoder from the last
+/// checkpoint each time.
+const TEXT_RUN: u64 = 16 * 1024;
 enum Decode {
     Locate(ResumeBoundary),
-    Atom { at: u64, raw: u64, decoder: ResumeAtom },
+    Atom {
+        at: u64,
+        raw: u64,
+        decoder: ResumeAtom,
+    },
+    /// Text atoms found so far, and the raw offset behind them.
+    Run {
+        logical: Range<u64>,
+        raw: u64,
+        decoder: Option<ResumeAtom>,
+        iso: Option<crate::encoding::iso2022::State>,
+    },
 }
 pub struct LayoutProvenanceQuery {
     at: u64,
@@ -698,18 +716,42 @@ impl LayoutProvenanceQuery {
                 if self.decoded.is_none() {
                     self.decoded = Some(Decode::Locate(ResumeBoundary::new(&source.origin, local)));
                 }
-                let boundary = loop {
+                let (logical, kind) = loop {
                     let credit = &mut self.credit;
+                    let raw_bytes = source.origin.raw_bytes();
                     let outcome = match self.decoded.as_mut().unwrap() {
+                        Decode::Run { logical, raw, decoder, iso } => {
+                            let full = logical.end - logical.start >= TEXT_RUN;
+                            if full || logical.end >= piece.end || *raw >= raw_bytes.len() as u64 {
+                                break (logical.clone(), AtomKind::Text);
+                            }
+                            let end = raw_bytes.len().min(*raw as usize + super::ADD_BLOCK);
+                            let atom = decoder.get_or_insert_with(|| ResumeAtom::at(&source.origin, *raw, iso.take()));
+                            let result = atom
+                                .poll(&raw_bytes[*raw as usize..end], cancel, &mut |n| credit.admit(n, work, cancel));
+                            if cancel.load(Ordering::Relaxed) {
+                                return Step::Cancelled;
+                            }
+                            match result {
+                                Ok(Some(size)) if size.kind == AtomKind::Text => {
+                                    logical.end += size.logical as u64;
+                                    *raw += size.raw as u64;
+                                    *iso = atom.iso_state();
+                                    *decoder = None;
+                                    continue;
+                                }
+                                Ok(Some(_)) => break (logical.clone(), AtomKind::Text),
+                                Ok(None) => return Step::Pending,
+                                Err(error) => return Step::Failed(backing_error(error)),
+                            }
+                        }
                         Decode::Locate(query) => {
                             query.poll(&source.origin, cancel, &mut |n| credit.admit(n, work, cancel))
                         }
                         Decode::Atom { at, raw, decoder } => {
-                            let end = source.origin.raw_bytes().len().min(*raw as usize + super::ADD_BLOCK);
+                            let end = raw_bytes.len().min(*raw as usize + super::ADD_BLOCK);
                             decoder
-                                .poll(&source.origin.raw_bytes()[*raw as usize..end], cancel, &mut |n| {
-                                    credit.admit(n, work, cancel)
-                                })
+                                .poll(&raw_bytes[*raw as usize..end], cancel, &mut |n| credit.admit(n, work, cancel))
                                 .map(|result| {
                                     result.map(|size| Boundary::Interior {
                                         logical: *at..*at + size.logical as u64,
@@ -735,10 +777,13 @@ impl LayoutProvenanceQuery {
                                 decoder: ResumeAtom::at(&source.origin, raw, None),
                             })
                         }
-                        other => break other,
+                        Boundary::Interior { logical, raw, kind: AtomKind::Text } => {
+                            self.decoded = Some(Decode::Run { logical, raw: raw.end, decoder: None, iso: None })
+                        }
+                        Boundary::Interior { logical, kind, .. } => break (logical, kind),
+                        Boundary::Bom { .. } => return Step::Failed(InputError::SourceContract),
                     }
                 };
-                let Boundary::Interior { logical, kind, .. } = boundary else { unreachable!() };
                 // A source slice may contain only part of a preserved text
                 // atom. It has no authority to invent an opaque raw endpoint.
                 let start = logical.start.max(piece.start);

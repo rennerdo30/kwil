@@ -25,6 +25,10 @@ use std::{
 pub const RELATIVE_CAPACITY: usize = 128;
 const RETIREMENT_SLOTS: usize = 2;
 const WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
+/// A page is one read of the file: whether the file is still the same is
+/// checked once, not for every line of the page, which costs milliseconds
+/// each where a scanner looks at every open. Longer work checks again.
+const SOURCE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 #[cfg(test)]
 pub(crate) use tests::settle_final;
@@ -336,11 +340,22 @@ impl LayoutControl for WorkerControl<'_> {
 }
 impl TaskDriver for WorkerControl<'_> {
     fn drive(&mut self, task: &mut dyn TaskStepper) -> TaskEnd {
-        let cancel = AtomicBool::new(false);
         loop {
+            if let Some(end) = kwil_core_text::with_checked_read_batch(|| self.drive_batch(task)) {
+                return end;
+            }
+        }
+    }
+}
+impl WorkerControl<'_> {
+    /// `None` once the file has to be checked again.
+    fn drive_batch(&self, task: &mut dyn TaskStepper) -> Option<TaskEnd> {
+        let cancel = AtomicBool::new(false);
+        let checked = Instant::now();
+        while checked.elapsed() < SOURCE_CHECK_INTERVAL {
             cancel.store(self.cancelled(), Ordering::Release);
             if cancel.load(Ordering::Acquire) {
-                return TaskEnd::Cancelled;
+                return Some(TaskEnd::Cancelled);
             }
             // A finite active-computation quantum, using the existing source
             // window bound for bytes and operations. No idle readiness retry.
@@ -350,16 +365,17 @@ impl TaskDriver for WorkerControl<'_> {
             let quantum = *self.shared.work_quantum.lock().unwrap();
             let step = task.step(quantum, &cancel);
             if self.cancelled() {
-                return TaskEnd::Cancelled;
+                return Some(TaskEnd::Cancelled);
             }
             self.progress(task.read_bytes(), self.target);
             match step {
                 TaskStep::Pending => {}
-                TaskStep::Ready => return TaskEnd::Ready,
-                TaskStep::Cancelled => return TaskEnd::Cancelled,
-                TaskStep::Failed(error) => return TaskEnd::Failed(error),
+                TaskStep::Ready => return Some(TaskEnd::Ready),
+                TaskStep::Cancelled => return Some(TaskEnd::Cancelled),
+                TaskStep::Failed(error) => return Some(TaskEnd::Failed(error)),
             }
         }
+        None
     }
 }
 
