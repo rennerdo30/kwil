@@ -6,6 +6,10 @@ changes and its known limitations.
 
 ## Published
 
+- **0.1.0-beta.13**, published 2026-12-29 from `e0611b9`: editor window rework
+  (tabs in the title bar, complete menus, compact Find, Find in Files below the
+  text, folder list, editing helpers), unsaved text restored after any usual
+  number of edits, and fixes for a crash at closing brackets and hex prompts.
 - **0.1.0-beta.12**, published 2026-12-20 from `33e1bfd`: main editor window
   overhaul (highlights behind text, joined active tab, hairlines, dynamic
   gutter, bracket match), dialog, hex view, accessibility and terminal Compare
@@ -42,13 +46,11 @@ changes and its known limitations.
   files match the published checksums.
 - **0.1.0-beta.1** was never published; its tag stays as history.
 
-## Next candidate: 0.1.0-beta.13
+## Next candidate: 0.1.0-beta.14
 
-Editor window rework: tabs in the title bar with dragging, complete menus,
-status bar with live fields, compact Find with position, Find in Files below
-the text, folder list, indent guides, word highlight, change marks, mouse
-cursors, automatic closing brackets, sort lines and change case, and a fix for
-a crash at closing brackets.
+Word Wrap rework: clicks, drags, keys and typing answer from the page on
+screen, letters are never dropped while a page is laid out, and very large
+windows show their text. Hex prompts always take the keyboard.
 
 ## In beta.3
 

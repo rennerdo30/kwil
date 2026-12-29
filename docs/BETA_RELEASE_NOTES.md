@@ -1,7 +1,7 @@
-# Kwil 0.1.0-beta.13
+# Kwil 0.1.0-beta.14
 
 An early beta for evaluation and feedback. This is not an RC or a claim that the
-full [v1 specification](https://github.com/rennerdo30/kwil/blob/v0.1.0-beta.13/docs/SPEC.md)
+full [v1 specification](https://github.com/rennerdo30/kwil/blob/v0.1.0-beta.14/docs/SPEC.md)
 is complete. Test with copies of important files.
 
 ## Downloads and installation
@@ -28,7 +28,22 @@ without independent signature verification. beta.2 copies update to
 this release by themselves; frozen beta.1 copies must be replaced manually. Stable download installers do not
 select betas.
 
-## Changes since beta.12
+## Changes since beta.13
+
+- **Word Wrap works properly now:**
+  - Clicking puts the cursor where you point, and the clicked line stays in its
+    place. Dragging selects exactly what you drag over.
+  - Typing, clicking and scrolling answer at once: a click after about 1 ms and
+    a letter after about 5 ms in a small file, instead of a quarter of a second.
+  - Text also shows in very large windows. Before, windows with more than about
+    16,000 visible characters stayed empty.
+  - Letters typed while the view is still being laid out are kept, also when you
+    save, close or change the tab right after them.
+- **Hex view:** Go to Line and Find always take the keyboard, also when Find in
+  Files is open below or the file is still loading. Before, the typed number
+  could overwrite bytes.
+
+## Changes in beta.13
 
 The editor window is reworked so that everyday features are easy to find while
 the window stays calm.
@@ -379,12 +394,10 @@ implemented" any more (a contract test for GUI and TUI enforces it).
 
 This list identifies areas to evaluate, not blanket platform or performance
 acceptance. Exact candidate checks and remaining release gates are recorded in
-[BETA.md](https://github.com/rennerdo30/kwil/blob/v0.1.0-beta.13/docs/BETA.md).
+[BETA.md](https://github.com/rennerdo30/kwil/blob/v0.1.0-beta.14/docs/BETA.md).
 
 ## Known limitations
 
-- With Word Wrap on, selecting with the mouse is unreliable and typing is slow,
-  as in earlier betas. A fix is being worked on. Word Wrap is off by default.
 - After a restart with tens of thousands of unsaved edits, opening files waits a
   few seconds until the text is restored. Saving the file ends this.
 - Large originals use bounded positioned reads without requiring memory mapping.
