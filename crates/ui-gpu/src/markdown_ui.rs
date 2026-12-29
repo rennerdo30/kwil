@@ -844,7 +844,7 @@ impl App {
                 self.markdown.scroll = if old == self.view.top() { offset } else { offset.saturating_sub(height) };
             }
         } else {
-            if !self.wrap_scroll_rows(-1, 0) {
+            if !self.wrap_scroll_rows(-1) {
                 self.view.scroll(-1);
             }
             self.markdown.scroll = 0;
@@ -852,8 +852,7 @@ impl App {
     }
 }
 pub(super) fn preview_area(app: &App) -> Option<Rect> {
-    let body = chrome::layout(app.size, &app.ui, app.settings.tabs.layout).body;
-    let mut rect = tabs::rect(body);
+    let mut rect = tabs::rect(app.layout().body);
     match app.markdown_mode() {
         Mode::Text => None,
         Mode::Preview => Some(rect),

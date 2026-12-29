@@ -65,9 +65,11 @@ pub fn command_line_registration(add: bool) -> Result<String, String> {
     cl::run(request, cl::gate(false, cfg!(test))).map(|report| report.message)
 }
 mod scrollbar;
+mod search_dock;
 mod search_ui;
 mod search_view;
 mod settings_ui;
+mod surfaces;
 mod tabs;
 #[cfg(test)]
 mod test_support;
@@ -116,6 +118,7 @@ use kwil_core_commands::settings::Settings;
 use softbuffer::{Context, Surface};
 use std::num::NonZeroU32;
 use std::sync::Arc as Rc;
+use surfaces::Layer;
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -146,6 +149,8 @@ fn status_fg() -> u32 {
 const GUTTER_COLS: usize = 9;
 const SELECTION_BLEND: u8 = 180;
 const SEARCH_BLEND: u8 = 140;
+/// The selected match: nearly the full match colour, plus an accent frame.
+const CURRENT_BLEND: u8 = 230;
 
 fn gutter_cols_for_lines(line_count: Option<u64>) -> usize {
     let lines = line_count.unwrap_or(1).max(1);
@@ -1627,7 +1632,7 @@ impl App {
     }
 
     fn reserved_body_area(&self) -> kwil_view_model::TabArea {
-        let mut area = chrome::layout(self.size, &self.ui, self.settings.tabs.layout).body;
+        let mut area = self.layout().body;
         if !self.view.hex_active() && self.markdown_mode() == markdown_ui::Mode::Split {
             area.width /= 2;
         }
@@ -1766,6 +1771,7 @@ impl App {
             self.hover,
             title,
         );
+        frame.layout = self.layout();
         frame.drag = self.tab_drag.filter(|drag| drag.drop.is_some());
         let body = self.body_area();
         frame.geometry.body = body;
@@ -1855,8 +1861,14 @@ impl App {
         if let Some(drag) = self.drag {
             return if drag.vertical { CursorIcon::NsResize } else { CursorIcon::EwResize };
         }
+        if self.search_view.dock.drag.is_some() {
+            return CursorIcon::NsResize;
+        }
         if self.tab_drag.is_some_and(|drag| drag.drop.is_some()) {
             return CursorIcon::Grabbing;
+        }
+        if self.selecting && !self.view.hex_active() && self.surface_at(pointer) == Layer::Page {
+            return CursorIcon::Text;
         }
         if self.context.is_open() {
             return if self.context.interactive_at(pointer) { CursorIcon::Pointer } else { CursorIcon::Default };
@@ -1873,7 +1885,10 @@ impl App {
                 });
             return if over_menu_control { CursorIcon::Pointer } else { CursorIcon::Default };
         }
-        if self.search_panel.is_open() && self.search_view.area.is_some_and(|a| a.contains(pointer)) {
+        if self.surface_at(pointer) == Layer::Search {
+            if self.search_view.hover == Some(search_view::Target::Resize) {
+                return CursorIcon::NsResize;
+            }
             if self.search_view.is_text_field(pointer) {
                 return CursorIcon::Text;
             }
@@ -2115,7 +2130,8 @@ impl App {
                 Ok(outcome) => {
                     self.search_dirty |= outcome.damage.panel || outcome.damage.signal;
                     d.status |= outcome.damage.status;
-                    if outcome.damage.status {
+                    // The open card shows its own state (see search_outcome).
+                    if outcome.damage.status && !self.search_panel.is_open() {
                         self.view.set_notice(self.search_panel.status().to_owned());
                     }
                     if self.wrap_owns_text() {
@@ -2320,7 +2336,7 @@ impl App {
         }
         if self.markdown_mode() == markdown_ui::Mode::Preview
             && !self.palette_open()
-            && !self.search_panel.is_open()
+            && !self.search_focused()
             && !self.menu.state.is_open()
             && !self.mods.control_key()
             && !self.mods.alt_key()
@@ -2432,9 +2448,17 @@ impl App {
                 });
                 use kwil_core_commands::vim::VimResult;
                 let chord_begun = keys.is_pending();
+                let mode = keys.mode();
                 match keys.feed_with_selection(chord) {
                     VimResult::Pending => return,
                     VimResult::Command(call) => {
+                        if call.id == "mode.normal"
+                            && mode == kwil_core_commands::Mode::Normal
+                            && self.several_cursors()
+                            && self.search_escape()
+                        {
+                            return;
+                        }
                         if self.dispatch_hex(call.id) {
                             return;
                         }
@@ -2516,7 +2540,9 @@ impl App {
                             && !chord_begun
                             && self.several_cursors()
                         {
-                            self.edit(input::Action::Command("edit.singleCursor"));
+                            if !self.search_escape() {
+                                self.edit(input::Action::Command("edit.singleCursor"));
+                            }
                             return;
                         }
                         if self.view.hex_active() {
@@ -2938,6 +2964,14 @@ impl App {
         // repaint in place and damage only their own rectangles.
         let projection_body_dirty = self.logs.body_paint.pending();
         self.take_overlay_paint();
+        // The docked panel shares the body with the text: when its rectangle
+        // changes, both sides of the edge do.
+        let dock = self.search_dock_area();
+        if self.search_view.dock.painted != dock {
+            self.search_view.dock.painted = dock;
+            self.search_area = None;
+            self.pending.full = true;
+        }
         let rows = self.text_rows();
         let view_rows = self.content_rows();
         if view_rows != self.view.rows() {
@@ -2990,10 +3024,16 @@ impl App {
         }
         // An edit or undo can enable a button without touching the tabs.
         chrome_changed |= painted_tools != self.menu.toolbar;
+        let search_covered = self.search_covered();
         self.menu.toolbar_surface = Some((self.size.0, self.size.1, self.ui.scale.to_bits()));
         if let Some(native) = self.gfx.as_mut().and_then(|gfx| gfx.native.as_mut()) {
             let plus = self.chrome_frame.as_ref().and_then(|frame| menu::new_tab_tool(frame.plus));
-            native.toolbar_tooltips(&self.menu.toolbar, plus.as_ref(), &self.menu.labels);
+            if self.search_panel.is_open() && !search_covered {
+                let tools: Vec<_> = self.menu.toolbar.iter().copied().chain(self.search_view.tooltips()).collect();
+                native.toolbar_tooltips(&tools, plus.as_ref(), &self.menu.labels);
+            } else {
+                native.toolbar_tooltips(&self.menu.toolbar, plus.as_ref(), &self.menu.labels);
+            }
         }
         let hex_active = self.view.hex_active();
         let binary_pending = self.binary_pending();
@@ -3041,9 +3081,10 @@ impl App {
             || self.language_open()
             || self.palette_open()
             || self.settings_open()
-            || self.search_panel.is_open()
+            || self.search_covers_text()
             || self.logs.is_open()
             || self.save_path.is_some();
+        let search_card = self.search_covers_text().then(|| self.search_panel.counter(&self.view).label());
         let menu_list = self.menu.dropdown.is_some() || self.menu_area.is_some();
         let gpu_active = self.gpu_active();
         let projection_owns_body = !binary_pending && !hex_active && self.logs.owns_body();
@@ -3132,7 +3173,7 @@ impl App {
         let language_dirty = std::mem::take(&mut self.language_picker.dirty);
         let language_restore = language_dirty && !self.language_picker.is_open();
         if (palette_ui::palette_blocks_copy(palette_open, self.palette_area.is_some())
-            || search_ui::blocks_copy(self.search_panel.is_open(), self.search_area.is_some())
+            || search_ui::blocks_copy(search_card.is_some(), dock.is_none() && self.search_area.is_some())
             || self.context.is_open()
             || self.context_area.is_some()
             || self.language_picker.area.is_some()
@@ -3329,7 +3370,7 @@ impl App {
             (palette_dirty, &mut self.palette_area),
             (menu_dirty, &mut self.menu_area),
             (menu_dirty, &mut self.context_area),
-            (search_dirty, &mut self.search_area),
+            (search_dirty && dock.is_none(), &mut self.search_area),
             (language_restore, &mut self.language_picker.area),
             (logs_restore_area.is_some(), &mut logs_restore_area),
         ] {
@@ -3496,6 +3537,25 @@ impl App {
                 winit::dpi::PhysicalSize::new(caret.w as u32, caret.h as u32),
             );
         }
+        // Search surfaces come before the menus, which open above them.
+        if let Some(ui_font) = self.ui_font.as_mut() {
+            self.search_view.unfocused = self.search_unfocused;
+            let session = self.search.as_ref();
+            if let Some(area) = dock {
+                if p.full || search_dirty || content_restored {
+                    let view = &mut self.search_view;
+                    search_dock::draw(&self.search_panel, session, pixels, w, ui_font, theme, &self.ui, area, view);
+                    self.search_panel.set_page_rows(self.search_view.dock.visible);
+                    self.search_area = Some(area);
+                    damage.push(area);
+                }
+            } else if let Some(counter) = &search_card {
+                let (panel, view) = (&self.search_panel, &mut self.search_view);
+                self.search_area =
+                    search_view::draw(panel, counter, pixels, w, ui_font, theme, &self.ui, geometry.body, view);
+                damage.extend(self.search_area);
+            }
+        }
         if let (Some(dropdown), Some(ui_font)) = (self.menu.dropdown.as_ref(), self.ui_font.as_mut()) {
             menu::draw_dropdown(&self.menu, dropdown, &available, pixels, w, ui_font, theme, &self.ui);
             self.menu_area = Some(dropdown.area);
@@ -3602,24 +3662,6 @@ impl App {
                 &mut self.palette_view,
             );
             if let Some(area) = self.palette_area {
-                damage.push(area);
-            }
-        }
-        if self.search_panel.is_open() {
-            if let Some(ui_font) = self.ui_font.as_mut() {
-                self.search_view.unfocused = self.search_unfocused;
-                self.search_area = search_view::draw(
-                    &self.search_panel,
-                    pixels,
-                    (w, h),
-                    ui_font,
-                    theme,
-                    &self.ui,
-                    geometry.body.y,
-                    &mut self.search_view,
-                );
-            }
-            if let Some(area) = self.search_area {
                 damage.push(area);
             }
         }
@@ -4363,11 +4405,17 @@ fn draw_row_polished(
         }
     }
     let horizontal = view.line_offset(r);
+    let mut current_match = None;
     if let Some(editor) = view.editor()
         && let (Ok(range), Ok(selections)) = (editor.line_range(abs_row), editor.selection_ranges(abs_row))
         && !selections.is_empty()
     {
-        let sel_col = crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::Selection), SELECTION_BLEND);
+        let selected_match = rp.search_panel.zip(rp.workspace).is_some_and(|(panel, ws)| panel.match_selected(ws));
+        let sel_col = if selected_match {
+            crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::SearchMatch), CURRENT_BLEND)
+        } else {
+            crate::canvas::blend(base_bg, theme_ui::rgb(theme, UiRole::Selection), SELECTION_BLEND)
+        };
         let max_cols = columns.min(4096);
         let limit = text.len().min(max_cols.saturating_mul(256).min(64 * 1024));
         let slice = &text[..kwil_view_model::grid::boundary(text, limit)];
@@ -4393,6 +4441,7 @@ fn draw_row_polished(
             }
             cell_col + cell_width < max_cols
         });
+        current_match = bg_spans.last().copied().filter(|span| selected_match && span.color == sel_col);
     }
     for span in &bg_spans {
         let x0 = (text_x + span.start * cw).min(w);
@@ -4507,6 +4556,9 @@ fn draw_row_polished(
     let area = Rect { x: text_x, y, w: w.saturating_sub(text_x + BAR), h: ch };
     aids_ui::guides(&mut Canvas::new(buf, w), theme, area, cw, rp.aid);
 
+    if let Some(span) = current_match {
+        frame_match(buf, w, Rect { x: text_x + span.start * cw, y, w: (span.end - span.start) * cw, h: ch }, theme);
+    }
     // Subtle bracket-match highlight ring around matched `()[]{}` cells.
     if let Some(pair) = rp.bracket_pair {
         let ring = chrome::mix(base_bg, theme_ui::rgb(theme, UiRole::Accent), 0x90);
@@ -4550,6 +4602,14 @@ fn draw_row_polished(
             }
         }
     }
+}
+
+/// Accent frame around the selected search match, over the glyphs' cells.
+fn frame_match(buf: &mut [u32], stride: usize, rect: Rect, theme: &kwil_core_commands::theme::Theme) {
+    let rect = Rect { w: rect.w.min(stride.saturating_sub(rect.x)), ..rect };
+    let color = theme_ui::rgb(theme, kwil_core_commands::theme::UiRole::Accent);
+    // Scales with the cell, so it stays visible at high DPI and zoom.
+    Canvas::new(buf, stride).ring(rect, 0, (rect.h / 16).max(1), color);
 }
 
 fn copy_rect_slice(dst: &mut [u32], src: &[u32], stride: usize, area: Rect) {
@@ -4797,7 +4857,10 @@ impl ApplicationHandler<UserEvent> for App {
         self.edge_scroll(std::time::Instant::now());
         // No timer survives a consumed resize. This is a dirty-geometry wake,
         // never a recurring animation/idle frame source.
-        let next = self.resize_ready_at.into_iter().chain(self.smooth_scroll.next).chain(self.edge_scroll_at).min();
+        self.search_pace_due(std::time::Instant::now());
+        let paced = self.search_view.dock.pace.due;
+        let timers = [self.resize_ready_at, self.smooth_scroll.next, self.edge_scroll_at, paced];
+        let next = timers.into_iter().flatten().min();
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
     fn resumed(&mut self, el: &ActiveEventLoop) {
@@ -5343,8 +5406,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Some(font) => self.ui_font = Some(*font),
                     None => return,
                 }
-                self.chrome_dirty = true;
-                self.menu_dirty = true;
+                self.chrome_font_changed();
                 Damage { status: true, ..Default::default() }
             }
             UserEvent::UiFallbackReady(id, face) => {
@@ -5369,8 +5431,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     dialog.gfx.window.request_redraw();
                 }
-                self.chrome_dirty = true;
-                self.menu_dirty = true;
+                self.chrome_font_changed();
                 Damage { status: true, ..Default::default() }
             }
             UserEvent::DroppedFile(path) => {
@@ -5530,7 +5591,12 @@ impl ApplicationHandler<UserEvent> for App {
         if self.welcome_input(&ev) {
             return;
         }
-        if self.view.compare.open && !self.palette_open() && !self.settings_open() && !self.menu.state.is_open() {
+        // The comparison lies in the text area, below every other surface.
+        let compared = matches!(self.surface_at(self.pointer), Layer::Page | Layer::Logs);
+        if matches!(ev, WindowEvent::Ime(_)) && self.view.compare.open && compared && !self.search_focused() {
+            return;
+        }
+        if self.view.compare.open && compared {
             match &ev {
                 WindowEvent::MouseWheel { delta, .. } => {
                     let (line_y, pixel_y) = match delta {
@@ -5566,11 +5632,11 @@ impl ApplicationHandler<UserEvent> for App {
                     if self.body_area().contains(self.pointer.0, self.pointer.1) =>
                 {
                     if *state == ElementState::Pressed && *button == MouseButton::Left {
+                        self.search_unfocus();
                         self.compare_click();
                     }
                     return;
                 }
-                WindowEvent::Ime(_) => return,
                 _ => {}
             }
         }
@@ -5625,6 +5691,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = (position.x.max(0.0) as usize, position.y.max(0.0) as usize);
+                if self.search_dock_drag() {
+                    self.update_pointer_cursor();
+                    return;
+                }
                 if self.language_owns_input() {
                     self.language_track();
                     self.update_pointer_cursor();
@@ -5636,14 +5706,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.menu.state.is_open() {
                     self.menu_track();
                 }
-                if self.search_panel.is_open() {
-                    let hover = search_view::hover(&self.search_view, self.pointer);
-                    if hover != self.search_view.hover {
-                        self.search_view.hover = hover;
-                        self.search_dirty = true;
-                        self.request_frame();
-                    }
-                }
+                self.search_hover();
                 if self.settings_open() {
                     self.settings_track();
                 } else if self.palette_open() {
@@ -5654,15 +5717,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.drag.is_none() && !self.selecting && !self.settings_open() && !self.palette_open() {
                     self.update_hover();
                 }
-                let compare_covered = self.context.is_open()
-                    || self.menu.state.is_open()
-                    || self.logs.is_open()
-                    || self.settings_open()
-                    || self.palette_open()
-                    || self.save_path.is_some()
-                    || self.language_owns_input()
-                    || (self.search_panel.is_open() && self.search_area.is_some_and(|a| a.contains(self.pointer)));
-                if !compare_covered {
+                if self.surface_at(self.pointer) == Layer::Page {
                     let next_compare_hover = (self.view.compare.open
                         && self.body_area().contains(self.pointer.0, self.pointer.1))
                     .then(|| self.pointer.1.saturating_sub(self.body_area().y) / self.ch().max(1));
@@ -5686,14 +5741,8 @@ impl ApplicationHandler<UserEvent> for App {
                         self.pointer.0.saturating_sub(body.x)
                     };
                     self.scroll_bar(drag.vertical, drag.position(pixel));
-                } else if self.selecting && self.box_drag.is_some() {
-                    self.box_extend();
                 } else if self.selecting {
-                    self.text_extend();
-                    // A wrapped selection arrives later; until then this is the old one.
-                    let selected = !self.wrap_owns_text()
-                        && self.view.editor().is_some_and(|editor| !editor.primary_cursor().is_caret());
-                    self.click_count.drag(self.pointer, self.click_slop(), selected);
+                    self.text_drag_to();
                 }
                 if self.drag.is_some() {
                     self.view.checkpoint_session();
@@ -5729,6 +5778,9 @@ impl ApplicationHandler<UserEvent> for App {
                 if state == ElementState::Pressed && self.menu.state.is_open() && self.menu_mouse(el) {
                     return;
                 }
+                if state == ElementState::Released && self.search_dock_release() {
+                    return;
+                }
                 if self.logs.owns_body() && !self.logs_blocked() {
                     if state == ElementState::Pressed {
                         self.pointer_down();
@@ -5742,17 +5794,8 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                 }
-                if self.save_path.is_none() && self.search_panel.is_open() && state == ElementState::Pressed {
-                    if self.search_mouse() {
-                        self.click_count.clear();
-                        return;
-                    }
-                    self.search_unfocused = true;
-                    self.search_dirty = true;
-                    if let Some(keys) = &mut self.keys {
-                        keys.cancel_pending();
-                        keys.set_context(kwil_core_commands::Context::Editor);
-                    }
+                if state == ElementState::Pressed && self.search_pressed() {
+                    return;
                 }
                 if self.settings_open() {
                     if state == ElementState::Pressed {
@@ -5810,49 +5853,11 @@ impl ApplicationHandler<UserEvent> for App {
                         self.click_count.clear();
                         return;
                     }
-                    self.pointer_down();
-                    let body = self.body_area();
-                    if self.drag.is_none()
-                        && body.contains(self.pointer.0, self.pointer.1)
-                        && self.pointer.0 - body.x < body.width.saturating_sub(self.ui.bar)
-                        && self.pointer.1 - body.y < self.bars().0.length
-                    {
-                        self.box_drag = None;
-                        self.text_drag = mouse_ui::TextDrag::at(self.pointer);
-                        // Ctrl+Alt is AltGr on many keyboards, so it stays an ordinary click.
-                        if self.mods.alt_key() && !self.mods.control_key() && !self.view.hex_active() {
-                            self.box_press();
-                        } else if self.mods.shift_key() || self.view.hex_active() {
-                            self.click_count.clear();
-                            self.selecting = !self.view.hex_active() || !self.view.document_busy(self.view.active_id());
-                            self.place_caret(self.mods.shift_key());
-                        } else {
-                            let slop = self.click_slop();
-                            let clicks = self.click_count.register(std::time::Instant::now(), self.pointer, slop);
-                            match clicks {
-                                2 => {
-                                    self.selecting = false;
-                                    self.place_click();
-                                    self.edit(input::Action::Command("edit.selectWord"));
-                                }
-                                3 => {
-                                    self.selecting = false;
-                                    self.place_click();
-                                    self.edit(input::Action::Command("edit.selectLine"));
-                                }
-                                _ => {
-                                    self.selecting = true;
-                                    self.place_caret(false);
-                                }
-                            }
-                        }
-                    } else {
-                        self.click_count.clear();
-                    }
+                    self.text_press();
                     self.view.checkpoint_session();
                 } else {
                     let dragged = self.drag.take().is_some();
-                    self.selecting = false;
+                    self.text_release();
                     if dragged {
                         // Repaint the thumb in its resting colour.
                         self.apply(Damage { status: true, ..Default::default() });
@@ -6034,6 +6039,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.cancel_logs_composition();
                 self.close_context();
                 self.drag = None;
+                self.search_dock_release();
                 self.selecting = false;
                 self.click_count.clear();
                 self.composing = false;
@@ -6068,18 +6074,8 @@ impl ApplicationHandler<UserEvent> for App {
                     MouseScrollDelta::LineDelta(_, y) => (Some(f64::from(y)), None),
                     MouseScrollDelta::PixelDelta(point) => (None, Some(point.y)),
                 };
-                let search_hit =
-                    self.search_panel.is_open() && self.search_area.is_some_and(|a| a.contains(self.pointer));
-                let kind = overlay_wheel_kind(
-                    self.save_path.is_some(),
-                    self.context.is_open(),
-                    self.menu.state.is_open(),
-                    self.logs.is_open(),
-                    self.settings_open(),
-                    search_hit,
-                    self.palette_open(),
-                );
-                if let Some(kind) = kind {
+                let surface = self.surface_at(self.pointer);
+                if let Some(kind) = surfaces::wheel_kind(surface) {
                     self.wheel.clear();
                     self.menu.alt_tap = false;
                     let steps = self.overlay_wheel.take_vertical(
@@ -6087,48 +6083,25 @@ impl ApplicationHandler<UserEvent> for App {
                         line_y,
                         pixel_y,
                         self.ui.row.max(1) as f64,
-                        if kind == 6 { 1.0 } else { 3.0 },
+                        if surface == Layer::Palette { 1.0 } else { 3.0 },
                     );
-                    // A file prompt card is modal: handle it before any panel behind it.
-                    if self.save_path.is_some() {
-                        if steps != 0 {
+                    match surface {
+                        Layer::Prompt if steps != 0 => {
                             self.prompt_wheel(steps < 0);
                         }
-                        return;
-                    }
-                    if self.context.is_open() {
-                        let _ = self.context_wheel(steps);
-                        return;
-                    }
-                    if self.menu_wheel(steps) {
-                        return;
-                    }
-                    if self.logs.is_open() {
-                        let _ = self.logs_wheel_delta(delta);
-                        return;
-                    }
-                    if self.settings_open() {
-                        if steps != 0 {
-                            // Scrolls the list; selection, drafts and reviews stay put.
-                            self.settings_wheel(steps < 0);
+                        Layer::Context => {
+                            let _ = self.context_wheel(steps);
                         }
-                        return;
-                    }
-                    if search_hit {
-                        if self.search_panel.mode() == kwil_view_model::search_panel::SearchMode::Files && steps != 0 {
-                            let input = if steps < 0 {
-                                kwil_view_model::search_panel::SearchInput::RowPrevious
-                            } else {
-                                kwil_view_model::search_panel::SearchInput::RowNext
-                            };
-                            for _ in 0..steps.unsigned_abs().min(8) {
-                                self.search_input(input);
-                            }
+                        Layer::Menu => {
+                            let _ = self.menu_wheel(steps);
                         }
-                        return;
-                    }
-                    if self.palette_open() {
-                        if steps != 0 {
+                        Layer::Logs => {
+                            let _ = self.logs_wheel_delta(delta);
+                        }
+                        // Scrolls the list; selection, drafts and reviews stay put.
+                        Layer::Settings if steps != 0 => self.settings_wheel(steps < 0),
+                        Layer::Search => self.search_wheel(steps),
+                        Layer::Palette => {
                             for _ in 0..steps.unsigned_abs().min(8) {
                                 self.palette_input(if steps < 0 {
                                     kwil_view_model::palette_session::PaletteInput::Previous
@@ -6137,8 +6110,9 @@ impl ApplicationHandler<UserEvent> for App {
                                 });
                             }
                         }
-                        return;
+                        _ => {}
                     }
+                    return;
                 }
                 self.menu.alt_tap = false;
                 let (x, y) = match delta {
@@ -6752,13 +6726,6 @@ mod input_ux_tests {
     }
 
     #[test]
-    fn overlay_wheel_priority_prefers_modal_save_path_over_background_panels() {
-        assert_eq!(overlay_wheel_kind(true, true, true, true, true, true, true), Some(7));
-        assert_eq!(overlay_wheel_kind(false, false, false, true, false, false, true), Some(3));
-        assert_eq!(overlay_wheel_kind(false, false, false, false, false, false, false), None);
-    }
-
-    #[test]
     fn pointer_cursor_uses_input_rect_for_prompt_and_skips_cache_without_gfx() {
         use winit::window::CursorIcon;
         let (mut app, _rx) = search_ui::host_dispatch_tests::host("x");
@@ -6817,32 +6784,4 @@ fn adjust_scroll_copy_for_hex(
     }
     let (from, to) = if scroll > 0 { (header + dy, header) } else { (header, header + dy) };
     Some((source, target, from, to, keep))
-}
-
-fn overlay_wheel_kind(
-    save_path: bool,
-    context: bool,
-    menu: bool,
-    logs: bool,
-    settings: bool,
-    search_hit: bool,
-    palette: bool,
-) -> Option<u64> {
-    if save_path {
-        Some(7)
-    } else if context {
-        Some(1)
-    } else if menu {
-        Some(2)
-    } else if logs {
-        Some(3)
-    } else if settings {
-        Some(4)
-    } else if search_hit {
-        Some(5)
-    } else if palette {
-        Some(6)
-    } else {
-        None
-    }
 }

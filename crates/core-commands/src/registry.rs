@@ -102,6 +102,7 @@ commands! {
         "search.toggleRegex" => "Toggle Regular Expression", "search.toggleCase" => "Toggle Match Case",
         "search.toggleWholeWord" => "Toggle Whole Word", "search.toggleSelection" => "Search in Selection",
         "search.setInclude" => "Set Include Glob", "search.setExclude" => "Set Exclude Glob",
+        "search.nextResult" => "Next Search Result", "search.previousResult" => "Previous Search Result",
         "search.substitute" => "Substitute"
     },
     "Compare" => {

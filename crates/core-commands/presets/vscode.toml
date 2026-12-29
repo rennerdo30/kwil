@@ -95,6 +95,12 @@ command = "search.findNext"
 keys = "shift+f3"
 command = "search.findPrevious"
 [[bindings]]
+keys = "f4"
+command = "search.nextResult"
+[[bindings]]
+keys = "shift+f4"
+command = "search.previousResult"
+[[bindings]]
 keys = "alt+z"
 command = "view.toggleWordWrap"
 [[bindings]]

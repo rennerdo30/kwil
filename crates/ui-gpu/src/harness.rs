@@ -131,6 +131,10 @@ pub(crate) enum Step {
     InputOwnership,
     InputOwnershipMenu,
     UsabilityCapture(&'static str),
+    /// One state of the search surfaces (see `search_step`).
+    Search(&'static str),
+    /// Click and wheel on a palette that lies over the Apply button.
+    CoveredApply,
     /// Desktop overlays (settings, palette) captured in the hidden window.
     SettingsOpen,
     SettingsCategory(usize),
@@ -478,6 +482,41 @@ pub(crate) fn start(proxy: super::HostProxy) {
             (400, Step::FindNext),
             (300, Step::FindCheck),
             (100, Step::UsabilityCapture("find.bmp")),
+            (100, Step::End),
+        ];
+        let search = [
+            (1800, Step::DismissSetup),
+            (200, Step::Search("find")),
+            (300, Step::Search("next")),
+            (200, Step::Search("next")),
+            (300, Step::UsabilityCapture("search-find.bmp")),
+            (100, Step::Search("menu")),
+            (200, Step::UsabilityCapture("search-find-menu.bmp")),
+            (100, Step::Search("replace")),
+            (300, Step::UsabilityCapture("search-replace.bmp")),
+            (100, Step::Search("files")),
+            (600, Step::Search("next-result")),
+            (500, Step::Search("next-result")),
+            (500, Step::UsabilityCapture("search-dock.bmp")),
+            (100, Step::Search("fold")),
+            (300, Step::UsabilityCapture("search-dock-folded.bmp")),
+            (100, Step::Search("preview")),
+            (700, Step::UsabilityCapture("search-dock-preview.bmp")),
+            (100, Step::CoveredApply),
+            (500, Step::UsabilityCapture("search-dock-covered.bmp")),
+            (100, Step::PaletteClose),
+            (100, Step::Search("matches")),
+            (500, Step::UsabilityCapture("search-dock-matches.bmp")),
+            (100, Step::Search("narrow")),
+            (100, Step::Search("files")),
+            (900, Step::UsabilityCapture("search-dock-narrow.bmp")),
+            (100, Step::Search("find")),
+            (300, Step::Search("next")),
+            (300, Step::UsabilityCapture("search-find-narrow.bmp")),
+            (100, Step::Search("scale")),
+            (900, Step::UsabilityCapture("search-find-100.bmp")),
+            (100, Step::Search("files")),
+            (900, Step::UsabilityCapture("search-dock-100.bmp")),
             (100, Step::End),
         ];
         let placement =
@@ -849,6 +888,8 @@ pub(crate) fn start(proxy: super::HostProxy) {
             placement.as_slice()
         } else if std::env::var_os("KWIL_FIND_PROBE").is_some() {
             find.as_slice()
+        } else if std::env::var_os("KWIL_SEARCH_PROBE").is_some() {
+            search.as_slice()
         } else if std::env::var_os("KWIL_DESKTOP_WINDOW_PROBE").is_some() {
             desktop.as_slice()
         } else if std::env::var_os("KWIL_HANDBACK_PROBE").is_some() {
@@ -1247,8 +1288,10 @@ fn step_inner(app: &mut App, el: &ActiveEventLoop, step: Step) {
             println!("kwil-folder-replace matches=PASS native-hidden=true");
         }
         Step::FolderSelect => {
-            app.search_input(kwil_view_model::search_panel::SearchInput::SelectRow(0));
+            app.search_input(kwil_view_model::search_panel::SearchInput::OpenResult);
         }
+        Step::Search(state) => search_step(app, state),
+        Step::CoveredApply => covered_apply(app, el),
         Step::FolderOpened => {
             let editor = app.view.editor().expect("selected file prepared");
             assert_eq!(editor.document().path().and_then(|p| p.file_name()).unwrap(), "folder-probe.txt");
@@ -3088,6 +3131,87 @@ fn assert_cpu_image(app: &App, dir: Option<&Path>, name: &str) {
             let pixel = u32::from_le_bytes([bitmap[offset], bitmap[offset + 1], bitmap[offset + 2], 0]);
             assert_eq!(pixel, gfx.pixels[y * w + x] & 0xffffff, "CPU window-DC pixel at {x},{y}");
         }
+    }
+}
+
+/// The command palette opens over the replacement preview. Real window events
+/// on the Apply button below it must reach the palette and no file.
+fn covered_apply(app: &mut App, el: &ActiveEventLoop) {
+    use super::surfaces::Layer;
+    use winit::event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+    let apply = app.search_view.hits.iter().find(|(_, target)| *target == super::search_view::Target::ReplaceAll);
+    let rect = apply.expect("Apply is enabled in a preview").0;
+    let at = (rect.x + rect.w / 2, rect.y + rect.h / 2);
+    assert_eq!(app.surface_at(at), Layer::Search);
+    assert!(app.dispatch_palette("view.commandPalette") && app.palette_open());
+    let window = app.gfx.as_ref().unwrap().window.id();
+    let position = winit::dpi::PhysicalPosition::new(at.0 as f64, at.1 as f64);
+    let device_id = DeviceId::dummy();
+    app.window_event(el, window, WindowEvent::CursorMoved { device_id, position });
+    assert_eq!((app.surface_at(at), app.search_view.hover), (Layer::Palette, None));
+    let (epoch, scroll) = (app.search_panel.epoch(), app.search_view.dock.scroll);
+    let delta = MouseScrollDelta::LineDelta(0.0, -1.0);
+    app.window_event(el, window, WindowEvent::MouseWheel { device_id, delta, phase: TouchPhase::Moved });
+    for state in [ElementState::Pressed, ElementState::Released] {
+        app.window_event(el, window, WindowEvent::MouseInput { device_id, state, button: MouseButton::Left });
+    }
+    assert_eq!((app.search_panel.epoch(), app.search_view.dock.scroll), (epoch, scroll), "the panel got nothing");
+    assert!(app.search_panel.folder_preview(), "the preview is still waiting for a decision");
+    if !app.palette_open() {
+        assert!(app.dispatch_palette("view.commandPalette"));
+    }
+}
+
+/// Brings the search surfaces into one state worth a capture.
+fn search_step(app: &mut App, state: &str) {
+    use kwil_view_model::search_panel::{SearchField, SearchInput};
+    let query = |app: &mut App| {
+        app.search_input(SearchInput::Focus(SearchField::Query));
+        app.search_input(SearchInput::SelectAll);
+        app.search_input(SearchInput::Text("words"));
+    };
+    match state {
+        "find" => {
+            assert!(app.dispatch_search("search.find"));
+            query(app);
+        }
+        "next" => app.search_input(SearchInput::Next),
+        "menu" => app.menu_set(super::menu::State::Open { menu: 0, item: None, keyboard: false }, false),
+        "replace" => {
+            app.menu_set(super::menu::State::Closed, false);
+            app.search_input(SearchInput::ToggleReplace);
+            app.search_input(SearchInput::Focus(SearchField::Replacement));
+            app.search_input(SearchInput::Text("tokens"));
+        }
+        "files" => {
+            app.set_search_root(PathBuf::from(std::env::var_os("KWIL_WORKSPACE_ROOT").unwrap()));
+            assert!(app.dispatch_search("search.findInFiles"));
+            query(app);
+        }
+        "next-result" => {
+            assert!(app.dispatch_search("search.nextResult"));
+        }
+        "fold" => {
+            app.search_input(SearchInput::Left);
+            app.search_input(SearchInput::RowNext);
+            app.search_input(SearchInput::Left);
+            app.search_input(SearchInput::Left);
+        }
+        "preview" => {
+            app.search_input(SearchInput::ToggleReplace);
+            app.search_input(SearchInput::Focus(SearchField::Replacement));
+            app.search_input(SearchInput::SelectAll);
+            app.search_input(SearchInput::Text("tokens"));
+            app.search_input(SearchInput::ReplaceNext);
+        }
+        "matches" => app.search_input(SearchInput::FolderDetails),
+        "narrow" => {
+            let window = &app.gfx.as_ref().unwrap().window;
+            let _ = window.request_inner_size(winit::dpi::LogicalSize::new(520.0, 420.0));
+        }
+        // The same window as a monitor at 100% shows it.
+        "scale" => app.monitor_scale_changed(1.0),
+        _ => panic!("unknown search state {state}"),
     }
 }
 

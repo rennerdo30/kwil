@@ -988,7 +988,6 @@ impl App {
         !self.language_owns_input()
             && !self.settings_open()
             && !self.palette_open()
-            && !self.search_panel.is_open()
             && self.save_path.is_none()
             && !self.composing
     }
@@ -1298,6 +1297,9 @@ impl App {
             if let Some(el) = el {
                 self.request_close(el, false);
             }
+            return;
+        }
+        if self.search_menu_edit(command) {
             return;
         }
         // The palette's command path owns settings/palette dispatch and the Vim
