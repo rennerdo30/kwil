@@ -37,13 +37,17 @@ CACHE = Path("E:/Development/_cache")
 SMOKE = REPO / "examples" / "smoke"
 TARGET_PREFIX = "kwil-uishot"
 BUILD_TIMEOUT_S = 1800
-RUN_TIMEOUT_S = 60
+RUN_TIMEOUT_S = 90
 KILL_WAIT_S = 5
 BUILD_JOBS = 4
 PNG_LEVEL = 6
 WIDE_LINES = 200
 WIDE_REPEAT = 35
 RENDERER_LINES = 200
+WRAP_LINES = 260
+WRAP_REPEAT = 60
+WRAP_WORDS = 16
+WRAP_LARGE_BYTES = 20_000_000
 LETTERS = 26
 
 SAMPLE_TEXT = """// Kwil ui-shot sample: syntax colours, long lines, Unicode.
@@ -103,6 +107,7 @@ TAB_FILES = [
 
 SETTINGS_DEFAULT ="[files]\nrestore_session = false\n"
 SETTINGS_NO_WRAP = SETTINGS_DEFAULT + "[editor]\nword_wrap = false\n"
+SETTINGS_WRAP = SETTINGS_DEFAULT + "[editor]\nword_wrap = true\n"
 SETTINGS_LIGHT = SETTINGS_DEFAULT + '[theme]\nname = "light"\n'
 
 
@@ -134,6 +139,23 @@ def sample_wide(output):
     path.write_bytes("\n".join(lines).encode("utf-8"))
     # The save step compares the saved file with this untouched copy.
     shutil.copyfile(path, output / "original.txt")
+    return path
+
+
+def sample_wrap(output):
+    # About 5 KB of short lines and one that wraps.
+    path = output / "wrap.rs"
+    lines = [f"let short = {i};" for i in range(WRAP_LINES)]
+    lines[1] = "let long = " + "word and " * WRAP_REPEAT + ";"
+    path.write_bytes("\n".join(lines).encode("utf-8"))
+    return path
+
+
+def sample_wrap_large(output):
+    # 20 MB of ordinary lines, some of which wrap.
+    path = output / "wrap-large.txt"
+    block = "\n".join(f"line {i} " + "ordinary words " * (i % WRAP_WORDS) for i in range(WRAP_LINES)) + "\n"
+    path.write_bytes((block * (WRAP_LARGE_BYTES // len(block) + 1)).encode("utf-8"))
     return path
 
 
@@ -188,6 +210,8 @@ PROBES = {
     "markdown": ({"KWIL_MARKDOWN_PROBE": "1"}, sample_smoke, SETTINGS_DEFAULT, "markdown split, menu, preview, sections (later gzip/folder/presenter checks fail on CPU)"),
     "title": ({"KWIL_TITLE_PROBE": "1"}, sample_tabs, SETTINGS_DEFAULT, "title row: 1/4/20 tabs, window buttons, narrow, maximised, vertical, both themes, hit codes"),
     "settings-categories": ({"KWIL_SETTINGS_CATEGORIES_CAPTURE": "1"}, sample_code, SETTINGS_DEFAULT, "every settings category"),
+    "wrap-input": ({"KWIL_WRAP_PROBE": "1"}, sample_wrap, SETTINGS_WRAP, "clicks, drags, keys and typing with word wrap: times and repaints in wrap-input.txt"),
+    "wrap-input-large": ({"KWIL_WRAP_PROBE": "1"}, sample_wrap_large, SETTINGS_WRAP, "the same in a 20 MB file"),
     "renderer": ({"KWIL_RENDERER_PROBE": "1"}, sample_renderer, SETTINGS_NO_WRAP, "typing, scroll, repaint (frame counts)"),
 }
 
