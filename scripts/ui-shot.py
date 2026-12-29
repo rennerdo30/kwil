@@ -156,7 +156,11 @@ def sample_wrap(output):
 def sample_wrap_full(output):
     # Lines so long that every row of a very large window is full.
     path = output / "wrap-full.rs"
-    lines = [f"let line{i} = " + "word + other_word(12) + \"text\"; " * WRAP_FULL_REPEAT for i in range(WRAP_FULL_LINES)]
+    # No word twice, or the marks for the word at the caret repaint every row.
+    lines = [
+        f"let line{i} = " + " ".join(f"value{i}_{k} + call{i}_{k}({k}{i});" for k in range(WRAP_FULL_REPEAT))
+        for i in range(WRAP_FULL_LINES)
+    ]
     path.write_bytes("\n".join(lines).encode("utf-8"))
     return path
 

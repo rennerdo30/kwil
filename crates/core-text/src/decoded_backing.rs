@@ -44,7 +44,7 @@ const SCRATCH: usize = 16 << 10;
 const RECORD: usize = 16;
 #[path = "decoded_backing_iso.rs"]
 mod iso;
-const OPAQUE: u8 = 0xff;
+pub(crate) const OPAQUE: u8 = 0xff;
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
