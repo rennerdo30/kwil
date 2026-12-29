@@ -161,6 +161,7 @@ def sample_wrap_full(output):
         f"let line{i} = " + " ".join(f"value{i}_{k} + call{i}_{k}({k}{i});" for k in range(WRAP_FULL_REPEAT))
         for i in range(WRAP_FULL_LINES)
     ]
+    lines = ["fn main() {", *lines, "}"]
     path.write_bytes("\n".join(lines).encode("utf-8"))
     return path
 

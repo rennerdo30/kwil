@@ -472,7 +472,9 @@ impl HighlightSession {
                 self.results.push(result);
                 for (row, metadata) in page.rows().iter().enumerate() {
                     let line = metadata.source_coverage.start as usize..metadata.source_coverage.end as usize;
-                    if new.end <= line.start || new.start >= line.end {
+                    let touches = |window: &Range<usize>| window.end > line.start && window.start < line.end;
+                    // A row that reaches into the next window waits for all of its colours.
+                    if !touches(&new) || self.pending.iter().any(touches) {
                         continue;
                     }
                     let atoms = page.atoms(row);
@@ -1020,6 +1022,36 @@ mod tests {
         let keywords = spans.iter().filter(|span| span.class == Class::Keyword).count();
         assert!(keywords >= 4, "fn, for, in and the inserted fn: {spans:?}");
         host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn colours_after_a_letter_change_the_row_it_was_typed_in() {
+        // A page in one syntax window, and one that needs several.
+        for (lines, columns, repeat) in [(40, 90, 1), (110, 900, 30)] {
+            let part = |n: usize| format!("value_{n} + call_{n}(\"text {n}\", {n}) + ").repeat(repeat);
+            let body: String = (0..lines).map(|n| format!("    let v = {}0;\n", part(n))).collect();
+            let code = format!("fn main() {{\n{body}}}\n");
+            let (mut view, mut host, events, mut current, page) = prepared_fixture(&code, columns, 2 * lines as u16 + 10);
+            assert_eq!(page.syntax_windows().len() > 1, repeat > 1, "{:?}", page.syntax_windows());
+            host.set_language_choice(&view, view.active_id(), LanguageChoice::Explicit(Language::Rust));
+            host.update_prepared(&view, &page, current);
+            assert!(!host.prepared_complete(&view, &page, current));
+            // Painted before the colours were there: every row with some comes back.
+            host.painted_prepared(&view, &page, current, &(0..page.rows().len()).collect::<Vec<_>>());
+            assert!(drain_prepared(&mut host, &view, &events, current, &page).len() >= lines + 2);
+            assert!(host.prepared_complete(&view, &page, current));
+            let at = code.find("value_7").unwrap() as u64;
+            view.editor_mut().unwrap().set_cursors(vec![crate::Cursor::caret(at)], 0).unwrap();
+            view.execute("edit.insert", &CommandArgs { text: Some("x".into()), ..Default::default() }, 1).unwrap();
+            current.key.source.revision = view.editor().unwrap().document().revision();
+            let page = prepared_page(&view, current, TopAnchor::default());
+            let row = page.source_to_screen(at, Default::default()).unwrap().row;
+            // The row is on screen before the highlighter has even seen the page.
+            host.painted_prepared(&view, &page, current, &[row]);
+            host.update_prepared(&view, &page, current);
+            assert_eq!(drain_prepared(&mut host, &view, &events, current, &page), [row]);
+            host.shutdown().unwrap();
+        }
     }
 
     #[test]
