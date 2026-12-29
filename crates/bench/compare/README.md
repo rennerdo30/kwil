@@ -43,8 +43,9 @@ cargo build --manifest-path crates/bench/compare/Cargo.toml --release --locked -
 python crates/bench/compare/run.py --binary <target>/release/kwil-compare-bench.exe --sizes-mib 1 --require-complete --output <reports>/compare
 ```
 
-Run local Cargo builds/checks through the project's machine queue. No multi-GB
-fixtures or benchmark loops belong on the owner's PC.
+Run Cargo directly for local builds and checks. Keep the compiler limiter and
+use `-j 4` and `-- --test-threads=4` for focused tests. No multi-GB fixtures or
+benchmark loops belong on the owner's PC.
 
 Source fences already have focused coverage in
 `core-text/src/compare_input/tests.rs`:
