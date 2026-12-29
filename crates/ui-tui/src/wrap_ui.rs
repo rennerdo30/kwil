@@ -8,9 +8,9 @@
 //! carry no owner; the frontend's one bounded receiver restores settlement.
 
 use super::theme_ui;
-use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 #[cfg(test)]
-use crossterm::event::{KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use kwil_view_model::workspace_wrap::{WorkspaceWrap, WorkspaceWrapSettlementState, WorkspaceWrapSettlementTicket};
 use kwil_view_model::{
     Editor,
