@@ -1,8 +1,13 @@
 //! Typed characters: brackets and quotes close themselves, the closing one is
 //! typed over, and an opening one wraps a selection. Only typed text comes
 //! here. Pasted text, IME commits and repeated commands stay exact.
+use super::nesting::{Part, Syntax};
 use super::*;
 
+/// How much text in front of the cursors one key looks through.
+const LOOK_BACK: u64 = 1 << 20;
+/// The part of a line that is searched for a comment.
+const LINE_LOOK: u64 = 4 << 10;
 /// Outside words and blanks, a pair may close in front of these.
 const CLOSE_BEFORE: &str = ";:.,=}])>`";
 /// In these `'` is an apostrophe, a lifetime, a quoted symbol or a comment.
@@ -48,6 +53,15 @@ pub(super) struct FreshPair {
     main: bool,
 }
 
+/// One cursor passes the closing character of its pair.
+struct StepOver {
+    /// Blanks in front of the closing character that go.
+    gap: Range<u64>,
+    close: u64,
+    /// The place behind the closing character once all gaps are gone.
+    behind: u64,
+}
+
 fn closing(open: u8) -> Option<u8> {
     Some(match open {
         b'(' => b')',
@@ -57,6 +71,9 @@ fn closing(open: u8) -> Option<u8> {
         _ => return None,
     })
 }
+fn opening(close: u8) -> Option<u8> {
+    b"([{".iter().copied().find(|open| closing(*open) == Some(close))
+}
 fn is_quote(byte: u8) -> bool {
     matches!(byte, b'"' | b'\'' | b'`')
 }
@@ -65,7 +82,7 @@ fn is_quote(byte: u8) -> bool {
 fn follow(plan: &[Edit], shifts: &[i128], at: u64) -> Option<u64> {
     let index = plan.partition_point(|edit| edit.range.end <= at);
     let deleted = plan.get(index).is_some_and(|edit| edit.range.contains(&at));
-    (!deleted).then(|| (at as i128 + shifts[index]) as u64)
+    if deleted { None } else { u64::try_from(at as i128 + shifts[index]).ok() }
 }
 
 impl Editor {
@@ -77,8 +94,8 @@ impl Editor {
         }
         kwil_core_text::with_checked_read_batch(|| {
             let snapshot = self.document.snapshot();
-            if let Some(gaps) = self.up_to_fresh_close(&snapshot, byte)? {
-                return self.step_over(byte, &gaps, at);
+            if let Some(steps) = self.up_to_fresh_close(&snapshot, byte)? {
+                return self.step_over(byte, steps, at);
             }
             if let Some(close) = self.pair(byte) {
                 if self.cursors.iter().all(|cursor| !cursor.is_caret()) {
@@ -94,16 +111,23 @@ impl Editor {
 
     /// The closing character `open` gets in this file.
     fn pair(&self, open: u8) -> Option<u8> {
-        closing(open).filter(|_| {
-            let extension = self.document.path().and_then(|path| path.extension()).and_then(|name| name.to_str());
-            let kind = self.typing_language.or(self.language.as_deref()).or(extension).unwrap_or_default();
-            let kind = kind.to_ascii_lowercase();
-            open != b'\'' || !LONE_APOSTROPHE.contains(&kind.as_str())
-        })
+        closing(open).filter(|_| open != b'\'' || !LONE_APOSTROPHE.contains(&self.kind().as_str()))
+    }
+    /// The chosen or detected language, or else the file extension.
+    fn kind(&self) -> String {
+        let extension = self.document.path().and_then(|path| path.extension()).and_then(|name| name.to_str());
+        let kind = self.typing_language.or(self.language.as_deref()).or(extension);
+        kind.unwrap_or_default().to_ascii_lowercase()
+    }
+    fn syntax(&self) -> Syntax {
+        let kind = self.kind();
+        Syntax::new(&kind, LONE_APOSTROPHE.contains(&kind.as_str()))
     }
 
     /// Every cursor has to agree, so all of them do the same.
     fn closes_here(&self, s: &Snapshot, open: u8) -> io::Result<bool> {
+        let syntax = (open == b'\'').then(|| self.syntax());
+        let characters = LONE_APOSTROPHE.contains(&self.kind().as_str());
         for cursor in &self.cursors {
             if !cursor.is_caret() {
                 return Ok(false);
@@ -120,9 +144,23 @@ impl Editor {
                     return Ok(false);
                 }
             }
-            if is_quote(open) && cursor.head > 0 {
+            if cursor.head > 0 && (is_quote(open) || characters) {
                 let previous = text::character(s, text::previous(s, cursor.head)?)?.0;
-                if text::is_word(previous) || previous == char::from(open) || previous == '\\' {
+                let joined = text::is_word(previous) || previous == char::from(open) || previous == '\\';
+                // '{' and '"' are single characters in Rust.
+                if is_quote(open) && joined || characters && previous == '\'' {
+                    return Ok(false);
+                }
+            }
+            // In a comment it is an apostrophe.
+            if let Some(syntax) = &syntax {
+                let line = text::line(s, text::row(s, cursor.head)?)?.start;
+                let (_, part) = if cursor.head - line <= LINE_LOOK {
+                    syntax.open_at_end(&text::read(s, line..cursor.head, LINE_LOOK)?, (open, open))
+                } else {
+                    (0, Part::Code)
+                };
+                if matches!(part, Part::LineComment | Part::BlockComment) {
                     return Ok(false);
                 }
             }
@@ -180,51 +218,70 @@ impl Editor {
         self.fresh_pairs.get(index).filter(|pair| pair.open < at)
     }
 
-    /// The text to remove when `byte` is typed and every cursor meets a closing
-    /// character Kwil added. It stands right behind the cursor or, after Enter
-    /// between fresh braces, behind nothing but blanks on a later line.
-    fn up_to_fresh_close(&self, s: &Snapshot, byte: u8) -> io::Result<Option<Vec<Range<u64>>>> {
-        let mut gaps = Vec::with_capacity(self.cursors.len());
+    /// Where typing `byte` steps over a closing character Kwil added, for every
+    /// cursor. It stands right behind the cursor or, after Enter between fresh
+    /// braces, behind nothing but blanks on a later line.
+    fn up_to_fresh_close(&self, s: &Snapshot, byte: u8) -> io::Result<Option<Vec<StepOver>>> {
+        let mut steps: Vec<StepOver> = Vec::with_capacity(self.cursors.len());
+        let (mut removed, mut budget) = (0, LOOK_BACK);
         for cursor in &self.cursors {
             let at = cursor.head;
             let Some(pair) = self.fresh_pair_around(at).filter(|pair| cursor.is_caret() && pair.closing == byte) else {
                 return Ok(None);
             };
-            if pair.close == at {
-                gaps.push(at..at);
-                continue;
+            let mut gap = at..at;
+            if pair.close > at {
+                if pair.close - at > text::WINDOW {
+                    return Ok(None);
+                }
+                let blank = text::read(s, at..pair.close, text::WINDOW)?;
+                if !blank.iter().all(u8::is_ascii_whitespace) || !blank.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
+                {
+                    return Ok(None);
+                }
+                // On an empty line the closing character keeps its own line and indent.
+                let line = text::line(s, text::row(s, at)?)?.start;
+                let own = at - line <= text::WINDOW
+                    && text::read(s, line..at, text::WINDOW)?.iter().all(|byte| matches!(byte, b' ' | b'\t'));
+                if !self.ends_the_pair(s, pair, at, own, &mut budget)? {
+                    return Ok(None);
+                }
+                gap = if own { line..text::line(s, text::row(s, pair.close)?)?.start } else { at..pair.close };
             }
-            if pair.close - at > text::WINDOW {
+            // Two cursors in one pair can't both end it.
+            if steps.last().is_some_and(|last| last.close >= pair.close || last.gap.end > gap.start) {
                 return Ok(None);
             }
-            let blank = text::read(s, at..pair.close, text::WINDOW)?;
-            if !blank.iter().all(u8::is_ascii_whitespace) || !blank.iter().any(|byte| matches!(byte, b'\r' | b'\n')) {
-                return Ok(None);
-            }
-            // On an empty line the closing character keeps its own line and indent.
-            let line = text::line(s, text::row(s, at)?)?.start;
-            let own = at - line <= text::WINDOW
-                && text::read(s, line..at, text::WINDOW)?.iter().all(|byte| matches!(byte, b' ' | b'\t'));
-            gaps.push(if own { line..text::line(s, text::row(s, pair.close)?)?.start } else { at..pair.close });
+            removed += gap.end - gap.start;
+            let Some(behind) = (pair.close + 1).checked_sub(removed) else { return Ok(None) };
+            steps.push(StepOver { gap, close: pair.close, behind });
         }
-        Ok(Some(gaps))
+        Ok(Some(steps))
     }
 
-    fn step_over(&mut self, close: u8, gaps: &[Range<u64>], at: Duration) -> io::Result<Damage> {
-        let continuing = self.continues_burst(at);
-        let mut removed = 0;
-        let mut behind = Vec::with_capacity(gaps.len());
-        for (cursor, gap) in self.cursors.iter().zip(gaps) {
-            removed += gap.end - gap.start;
-            let close = self.fresh_pair_around(cursor.head).map_or(cursor.head, |pair| pair.close);
-            behind.push(close + 1 - removed);
+    /// Whether a closing bracket typed at `at` belongs to `pair` and not to
+    /// something later in its block. On a line of its own (`own`) it does,
+    /// except inside a comment or a string that began further up.
+    fn ends_the_pair(&self, s: &Snapshot, pair: &FreshPair, at: u64, own: bool, budget: &mut u64) -> io::Result<bool> {
+        let Some(open) = opening(pair.closing) else { return Ok(true) };
+        let inside = pair.open + 1..at;
+        let length = inside.end - inside.start;
+        if length > text::WINDOW || length > *budget {
+            return Ok(own);
         }
-        let edits: Vec<_> = gaps.iter().filter(|gap| !gap.is_empty()).cloned().map(Edit::delete).collect();
+        *budget -= length;
+        let (open, part) = self.syntax().open_at_end(&text::read(s, inside, text::WINDOW)?, (open, pair.closing));
+        Ok(part == Part::Code && (own || open == 0))
+    }
+
+    fn step_over(&mut self, close: u8, steps: Vec<StepOver>, at: Duration) -> io::Result<Damage> {
+        let continuing = self.continues_burst(at);
+        let edits: Vec<_> =
+            steps.iter().filter(|step| !step.gap.is_empty()).map(|step| Edit::delete(step.gap.clone())).collect();
         // These closing characters are typed now.
-        let done: Vec<u64> = self.cursors.iter().filter_map(|c| Some(self.fresh_pair_around(c.head)?.close)).collect();
-        self.fresh_pairs.retain(|pair| done.binary_search(&pair.close).is_err());
+        self.fresh_pairs.retain(|pair| steps.binary_search_by_key(&pair.close, |step| step.close).is_err());
         let place = |editor: &mut Self| {
-            editor.cursors = behind.iter().map(|at| Cursor::caret(*at)).collect();
+            editor.cursors = steps.iter().map(|step| Cursor::caret(step.behind)).collect();
         };
         let damage = if edits.is_empty() {
             let old = self.cursor_rows()?;
@@ -270,7 +327,7 @@ impl Editor {
             return;
         }
         for (cursor, back) in self.cursors.iter_mut().zip(back) {
-            *cursor = Cursor::caret(cursor.head - back);
+            *cursor = Cursor::caret(cursor.head.saturating_sub(*back));
         }
         self.cursors_placed();
     }
@@ -459,19 +516,103 @@ mod tests {
         }
     }
 
+    /// Key presses, as terminals without paste events send them.
+    fn press(editor: &mut Editor, text: &str) {
+        for (index, key) in text.chars().enumerate() {
+            if key == '\n' {
+                editor.newline().unwrap();
+            } else {
+                let at = Duration::from_secs(1) + Duration::from_millis(index as u64);
+                editor.type_text(&key.to_string(), at).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn two_cursors_in_one_block_type_the_brace_as_it_is() {
+        for before in ["", "a long line in front, so that no position falls below zero\n"] {
+            for (keys, add, result, next) in [
+                ("{\n\n", "edit.addCursorAbove", "{\n    }|\n    }|\n}", "{\n    }x|\n    }x|\n}"),
+                ("{\n", "edit.addCursorBelow", "{\n    }|\n}}|", "{\n    }x|\n}}x|"),
+                ("({\n\n", "edit.addCursorAbove", "({\n    }|\n    }|\n})", "({\n    }x|\n    }x|\n})"),
+            ] {
+                let mut editor = editor(Some("a.js"), before);
+                carets(&mut editor, &[before.len() as u64]);
+                press(&mut editor, keys);
+                editor.execute(add, &CommandArgs::default(), 1).unwrap();
+                assert_eq!(editor.cursors.len(), 2);
+                let start = shown(&editor);
+                self::keys(&mut editor, "}", 50);
+                let length = editor.document.buffer.len();
+                assert!(editor.cursors.iter().all(|cursor| cursor.head <= length), "{:?}", editor.cursors);
+                assert_eq!(shown(&editor), format!("{before}{result}"), "{keys:?} {start:?}");
+                self::keys(&mut editor, "x", 60);
+                assert_eq!(shown(&editor), format!("{before}{next}"));
+                editor.undo().unwrap();
+                editor.undo().unwrap();
+                assert_eq!(shown(&editor), start);
+            }
+        }
+    }
+
+    #[test]
+    fn a_brace_that_belongs_to_the_line_leaves_the_block_alone() {
+        for (name, keys, result) in [
+            ("a.js", "if (a) {\n// closes }", "if (a) {\n    // closes }|\n}"),
+            ("a.js", "if (a) {\n/* closes }", "if (a) {\n    /* closes }|\n}"),
+            ("a.js", "if (a) {\nb(); // it's\nc(); }", "if (a) {\n    b(); // it's\n    c(); }|"),
+            ("a.js", "if (a) {\nx = /}/;", "if (a) {\n    x = /}/;|\n}"),
+            ("a.js", "if (a) {\nreturn /}/;", "if (a) {\n    return /}/;|\n}"),
+            ("a.js", "if (a) {\nx = b / 2; }", "if (a) {\n    x = b / 2; }|"),
+            ("a.rs", "match c {\n'}' => 1,", "match c {\n    '}' => 1,|\n}"),
+            ("a.rs", "match c {\n'\\'' | '}' => 1,", "match c {\n    '\\'' | '}' => 1,|\n}"),
+            ("a.rs", "match c {\n'\"' => 1, '(' => 2 }", "match c {\n    '\"' => 1, '(' => 2 }|"),
+            ("a.rs", "match c {\n'{' => 1 }", "match c {\n    '{' => 1 }|"),
+            ("a.rs", "match c {\n'{' => 1,\n}", "match c {\n    '{' => 1,\n}|"),
+            ("a.rs", "f {\nx::<'a>() }", "f {\n    x::<'a>() }|"),
+            ("a.py", "{\n1: 2 # one }", "{\n    1: 2 # one }|\n}"),
+            ("a.sh", "f() {\nrm b/*; }", "f() {\n    rm b/*; }|"),
+            ("a.css", "a {\ncolor: red /* } */ }", "a {\n    color: red /* } */ }|"),
+        ] {
+            let mut editor = editor(Some(name), "");
+            press(&mut editor, keys);
+            assert_eq!(shown(&editor), result, "{name} {keys:?}");
+        }
+        // An opening brace in front of a word gets no partner, so the next
+        // closing one is its own.
+        let mut editor = editor(Some("a.js"), "");
+        press(&mut editor, "if (a) {\nx = b: 1");
+        carets(&mut editor, &[17]);
+        press(&mut editor, "{");
+        assert_eq!(shown(&editor), "if (a) {\n    x = {|b: 1\n}");
+        editor.execute("motion.lineEnd", &CommandArgs::default(), 1).unwrap();
+        press(&mut editor, "};");
+        assert_eq!(shown(&editor), "if (a) {\n    x = {b: 1};|\n}");
+        press(&mut editor, "\n}");
+        assert_eq!(shown(&editor), "if (a) {\n    x = {b: 1};\n}|");
+    }
+
+    #[test]
+    fn an_apostrophe_in_a_comment_stays_single() {
+        for (name, keys, result) in [
+            ("a.js", "// '90s", "// '90s|"),
+            ("a.js", "x = 1; // '90s", "x = 1; // '90s|"),
+            ("a.js", "/* '90s", "/* '90s|"),
+            ("a.py", "# '90s", "# '90s|"),
+            ("a.sql", "-- '90s", "-- '90s|"),
+            ("a.js", "x = '//", "x = '//|'"),
+            ("a.js", "x = \"//\" + '", "x = \"//\" + '|'"),
+            ("a.js", "// x\n'", "// x\n'|'"),
+            ("a.js", "// (", "// (|)"),
+        ] {
+            let mut editor = editor(Some(name), "");
+            press(&mut editor, keys);
+            assert_eq!(shown(&editor), result, "{name} {keys:?}");
+        }
+    }
+
     #[test]
     fn a_closing_brace_after_enter_meets_the_added_one() {
-        // Key presses, as terminals without paste events send them.
-        let press = |editor: &mut Editor, text: &str| {
-            for (index, key) in text.chars().enumerate() {
-                if key == '\n' {
-                    editor.newline().unwrap();
-                } else {
-                    let at = Duration::from_secs(1) + Duration::from_millis(index as u64);
-                    editor.type_text(&key.to_string(), at).unwrap();
-                }
-            }
-        };
         for ending in [crate::DocumentLineEnding::Lf, crate::DocumentLineEnding::CrLf, crate::DocumentLineEnding::Cr] {
             let br = std::str::from_utf8(ending.bytes()).unwrap();
             for (keys, result) in [

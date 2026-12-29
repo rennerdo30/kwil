@@ -505,6 +505,11 @@ impl Editor {
             self.cursors = vec![Cursor::caret(first)];
             self.primary = 0;
         }
+        let end = self.document.buffer.len();
+        for cursor in &mut self.cursors {
+            debug_assert!(cursor.anchor <= end && cursor.head <= end, "{cursor:?} in {end}");
+            (cursor.anchor, cursor.head) = (cursor.anchor.min(end), cursor.head.min(end));
+        }
         self.normalize();
         self.cursors_placed();
         self.finish_damage(old_rows, Some(rows))
@@ -875,6 +880,25 @@ mod tests {
                 assert_eq!(saved(editor), raw);
             });
         }
+    }
+
+    #[test]
+    fn a_long_iso_2022_jp_sort_is_refused_before_it_makes_saving_slow() {
+        let file = |lines: usize| -> Vec<u8> {
+            let line = |n: usize| format!("{:05} \x1b$BF|\x1b(B\n", (n * 7919) % lines).into_bytes();
+            (0..lines).flat_map(line).collect()
+        };
+        with_file(&file(400), Encoding::ISO2022_JP, 0, |editor| {
+            run(editor, "edit.sortLinesAscending").unwrap();
+            assert!(saved(editor).starts_with(b"00000 \x1b$BF|\x1b(B\n00001 "));
+        });
+        // Every line is a part, and so is its line break.
+        with_file(&file(1_100), Encoding::ISO2022_JP, 0, |editor| {
+            let before = content(editor);
+            let error = editor.execute("edit.sortLinesAscending", &CommandArgs::default(), 1).unwrap_err();
+            assert!(error.to_string().contains("smaller parts"), "{error}");
+            assert_eq!(content(editor), before);
+        });
     }
 
     #[test]

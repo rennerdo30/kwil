@@ -21,6 +21,7 @@ mod commands;
 mod compound;
 mod formatting;
 mod hex;
+mod nesting;
 mod replacement;
 mod saved_lines;
 mod text_commands;

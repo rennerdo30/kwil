@@ -5,8 +5,9 @@ use super::*;
 use crate::Snapshot;
 
 /// ISO-2022-JP text depends on the escape before it, so its parts stay pieces
-/// of the source. Each one is a tree node, which limits how many are useful.
-const MAX_PIECES: usize = 64 << 10;
+/// of the source. Saving them takes quadratic time: a second for this many,
+/// 15 seconds for four times as many.
+const MAX_PIECES: usize = 2_000;
 
 /// Equal atoms in a row whose original bytes are not what encoding their text
 /// would give, or that are no text at all.
