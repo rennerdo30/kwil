@@ -3293,6 +3293,11 @@ fn recover_with_preferences(
         replay::ReplayLimits,
     };
     let max_origins = session::MAX_TABS + session::MAX_CLOSED;
+    // The journal is the user's own unsaved text, checked frame by frame. Work
+    // counted over all its edits says nothing about the memory in use, and a
+    // refusal would lose what ordinary editing produced. Memory stays bounded
+    // by the caps on resident text, undo and origins.
+    const ANY_WORK: usize = usize::MAX;
     let path_cap = root
         .as_os_str()
         .as_encoded_bytes()
@@ -3307,15 +3312,15 @@ fn recover_with_preferences(
                     add_memory_bytes,
                     undo_memory_bytes: preferences.undo_memory,
                     max_origins,
-                    max_records: 1 << 20,
-                    max_pieces: 1 << 20,
-                    max_blocks: 1 << 20,
-                    max_metadata_bytes: 64 * 1024 * 1024,
+                    max_records: ANY_WORK,
+                    max_pieces: ANY_WORK,
+                    max_blocks: ANY_WORK,
+                    max_metadata_bytes: ANY_WORK,
                 },
                 decode: DecodeLimits {
                     max_physical_bytes: u64::MAX,
                     max_logical_bytes: u64::MAX,
-                    max_records: 1 << 20,
+                    max_records: u64::MAX,
                 },
                 max_origin_storage_bytes: u64::MAX,
                 max_private_path_bytes: path_cap,
@@ -3323,8 +3328,8 @@ fn recover_with_preferences(
             max_payload_bytes: u64::MAX,
             max_base_metadata_bytes: session::MAX_PATH_BYTES + 256,
             max_document_bytes: u64::MAX,
-            max_batches: 1 << 20,
-            max_replacements: 1 << 20,
+            max_batches: u64::MAX,
+            max_replacements: u64::MAX,
         },
     )?;
     if preferences.persist_undo {
@@ -5134,6 +5139,86 @@ mod tests {
     fn kw46_runtime_undo_persist_recovers_journal_edits_for_undo_and_redo() {
         hot_exit_roundtrip(true);
         hot_exit_roundtrip(false);
+    }
+
+    #[test]
+    fn many_unsaved_edits_come_back_after_a_restart() {
+        // Each kind once lost the whole text at roughly a hundred edits.
+        for undo in [false, true] {
+            for kind in ["one passage", "many places", "many cursors"] {
+                restart_with_edits(kind, 1000, undo);
+            }
+        }
+    }
+
+    fn restart_with_edits(kind: &str, count: usize, persist_undo: bool) {
+        use crate::{CommandArgs, Cursor, View, Workspace};
+        let scratch = Scratch::new();
+        let path = scratch.0.join("notes.txt");
+        std::fs::write(&path, "a line of text\n".repeat(count + 1)).unwrap();
+        let start = || {
+            let (sender, receiver) = mpsc::channel();
+            let mut settings = kwil_core_commands::settings::Settings::default();
+            settings.undo.persist = persist_undo;
+            let mut workspace = Workspace::new(View::new(None)).unwrap();
+            workspace.set_editor_settings(&settings);
+            workspace.set_session_restore(true);
+            workspace
+                .start_document_worker_at(Some(scratch.0.clone()), move |result| {
+                    let _ = sender.send(result);
+                })
+                .unwrap();
+            drive(&mut workspace, &receiver, Workspace::recovery_ready);
+            (workspace, receiver)
+        };
+        let bytes = |workspace: &Workspace| {
+            let mut bytes = Vec::new();
+            workspace.editor().unwrap().document().snapshot().write_to(&mut bytes).unwrap();
+            bytes
+        };
+        let (mut workspace, receiver) = start();
+        let id = workspace.open_path(path.clone()).unwrap();
+        drive(&mut workspace, &receiver, |workspace| workspace.view(id).is_some_and(|view| view.editor().is_some()));
+        let line = "a line of text\n".len() as u64;
+        let steps = if kind == "many cursors" { 1 } else { count };
+        for step in 0..steps {
+            let editor = workspace.editor_mut().unwrap();
+            match kind {
+                "many places" => drop(editor.set_cursors(vec![Cursor::caret(step as u64 * (line + 1))], 0).unwrap()),
+                "many cursors" => {
+                    drop(editor.set_cursors((0..count as u64).map(|n| Cursor::caret(n * line)).collect(), 0).unwrap());
+                }
+                _ => {}
+            }
+            let insert = CommandArgs { text: Some("x".into()), ..Default::default() };
+            // A full queue refuses for a moment, like a fast typist would see.
+            while workspace.execute("edit.insert", &insert, 1).is_err() {
+                let result = receiver.recv_timeout(Duration::from_secs(5)).unwrap();
+                workspace.test_document_result(result);
+            }
+            while let Ok(result) = receiver.try_recv() {
+                workspace.test_document_result(result);
+            }
+        }
+        let expected = bytes(&workspace);
+        assert_eq!(expected.len(), (count + 1) * line as usize + count, "{kind}: every edit arrived");
+        workspace.request_window_close(false).unwrap();
+        drive(&mut workspace, &receiver, Workspace::wants_exit);
+        drop(workspace);
+        wait_stopped(&receiver);
+
+        let begin = std::time::Instant::now();
+        let (mut restarted, receiver) = start();
+        restarted.activate(id);
+        drive(&mut restarted, &receiver, |workspace| {
+            workspace.editor().is_some() || workspace.notice().contains("failed")
+        });
+        println!("{kind}, {count} edits, undo kept {persist_undo}: back after {:?}", begin.elapsed());
+        assert!(restarted.editor().is_some(), "{kind}, {count} edits: {}", restarted.notice());
+        assert!(bytes(&restarted) == expected, "{kind}, {count} edits: the text differs");
+        assert!(restarted.editor().unwrap().document().is_dirty());
+        drop(restarted);
+        wait_stopped(&receiver);
     }
 
     fn hot_exit_roundtrip(check_history: bool) {

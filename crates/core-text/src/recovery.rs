@@ -14,8 +14,10 @@ use std::ops::Range;
 /// NOT exact live-memory/resource counters. They cover transient tree paths,
 /// registry/index allocation and bookkeeping before growth. Exhaustion refuses
 /// the revision: callers must retain the journal and choose checkpoint/rotation
-/// policy themselves. Resident payload and subsequent editing undo have their
-/// separate ordinary Buffer caps. No replay history is constructed.
+/// policy themselves. A caller restoring the user's own unsaved text must not
+/// limit the work at all: ordinary editing reaches any fixed sum. Resident
+/// payload and subsequent editing undo have their separate ordinary Buffer
+/// caps. No replay history is constructed.
 #[derive(Clone, Copy, Debug)]
 pub struct RecoveryLimits {
     pub add_memory_bytes: usize,
@@ -107,12 +109,12 @@ impl RecoveryAssembler {
     /// staged until commit. A failed operation poisons and rolls back this
     /// entire revision immediately. Dropping it also rolls back pending IDs.
     pub fn begin_revision(&mut self) -> RecoveryRevision<'_> {
-        let root = self.buffer.snapshot().root;
+        let current = self.buffer.snapshot();
         let origin_start = self.origins.len();
         let usage = self.usage;
         RecoveryRevision {
             assembler: self,
-            root,
+            current,
             fragment: None,
             origin_start,
             usage,
@@ -139,7 +141,7 @@ impl RecoveryAssembler {
 /// IDs across revisions/capsules without rescanning or importing their text.
 pub struct RecoveryRevision<'a> {
     assembler: &'a mut RecoveryAssembler,
-    root: Tree,
+    current: Snapshot,
     fragment: Option<Tree>,
     origin_start: usize,
     usage: RecoveryUsage,
@@ -162,10 +164,12 @@ impl RecoveryRevision<'_> {
             if self.fragment.is_some() {
                 return Err(invalid("history checkpoint requires a complete fragment"));
             }
-            let charge =
-                sum(&[tree_work(&self.root)?, self.assembler.origins.len().checked_mul(1024).ok_or_else(overflow)?])?;
+            let charge = sum(&[
+                tree_work(&self.current.root)?,
+                self.assembler.origins.len().checked_mul(1024).ok_or_else(overflow)?,
+            ])?;
             let usage = self.reserve(0, 0, charge)?;
-            let next = Buffer::recovery_snapshot(self.root.clone());
+            let next = self.current.clone();
             poll(&mut cancelled)?;
             let (mut history, previous) = self
                 .history
@@ -211,10 +215,10 @@ impl RecoveryRevision<'_> {
             // decoder/iterator state and source traversal coexist with source
             // and target. Source construction remains charged in self.usage.
             let scratch = 4 * piece_tree::ADD_BLOCK + 1024;
-            let mut usage = self.reserve(0, 0, sum(&[scratch, tree_work(&self.root)?])?)?;
+            let mut usage = self.reserve(0, 0, sum(&[scratch, tree_work(&self.current.root)?])?)?;
             let limits = self.assembler.limits;
             let root = self.assembler.buffer.recovery_promote_raw_v1(
-                &self.root,
+                &self.current.root,
                 &mut |blocks, target| {
                     usage = usage.admit(
                         limits,
@@ -230,7 +234,7 @@ impl RecoveryRevision<'_> {
                 &mut || poll(&mut cancelled),
             )?;
             poll(&mut cancelled)?;
-            self.root = root;
+            self.current = Buffer::recovery_snapshot(root);
             self.usage = usage;
             Ok(())
         })();
@@ -271,7 +275,7 @@ impl RecoveryRevision<'_> {
         if result.is_err() {
             self.failed = true;
             self.fragment = None;
-            self.root = self.assembler.buffer.snapshot().root;
+            self.current = self.assembler.buffer.snapshot();
             self.assembler.origins.truncate(self.origin_start);
         }
         result
@@ -446,20 +450,20 @@ impl RecoveryRevision<'_> {
             self.ready()?;
             poll(&mut cancelled)?;
             let fragment = self.fragment()?;
-            if range.start > range.end || range.end > length(&self.root) {
+            if range.start > range.end || range.end > length(&self.current.root) {
                 return Err(invalid("recovery replacement range outside staged buffer"));
             }
-            (length(&self.root) - (range.end - range.start)).checked_add(length(fragment)).ok_or_else(overflow)?;
-            piece_tree::recovery_cut(&self.root, range.start, &mut || poll(&mut cancelled))?;
+            (length(&self.current.root) - (range.end - range.start))
+                .checked_add(length(fragment))
+                .ok_or_else(overflow)?;
+            piece_tree::recovery_cut(&self.current.root, range.start, &mut || poll(&mut cancelled))?;
             poll(&mut cancelled)?;
-            piece_tree::recovery_cut(&self.root, range.end, &mut || poll(&mut cancelled))?;
+            piece_tree::recovery_cut(&self.current.root, range.end, &mut || poll(&mut cancelled))?;
             poll(&mut cancelled)?;
-            let usage = self.reserve(4, 0, sum(&[tree_work(&self.root)?, tree_work(fragment)?])?)?;
-            let (left, tail) = piece_tree::split(self.root.clone(), range.start).map_err(io::Error::other)?;
-            let (_, right) = piece_tree::split(tail, range.end - range.start).map_err(io::Error::other)?;
+            let usage = self.reserve(4, 0, sum(&[tree_work(&self.current.root)?, tree_work(fragment)?])?)?;
             poll(&mut cancelled)?;
             let fragment = self.fragment.take().flatten();
-            self.root = piece_tree::join(piece_tree::join(left, fragment), right);
+            self.current = Buffer::recovery_replaced(&self.current, range, fragment)?;
             self.usage = usage;
             Ok(())
         })();
@@ -473,12 +477,12 @@ impl RecoveryRevision<'_> {
             if self.fragment.is_some() {
                 return Err(invalid("unconsumed recovery fragment at commit"));
             }
-            // original_uses allocates only sparse per-source bookkeeping and a
-            // tree-height traversal stack. Charge its worst case before growth.
+            // The staged snapshot carries sparse per-source bookkeeping. Charge
+            // its worst case before it becomes the document.
             let bookkeeping = self.assembler.origins.len().checked_mul(1024).ok_or_else(overflow)?;
-            let usage = self.reserve(0, 0, sum(&[bookkeeping, tree_work(&self.root)?])?)?;
+            let usage = self.reserve(0, 0, sum(&[bookkeeping, tree_work(&self.current.root)?])?)?;
             poll(&mut cancelled)?;
-            let snapshot = Buffer::recovery_snapshot(self.root.take());
+            let snapshot = std::mem::take(&mut self.current);
             poll(&mut cancelled)?;
             self.assembler.buffer.recovery_install(snapshot);
             if let Some((history, _)) = self.history.take() {
@@ -495,7 +499,7 @@ impl Drop for RecoveryRevision<'_> {
     fn drop(&mut self) {
         if !self.committed {
             self.fragment = None;
-            self.root = None;
+            self.current = Snapshot::default();
             self.assembler.origins.truncate(self.origin_start);
         }
     }
@@ -877,6 +881,51 @@ mod tests {
     }
 
     #[test]
+    fn recovery_bookkeeping_per_edit_equals_a_full_recount() {
+        let fixture = Fixture::new();
+        let any = usize::MAX;
+        let config =
+            RecoveryLimits { max_records: any, max_pieces: any, max_blocks: any, max_metadata_bytes: any, ..limits() };
+        let mut assembler = RecoveryAssembler::new(config).unwrap();
+        let mut revision = assembler.begin_revision();
+        let first = b"first source, long enough to be cut in many places".as_slice();
+        revision.register_origin(1, fixture.origin(first, Encoding::UTF8, 0), || false).unwrap();
+        revision.register_origin(2, fixture.origin(b"second source", Encoding::UTF8, 0), || false).unwrap();
+        let mut model = Vec::new();
+        let mut seed = 7_u64;
+        let mut below = |limit: usize| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as usize % limit
+        };
+        for step in 0..600 {
+            let start = below(model.len() + 1);
+            // Mostly small cuts, sometimes everything, so sources also vanish.
+            let end = if step % 97 == 96 { model.len() } else { (start + below(4)).min(model.len()) };
+            let start = if step % 97 == 96 { 0 } else { start };
+            revision.begin_fragment().unwrap();
+            let text = match step % 4 {
+                0 => first,
+                1 => b"second source",
+                2 => b"typed",
+                _ => b"",
+            };
+            match step % 4 {
+                kind @ (0 | 1) => revision.append_origin(kind + 1, 0..text.len() as u64, || false).unwrap(),
+                2 => revision.append_bytes(text, || false).unwrap(),
+                _ => {}
+            }
+            revision.replace(start as u64..end as u64, || false).unwrap();
+            model.splice(start..end, text.iter().copied());
+            Buffer::assert_bookkeeping(&revision.current);
+            revision.checkpoint_undo(Some((step, step + 1)), || false).unwrap();
+        }
+        revision.commit(|| false).unwrap();
+        assert_eq!(bytes(&assembler.snapshot()), model);
+        Buffer::assert_bookkeeping(&assembler.snapshot());
+        drop(assembler);
+    }
+
+    #[test]
     fn recovery_invalid_records_and_all_work_limits_refuse_without_publication() {
         let fixture = Fixture::new();
         let origin = fixture.origin(b"\x88\x62", Encoding::for_label("big5").unwrap(), 0);
@@ -1120,7 +1169,8 @@ mod tests {
             let mut revision = assembler.begin_revision();
             revision.promote_raw_v1(|| false).unwrap();
             assert_eq!(bytes(&revision.assembler.snapshot()), raw, "uncommitted source stays published");
-            let staged = Buffer::recovery_snapshot(revision.root.clone());
+            let staged = revision.current.clone();
+            Buffer::assert_bookkeeping(&staged);
             assert_eq!(staged.len(), raw.len() as u64);
             assert_eq!(save(&staged, Encoding::UTF8, false), raw);
             if raw == b"\xef\xbb\xbftext" {
