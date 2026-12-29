@@ -2100,13 +2100,18 @@ impl App {
         self.wrap_lend_source();
         // Addressed events/edits invalidate search by document + revision.
         // This only captures an existing typed Editor snapshot, never decodes.
-        if !self.view.hex_active()
+        // Find in Files does not need the text: a replacement goes on.
+        let files = self.search_panel.mode() == kwil_view_model::search_panel::SearchMode::Files;
+        if (files || !self.view.hex_active())
             && let Some(session) = &mut self.search
         {
             match self.search_panel.sync_document(session, &self.view) {
                 Ok(outcome) => {
-                    self.search_dirty |= outcome.damage.panel || outcome.damage.signal;
-                    d.status |= outcome.damage.status;
+                    let panel = outcome.damage.panel || outcome.damage.signal;
+                    if !panel || self.search_paint_admitted() {
+                        self.search_dirty |= panel;
+                        d.status |= outcome.damage.status;
+                    }
                     // The open card shows its own state (see search_outcome).
                     if outcome.damage.status && !self.search_panel.is_open() {
                         self.view.set_notice(self.search_panel.status().to_owned());
@@ -2944,7 +2949,7 @@ impl App {
         }
         // An edit or undo can enable a button without touching the tabs.
         chrome_changed |= painted_tools != self.menu.toolbar;
-        let search_covered = self.search_covered();
+        let search_covered = self.search_cover();
         self.menu.toolbar_surface = Some((self.size.0, self.size.1, self.ui.scale.to_bits()));
         if let Some(native) = self.gfx.as_mut().and_then(|gfx| gfx.native.as_mut()) {
             let plus = self.chrome_frame.as_ref().and_then(|frame| menu::new_tab_tool(frame.plus));
@@ -5660,20 +5665,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if state == ElementState::Released && self.search_dock_release() {
                     return;
                 }
-                if self.logs.owns_body() && !self.logs_blocked() {
-                    if state == ElementState::Pressed {
-                        self.pointer_down();
-                        if self.drag.is_some() {
-                            return;
-                        }
-                        if self.logs_mouse() {
-                            return;
-                        }
-                    } else if self.drag.take().is_some() || self.logs.owns_point(self.pointer) {
-                        return;
-                    }
-                }
-                if state == ElementState::Pressed && self.search_pressed() {
+                if self.panels_button(state == ElementState::Pressed) {
                     return;
                 }
                 if self.settings_open() {

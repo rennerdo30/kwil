@@ -78,6 +78,10 @@ impl SearchPanel {
     pub fn folder_match_preview(&self) -> bool {
         self.folder.plan.as_ref().is_some_and(|plan| plan.detail().is_some())
     }
+    /// Files are being replaced, one after the other.
+    pub fn is_replacing(&self) -> bool {
+        self.folder.applying
+    }
     pub fn folder_replacement_action(&self, action: &SearchAction) -> bool {
         self.folder.applying
             && (self.folder.action.is_some_and(|(key, _)| key == action.key())

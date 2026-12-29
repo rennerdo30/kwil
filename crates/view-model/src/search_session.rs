@@ -12,6 +12,7 @@ pub use kwil_core_search::worker::{
     SeedCursor, SeedRequest, SeedResult, SubmitError, WorkerSettlementReason,
 };
 use kwil_core_search::{FileSearch, FileSearchSummary, Match};
+use kwil_core_text::encoding::Encoding;
 use std::{
     io,
     ops::{ControlFlow, Range},
@@ -85,27 +86,39 @@ pub enum SearchAction {
         cancel: kwil_core_search::Cancellation,
     },
 }
-/// A line of a folder result as the search saw it, decoded.
+/// A line of a folder result as the search saw it: UTF-8 for UTF-16 files, and
+/// the bytes of the file for all others.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResultText {
-    text: Vec<u8>,
+    line: Vec<u8>,
     whole: bool,
 }
 impl ResultText {
-    /// None for a line that cannot be compared with decoded text.
-    pub(crate) fn new(text: &[u8], whole: bool) -> Option<Self> {
-        let valid = match std::str::from_utf8(text) {
-            Ok(_) => text.len(),
-            // A preview may end inside a character.
-            Err(error) if !whole && error.error_len().is_none() => error.valid_up_to(),
+    pub(crate) fn new(line: &[u8], whole: bool) -> Self {
+        Self { line: line.to_vec(), whole }
+    }
+    /// The complete line, not a part of a long one.
+    pub(crate) fn whole(&self) -> bool {
+        self.whole
+    }
+    /// The line as a document in `encoding` shows it, or None if that cannot be
+    /// told from these bytes.
+    pub(crate) fn text(&self, encoding: Encoding) -> Option<String> {
+        let unicode = [Encoding::UTF8, Encoding::UTF16_LE, Encoding::UTF16_BE].contains(&encoding);
+        if !unicode && !(self.line.is_ascii() && encoding != Encoding::ISO2022_JP) {
+            // A part of a line may begin and end inside a character.
+            return if self.whole { encoding.decode_line(&self.line) } else { None };
+        }
+        let text = match std::str::from_utf8(&self.line) {
+            Ok(text) => text,
+            // The end of a part may lie inside a character.
+            Err(error) if !self.whole && error.error_len().is_none() => {
+                std::str::from_utf8(&self.line[..error.valid_up_to()]).ok()?
+            }
             Err(_) => return None,
         };
-        Some(Self { text: text[..valid].to_vec(), whole })
-    }
-    pub(crate) fn is_line(&self, line: &[u8]) -> bool {
-        let line = line.strip_suffix(b"\n").unwrap_or(line);
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if self.whole { line == self.text } else { line.windows(self.text.len().max(1)).any(|part| part == self.text) }
+        // The document does not show the byte order mark of its first line.
+        Some(text.strip_prefix('\u{feff}').unwrap_or(text).to_owned())
     }
 }
 impl SearchAction {
@@ -506,7 +519,7 @@ impl SearchSession {
             path: hit.path.clone(),
             range: hit.line_offset.checked_add(range.start as u64)?..hit.line_offset.checked_add(range.end as u64)?,
             line_number: hit.line_number,
-            found: ResultText::new(&hit.line, !hit.line_truncated),
+            found: Some(ResultText::new(&hit.line, !hit.line_truncated)),
         })
     }
     /// Preflight only. The parent rechecks immediately at atomic admission.

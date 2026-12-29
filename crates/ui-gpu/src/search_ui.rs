@@ -340,6 +340,40 @@ impl App {
         }
         false
     }
+    /// The left button over the search surface or the log view. The search goes
+    /// first and gives the keyboard away, so that the log view takes this very
+    /// press. True when one of them took it.
+    pub(super) fn panels_button(&mut self, pressed: bool) -> bool {
+        if pressed && self.search_pressed() {
+            return true;
+        }
+        if !self.logs.owns_body() || self.logs_blocked() {
+            return false;
+        }
+        if pressed {
+            self.pointer_down();
+            self.drag.is_some() || self.logs_mouse()
+        } else {
+            self.drag.take().is_some() || self.logs.owns_point(self.pointer)
+        }
+    }
+    /// `search_covered` for a frame: a control that cannot be pressed under what
+    /// lies over it is not highlighted either.
+    pub(super) fn search_cover(&mut self) -> bool {
+        let covered = self.search_covered();
+        if covered && self.search_view.hover.take().is_some() {
+            self.search_dirty = true;
+        }
+        covered
+    }
+    /// Whether news of the panel may be painted now. Results stream in and files
+    /// are replaced much faster than anyone reads about it; what is held back is
+    /// painted when it is due.
+    pub(super) fn search_paint_admitted(&mut self) -> bool {
+        let running = self.search_panel.is_replacing() || self.search.as_ref().is_some_and(|s| s.is_searching());
+        let streaming = running && self.search_panel.mode() == SearchMode::Files;
+        self.search_view.dock.pace.admit(streaming, std::time::Instant::now())
+    }
     /// A held-back repaint of the streaming result list is due.
     pub(super) fn search_pace_due(&mut self, now: std::time::Instant) {
         if self.search_view.dock.pace.take_due(now) {
@@ -636,11 +670,13 @@ impl App {
             return;
         };
         // Bounded draining and retry-on-wake are owned by SearchSession/Panel.
-        let outcome = self.search_panel.worker_ready(session, &self.view);
-        // Results stream in much faster than anyone reads them.
-        let streaming = self.search_panel.mode() == SearchMode::Files && session.is_searching();
-        if !self.search_view.dock.pace.admit(streaming, std::time::Instant::now()) && outcome.action.is_none() {
-            return;
+        let mut outcome = self.search_panel.worker_ready(session, &self.view);
+        if !self.search_paint_admitted() {
+            if outcome.action.is_none() {
+                return;
+            }
+            // The action cannot wait, only the painting can.
+            outcome.damage = Default::default();
         }
         // Find Next and Replace Next also run with a closed panel, which shows
         // no error of its own.
@@ -2463,6 +2499,81 @@ pub(crate) mod host_dispatch_tests {
         finish(&mut app, &rx);
         assert!(results(&app).row_count() > 0);
         worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn a_replacement_goes_on_while_the_active_tab_shows_bytes() {
+        let files = [("a.txt", "needle\n"), ("b.txt", "needle\n"), ("c.txt", "needle\n"), ("other.txt", "text\n")];
+        let (mut app, rx, root, folder) = previewed(&files);
+        let other = folder.join("other.txt");
+        app.view.open_path(other.clone()).unwrap();
+        until(&mut app, &rx, |app| opened(app, &other) && !app.view.document_busy(app.view.active_id()));
+        assert!(app.dispatch_hex("view.toggleHex"));
+        until(&mut app, &rx, |app| app.view.hex_active() && !app.view.document_busy(app.view.active_id()));
+        assert!(app.search_panel.folder_preview(), "the docked preview stays");
+        app.search_input(SearchInput::ReplaceAll);
+        finish(&mut app, &rx);
+        assert!(app.view.hex_active());
+        assert!(app.search_panel.status().contains("3 files applied"), "{}", app.search_panel.status());
+        assert_eq!(std::fs::read_to_string(folder.join("c.txt")).unwrap(), "DONE\n");
+        assert!(app.dispatch_hex("view.toggleHex"));
+        until(&mut app, &rx, |app| !app.view.hex_active() && !app.view.document_busy(app.view.active_id()));
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn replacing_many_files_repaints_the_panel_a_few_times_a_second() {
+        let names: Vec<_> = (0..40).map(|n| format!("f{n:02}.txt")).collect();
+        let files: Vec<_> = names.iter().map(|name| (name.as_str(), "needle\n")).collect();
+        let (mut app, rx, root, _) = previewed(&files);
+        app.search_dirty = false;
+        let start = Instant::now();
+        app.search_input(SearchInput::ReplaceAll);
+        let mut paints = 0;
+        while app.search_panel.is_pending() {
+            dispatch(&mut app, rx.recv_timeout(Duration::from_secs(10)).expect("progress"));
+            paints += u32::from(std::mem::take(&mut app.search_dirty));
+        }
+        let quarters = (start.elapsed().as_millis() / 250) as u32;
+        assert!(paints <= quarters + 3, "{paints} repaints in {quarters} quarters of a second");
+        assert!(app.search_panel.status().contains("40 files applied"), "{}", app.search_panel.status());
+        assert!(paints > 0, "the end is painted");
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn results_in_files_with_other_encodings_are_found_again_too() {
+        let text = "needle one\nplain\ncaf\u{e9} needle two\n";
+        let marked = [&b"\xef\xbb\xbf"[..], text.as_bytes()].concat();
+        let latin: Vec<u8> = text.chars().map(|c| u8::try_from(u32::from(c)).unwrap()).collect();
+        for (kind, content) in [("byte order mark", marked), ("Latin-1", latin)] {
+            let (mut app, rx, root) = worker_host("");
+            let folder = folder_tree(&root);
+            let path = folder.join("a.txt");
+            std::fs::write(&path, content).unwrap();
+            app.set_search_root(folder);
+            app.dispatch_search("search.findInFiles");
+            folder_query(&mut app, "needle");
+            finish(&mut app, &rx);
+            named(&mut app, NamedKey::F4, false);
+            until(&mut app, &rx, |app| opened(app, &path));
+            named(&mut app, NamedKey::F4, false);
+            named(&mut app, NamedKey::F4, true);
+            assert_eq!((app.view.notice(), app.view.editor().unwrap().primary_cursor().head), ("", 0), "{kind}");
+            app.search_unfocus();
+            let args = CommandArgs { text: Some("new\nnew\n".into()), ..Default::default() };
+            app.view.execute("edit.insert", &args, 1).unwrap();
+            app.view.sync_all();
+            until(&mut app, &rx, |app| !app.view.editor().unwrap().has_pending_edit_receipt());
+            for (shift, at) in [(false, "new\nnew\nneedle one\nplain\n".len()), (true, "new\nnew\n".len())] {
+                named(&mut app, NamedKey::F4, shift);
+                assert_eq!(app.view.editor().unwrap().primary_cursor().head, at as u64, "{kind}");
+                assert_eq!(app.view.notice(), "", "{kind}");
+            }
+            app.view.file_command("file.save").unwrap();
+            until(&mut app, &rx, |app| !app.view.editor().unwrap().document().is_dirty());
+            worker_stop(app, rx, root);
+        }
     }
 
     #[test]
