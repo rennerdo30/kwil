@@ -347,6 +347,9 @@ impl App {
         if !self.settings.editor.word_wrap {
             self.wrap.unwrapped = None;
         }
+        if self.wrap_ended() && !self.wrap.stopping && !self.view.wrap_input_blocked() {
+            self.wrap_show_unwrapped(&WrapError::WorkerPanicked);
+        }
         let policy = if self.wrap_owns_text() || self.view.wrap_input_blocked() {
             kwil_view_model::ViewBodyPolicy::Prepared
         } else {
@@ -428,8 +431,14 @@ impl App {
             self.wrap_queue_damage(damage);
         }
         if wrapped || self.view.notice() == WRAPPING {
-            self.wrap_notice(format!("Shown without word wrap: {error}"));
+            self.wrap_notice(format!("{UNWRAPPED}{error}"));
         }
+    }
+    /// Nothing lays out pages any more, for no document.
+    fn wrap_ended(&self) -> bool {
+        self.wrap.exception.drain.is_some()
+            || self.wrap.workspace.as_ref().is_some_and(WorkspaceWrap::failed)
+            || self.wrap.shared.as_ref().is_some_and(|host| host.availability() == WrapHostAvailability::Failed)
     }
     fn wrap_unwrapped(&self) -> bool {
         self.wrap.unwrapped == Some(self.view.active_id().0)
@@ -440,6 +449,9 @@ impl App {
             self.wrap.unwrapped = None;
             let damage = self.view.set_body_policy(kwil_view_model::ViewBodyPolicy::Prepared);
             self.wrap_queue_damage(damage);
+            if self.view.notice().starts_with(UNWRAPPED) {
+                self.wrap_notice(String::new());
+            }
         }
     }
 
@@ -1287,6 +1299,7 @@ impl App {
 /// Atom colour uses absolute source overlap. Opaque/invalid atoms never index
 /// syntax using their marker text, whose bytes have no source equivalence.
 /// Shown while a very long line is still being wrapped.
+const UNWRAPPED: &str = "Shown without word wrap: ";
 const WRAPPING: &str = "Wrapping long lines…";
 /// Wrapping less than this finishes too fast to be worth a message.
 const SLOW_WRAP_BYTES: u64 = 4 << 20;

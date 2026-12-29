@@ -1035,7 +1035,11 @@ mod tests {
     #[test]
     fn colours_after_a_letter_change_the_row_it_was_typed_in() {
         // A page in one syntax window, and one that needs several.
-        for (lines, columns, repeat) in [(40, 90, 1), (110, 900, 30)] {
+        // The letter shifts the colours behind it. The space at the end of its
+        // line shifts none, and still the row was painted without them.
+        for ((lines, columns, repeat), typed) in
+            [(40, 90, 1), (110, 900, 30)].into_iter().flat_map(|page| ["x", " "].map(|typed| (page, typed)))
+        {
             let part = |n: usize| format!("value_{n} + call_{n}(\"text {n}\", {n}) + ").repeat(repeat);
             let body: String = (0..lines).map(|n| format!("    let v = {}0;\n", part(n))).collect();
             let code = format!("fn main() {{\n{body}}}\n");
@@ -1049,16 +1053,18 @@ mod tests {
             host.painted_prepared(&view, &page, current, &(0..page.rows().len()).collect::<Vec<_>>());
             assert!(drain_prepared(&mut host, &view, &events, current, &page).len() >= lines + 2);
             assert!(host.prepared_complete(&view, &page, current));
-            let at = code.find("value_7").unwrap() as u64;
+            let word = code.find("value_7").unwrap();
+            let end = word + code[word..].find('\n').unwrap();
+            let at = if typed == "x" { word } else { end } as u64;
             view.editor_mut().unwrap().set_cursors(vec![crate::Cursor::caret(at)], 0).unwrap();
-            view.execute("edit.insert", &CommandArgs { text: Some("x".into()), ..Default::default() }, 1).unwrap();
+            view.execute("edit.insert", &CommandArgs { text: Some(typed.into()), ..Default::default() }, 1).unwrap();
             current.key.source.revision = view.editor().unwrap().document().revision();
             let page = prepared_page(&view, current, TopAnchor::default());
             let row = page.source_to_screen(at, Default::default()).unwrap().row;
             // The row is on screen before the highlighter has even seen the page.
             host.painted_prepared(&view, &page, current, &[row]);
             host.update_prepared(&view, &page, current);
-            assert_eq!(drain_prepared(&mut host, &view, &events, current, &page), [row]);
+            assert_eq!(drain_prepared(&mut host, &view, &events, current, &page), [row], "after {typed:?}");
             host.shutdown().unwrap();
         }
     }

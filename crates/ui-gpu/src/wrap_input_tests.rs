@@ -262,6 +262,7 @@ fn text_whose_page_cannot_be_built_is_shown_and_edited_without_word_wrap() {
     window.letter("w");
     until(&mut window.app, &window.wakes, |app| app.wrap_page().is_some());
     assert!(window.app.wrap_owns_text() && window.app.view.line(0).is_none());
+    assert_eq!(window.app.view.notice(), "", "it does not say so any more");
     assert!(window.painted().full);
     window.settle();
     assert_eq!(window.text(), edited.replacen("line y3", "line yw3", 1));
@@ -286,6 +287,36 @@ fn a_letter_after_which_no_page_fits_leaves_the_same_lines_on_screen() {
     assert!(window.text().contains("\nxline 30"));
     let row = (30 - first) as usize;
     assert_eq!(window.app.view.line(row), Some(&b"xline 30 with words that wrap"[..]));
+    stop_live(&mut window.app);
+}
+
+#[test]
+fn every_tab_shows_its_text_after_wrapping_has_failed_for_good() {
+    let mut window = Window::new("the first text", true, 8, 6);
+    let first = window.app.view.active_id();
+    window.app.wrap.exception.drain = Some(WrapHostDrainFailure {
+        error: WrapError::Closed,
+        update: Default::default(),
+        owner: None,
+        permit: None,
+        prepared: None,
+    });
+    for text in ["", "the second text"] {
+        if !text.is_empty() {
+            window.app.view.file_command("file.new").unwrap();
+            let args = CommandArgs { text: Some(text.into()), ..Default::default() };
+            window.app.view.execute("edit.insert", &args, 1).unwrap();
+        }
+        window.app.sync_file_ui();
+        window.app.apply(Damage::default());
+        assert!(!window.app.wrap_owns_text());
+        assert_eq!(window.app.view.line(0).map(<[u8]>::to_vec), Some(window.text().into_bytes()));
+        assert_eq!(window.app.view.notice(), "Shown without word wrap: something went wrong");
+    }
+    window.app.view.activate(first);
+    window.app.apply(Damage::default());
+    assert_eq!(window.app.view.line(0), Some(&b"the first text"[..]));
+    window.app.wrap.exception.drain = None;
     stop_live(&mut window.app);
 }
 

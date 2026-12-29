@@ -1734,7 +1734,26 @@ mod tests {
         h.press(KeyCode::Char('y'), KeyModifiers::NONE);
         h.until_stage("wrapped rows", |h| h.wrap.as_ref().unwrap().host().unwrap().page().is_some());
         assert!(h.wrap.as_ref().unwrap().owns_body(&h.view) && h.view.line(0).is_none());
+        assert_eq!(h.view.notice(), "", "it does not say so any more");
         assert!(screen(&h.render(60, 16)).contains("xyline 1"));
+        h.receipts();
+        h.finish();
+    }
+
+    #[test]
+    fn every_tab_shows_its_text_after_wrapping_has_failed_for_good() {
+        let mut h = Harness::new("the first text");
+        h.enable_wrap();
+        h.wrap.as_mut().unwrap().end();
+        assert!(screen(&h.render(60, 16)).contains("the first text"));
+        h.view.file_command("file.new").unwrap();
+        h.view.set_rows(12);
+        h.view.editor_mut().unwrap().settings.editor.word_wrap = true;
+        let args = CommandArgs { text: Some("the second text".into()), ..Default::default() };
+        h.view.execute("edit.insert", &args, 1).unwrap();
+        let shown = screen(&h.render(60, 16));
+        assert!(shown.contains("the second text"), "{shown}");
+        assert_eq!(h.view.notice(), "Shown without word wrap: something went wrong");
         h.receipts();
         h.finish();
     }

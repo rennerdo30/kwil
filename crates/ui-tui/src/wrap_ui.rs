@@ -38,6 +38,7 @@ use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 
 const GUTTER: u16 = 8;
+const UNWRAPPED: &str = "Shown without word wrap: ";
 const SELECTION: Color = Color::Rgb(0x30, 0x58, 0x80);
 const SEARCH: Color = Color::Rgb(0x65, 0x51, 0x20);
 const CURRENT_SEARCH: Color = Color::Rgb(0x8a, 0x63, 0x20);
@@ -630,6 +631,9 @@ impl Runtime {
         if matches!(error, WrapError::Busy | WrapError::Stale | WrapError::Cancelled) || page {
             return Self::feedback(view, error);
         }
+        self.show_unwrapped(view, error)
+    }
+    fn show_unwrapped(&mut self, view: &mut kwil_view_model::Workspace, error: &WrapError) -> bool {
         if self.unwrapped == Some(view.active_id().0) || view.editor().is_none() {
             return false;
         }
@@ -641,8 +645,17 @@ impl Runtime {
             host.unwrapped = true;
         }
         view.show_unwrapped(line);
-        view.set_notice(format!("Shown without word wrap: {error}"));
+        view.set_notice(format!("{UNWRAPPED}{error}"));
         true
+    }
+    /// Nothing lays out pages any more, for no document.
+    fn ended(&self) -> bool {
+        let failed = |host: &Host| host.shared.availability() == WrapHostAvailability::Failed;
+        self.closed || self.host.as_ref().is_some_and(failed)
+    }
+    #[cfg(test)]
+    pub fn end(&mut self) {
+        self.closed = true;
     }
     /// True once after a page was refused. The input that waited for it stood
     /// behind a click or a step on rows that do not come.
@@ -656,12 +669,16 @@ impl Runtime {
         };
         (host.unwrapped, self.unwrapped) = (false, None);
         view.set_body_policy(kwil_view_model::ViewBodyPolicy::Prepared);
+        if view.notice().starts_with(UNWRAPPED) {
+            view.set_notice(String::new());
+        }
         true
     }
     pub fn sync(&mut self, view: &mut kwil_view_model::Workspace, body: Rect, input_blocked: bool) -> bool {
         if view.wrap_input_blocked() {
             return false;
         }
+        let mut shown = false;
         if !view.hex_active() {
             let prepared =
                 view.editor().map_or(view.body_policy() == kwil_view_model::ViewBodyPolicy::Prepared, |editor| {
@@ -669,6 +686,9 @@ impl Runtime {
                 });
             if !prepared {
                 self.unwrapped = None;
+            } else if self.ended() {
+                // Not even a page that is there: it would never change again.
+                shown = self.show_unwrapped(view, &WrapError::WorkerPanicked);
             }
             let unwrapped = self.unwrapped == Some(view.active_id().0);
             if let Some(host) = &mut self.host {
@@ -681,7 +701,7 @@ impl Runtime {
             });
         }
         if self.closed {
-            return false;
+            return shown;
         }
         let (Some(host), Some(source)) = (&mut self.host, &mut self.source) else { return false };
         let text = Geometry::new(body).text;
