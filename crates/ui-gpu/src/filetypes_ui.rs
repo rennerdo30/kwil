@@ -939,10 +939,7 @@ impl App {
         self.palette_redraw();
     }
 
-    pub(super) fn settings_hosted_key(&mut self, event: &KeyEvent) {
-        if event.state != ElementState::Pressed {
-            return;
-        }
+    pub(super) fn settings_hosted_key(&mut self, event: &HostKey<'_>) {
         let is_paste = (self.mods.control_key() || self.mods.super_key())
             && matches!(&event.logical_key, Key::Character(c) if c.eq_ignore_ascii_case("v"));
         if is_paste {
@@ -953,7 +950,7 @@ impl App {
                 page.paste(&text);
             }
         } else if let Some(page) = &mut self.file_types {
-            page.key(&event.logical_key, event.text.as_deref(), self.mods);
+            page.key(&event.logical_key, event.text, self.mods);
         }
         self.settings_epoch = self.settings_epoch.wrapping_add(1);
         self.palette_redraw();

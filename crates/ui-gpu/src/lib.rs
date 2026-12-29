@@ -2275,11 +2275,8 @@ impl App {
         if ev.state != ElementState::Pressed {
             return;
         }
-        if self.binary_key(&HostKey {
-            logical_key: ev.logical_key.clone(),
-            text: ev.text.as_deref(),
-            repeat: ev.repeat,
-        }) {
+        let ev = &HostKey { logical_key: ev.logical_key.clone(), text: ev.text.as_deref(), repeat: ev.repeat };
+        if self.binary_key(ev) {
             return;
         }
         if matches!(ev.logical_key, Key::Named(NamedKey::Escape)) {
@@ -2293,10 +2290,7 @@ impl App {
         if self.save_path.is_none() && self.settings_key(ev) {
             return;
         }
-        self.key_after_settings(
-            Some(el),
-            &HostKey { logical_key: ev.logical_key.clone(), text: ev.text.as_deref(), repeat: ev.repeat },
-        );
+        self.key_after_settings(Some(el), ev);
     }
 
     fn key_after_settings(&mut self, el: Option<&ActiveEventLoop>, ev: &HostKey<'_>) {

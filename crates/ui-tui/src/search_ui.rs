@@ -1765,11 +1765,11 @@ mod tests {
         for letter in ['x', 'y'] {
             let msg = key(KeyCode::Char(letter));
             assert!(parked.takes(&msg, h.wrap.as_ref(), false), "{letter} would land on the old caret");
-            parked.park(msg, &h.view);
+            parked.park(msg, &h.view, true);
         }
         let escape = key(KeyCode::Esc);
         assert!(parked.takes(&escape, h.wrap.as_ref(), false), "Escape comes after the letters");
-        parked.park(escape, &h.view);
+        parked.park(escape, &h.view, true);
         assert!(!parked.takes(&key(KeyCode::Esc), h.wrap.as_ref(), false), "pressed again it ends the wait");
         assert!(parked.next(&mut h.view, h.wrap.as_mut()).is_none());
         h.until_stage("the row below the screen", |h| {
@@ -1783,19 +1783,31 @@ mod tests {
         assert!(parked.next(&mut h.view, h.wrap.as_mut()).is_none());
         // With nothing before it, Escape stops the step, unless it leaves a mode of Vim.
         h.press(KeyCode::PageDown, KeyModifiers::NONE);
+        let release = |code| {
+            let released = KeyEvent::new_with_kind(code, KeyModifiers::NONE, crossterm::event::KeyEventKind::Release);
+            Msg::Input(crossterm::event::Event::Key(released))
+        };
+        assert!(!parked.takes(&release(KeyCode::PageDown), h.wrap.as_ref(), false), "a release does nothing");
         assert_eq!(h.wrap.as_ref().unwrap().gate(), kwil_view_model::wrap_session::MutationGate::RefusedPending);
         assert!(!parked.takes(&key(KeyCode::Esc), h.wrap.as_ref(), false));
         assert!(parked.takes(&key(KeyCode::Esc), h.wrap.as_ref(), true));
         // Another tab in front: the letters stay with their own text.
         let first = h.view.active_id();
-        for code in [KeyCode::Char('q'), KeyCode::Down, KeyCode::Char('r')] {
-            parked.park(key(code), &h.view);
+        let (q, r) = (KeyCode::Char('q'), KeyCode::Char('r'));
+        for code in [q, r, KeyCode::Left, KeyCode::Backspace, KeyCode::Down, KeyCode::Backspace] {
+            assert!(parked.takes(&key(code), h.wrap.as_ref(), false));
+            parked.park(key(code), &h.view, true);
+            assert!(!parked.takes(&release(code), h.wrap.as_ref(), false));
         }
         h.view.file_command("file.new").unwrap();
         assert!(parked.next(&mut h.view, h.wrap.as_mut()).is_none() && parked.input.is_empty());
         assert_eq!(h.view.editor().unwrap().document().buffer().len(), 0);
         assert!(h.view.activate(first));
-        assert!(String::from_utf8(h.bytes()).unwrap().contains("qr"));
+        let text = String::from_utf8(h.bytes()).unwrap();
+        assert!(
+            text.contains('r') && !text.contains('q') && text.len() == 161,
+            "Left and Backspace took the q: {text}"
+        );
         h.sync_wrap();
         h.receipts();
         h.finish();
