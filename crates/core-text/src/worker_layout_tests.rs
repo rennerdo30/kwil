@@ -205,3 +205,50 @@ fn detached_and_decoded_opaque_provenance_resume_without_style_fabrication() {
     drop(buffer);
     assert!(backing.try_retire().is_ok());
 }
+
+#[test]
+fn decoded_text_provenance_covers_the_run_up_to_the_next_opaque_byte() {
+    // One lookup per character replayed the decoder from its checkpoint each
+    // time: 200 ms for a page of a 5 KB file.
+    const READ: usize = 4096;
+    let text = "ordinary text, Gr\u{fc}\u{df}e, \u{65e5}\u{672c}\u{8a9e}\r\n".repeat(900);
+    let mut raw = text.clone().into_bytes();
+    raw.extend_from_slice(b"\xff\xfeend");
+    let directory = Directory::new();
+    let backing = crate::decoded_backing::DecodedBacking::prepare_from_reader(
+        &mut &raw[..],
+        raw.len() as u64,
+        crate::decoded_backing::Interpretation::new(crate::encoding::Encoding::UTF8, 0).unwrap(),
+        &directory.0,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let buffer = Buffer::from_decoded(backing.snapshot()).unwrap();
+    let snapshot = buffer.snapshot();
+    let (mut read, mut original) = (vec![0; READ], vec![0; READ]);
+    let mut query = LayoutReadQuery::new(7, READ);
+    let chunk = one(|work, cancel| query.poll(&snapshot, &mut read, &mut original, work, cancel)).unwrap();
+    assert_eq!(chunk.logical_len, READ, "one read is a whole window, not one character");
+    assert_eq!(read, &text.as_bytes()[7..7 + READ]);
+    drop(query);
+    let (mut at, mut lookups) = (0, 0);
+    while at < text.len() as u64 {
+        let mut query = LayoutProvenanceQuery::new(at);
+        // `one` pauses after every single operation.
+        let span = one(|work, cancel| query.poll(&snapshot, work, cancel));
+        assert!(!span.opaque && span.source.start == at && span.source.end > at);
+        assert!(span.source.end - at < TEXT_RUN + 8, "bounded");
+        assert!(text.is_char_boundary(span.source.end as usize));
+        (at, lookups) = (span.source.end, lookups + 1);
+    }
+    assert_eq!(at, text.len() as u64, "a run ends where opaque bytes begin");
+    assert_eq!(lookups, text.len() as u64 / TEXT_RUN + 1);
+    for at in [at, at + 1] {
+        let mut query = LayoutProvenanceQuery::new(at);
+        let span = one(|work, cancel| query.poll(&snapshot, work, cancel));
+        assert_eq!(span, LayoutProvenance { source: at..at + 1, opaque: true });
+    }
+    drop(snapshot);
+    drop(buffer);
+    assert!(backing.try_retire().is_ok());
+}

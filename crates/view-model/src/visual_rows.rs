@@ -241,7 +241,13 @@ impl<T> AccountedVec<T> {
         }
         let wanted = length.max(self.data.capacity().saturating_mul(2).max(4)).min(cap).min(self.max_count);
         let mut aggregate_charge = self.aggregate.as_ref().map(|budget| budget.reserve(admitted_bytes)).transpose()?;
-        let mut replacement_charge = self.charge.budget.reserve(admitted_bytes)?;
+        // The whole allowance first, for an allocator that rounds up. The rest of
+        // the budget may be lent out for a moment (saving, recovery); then the
+        // size that is really needed is enough.
+        let (admitted_bytes, mut replacement_charge) = match self.charge.budget.reserve(admitted_bytes) {
+            Ok(charge) => (admitted_bytes, charge),
+            Err(_) => (wanted * size, self.charge.budget.reserve(wanted * size)?),
+        };
         let mut replacement = Vec::new();
         #[cfg(test)]
         {
@@ -1353,18 +1359,22 @@ impl LayoutEngine {
             row = self.next_row(&mut reader, last)?.ok_or(WrapError::Invalid("missing next visual row"))?;
         }
         let mut syntax_bytes = 0usize;
+        let mut joined = false;
         for atom in &page.atoms.data {
             if atom.kind == AtomKind::Opaque {
+                joined = false;
                 continue;
             }
-            let bytes = usize::try_from(atom.source.end - atom.source.start)
-                .map_err(|_| WrapError::Admission("syntax span overflow"))?;
+            let from = page.syntax.last().filter(|_| joined).map_or(atom.source.start, |last| last.end);
+            joined = true;
+            let bytes =
+                usize::try_from(atom.source.end - from).map_err(|_| WrapError::Admission("syntax span overflow"))?;
             let Some(next_bytes) = syntax_bytes.checked_add(bytes) else { break };
             if next_bytes > MAX_SYNTAX_BYTES {
                 break;
             }
             if let Some(last) = page.syntax.data.last_mut()
-                && last.end == atom.source.start
+                && last.end == from
                 && atom.source.end - last.start <= SOURCE_WINDOW as u64
             {
                 last.end = atom.source.end;

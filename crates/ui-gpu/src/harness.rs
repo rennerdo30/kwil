@@ -13,6 +13,8 @@ mod filetypes;
 mod recovery;
 #[path = "harness_title.rs"]
 mod title;
+#[path = "harness_wrap.rs"]
+mod wrap;
 
 pub(super) fn hold_preview_completion(
     metrics: &mut Metrics,
@@ -45,6 +47,7 @@ pub(crate) enum Step {
     FormatSaved,
     TabContextProbe,
     Title(title::Title),
+    Wrap(wrap::Wrap),
     FileCommand(&'static str),
     FilePromptChoice(&'static str),
     CompareOpen,
@@ -217,6 +220,9 @@ pub(crate) struct Metrics {
     hold_text_completion: bool,
     held_text_completion: Option<kwil_view_model::document_worker::result_transport::DocumentDeliveryId>,
     recovery_phase: u8,
+    /// When each present happened, whether it was full, and its pixels.
+    times: Vec<(std::time::Instant, bool, u64)>,
+    wrap: wrap::Probe,
 }
 impl Metrics {
     pub fn present(&mut self, full: bool, damage: u64, copy: u64, content_ready: bool) {
@@ -229,6 +235,7 @@ impl Metrics {
         c.full += u64::from(full);
         c.damage += damage;
         c.copy += copy;
+        self.times.push((std::time::Instant::now(), full, damage));
     }
     fn report(&self) -> String {
         let mut report = String::new();
@@ -876,6 +883,7 @@ pub(crate) fn start(proxy: super::HostProxy) {
             (100, Step::End),
         ];
         let title_steps = title::steps();
+        let wrap_steps = wrap::steps();
         let steps = if std::env::var_os("KWIL_RENDERER_PROBE").is_some() {
             renderer.as_slice()
         } else if std::env::var_os("KWIL_SETTINGS_CATEGORIES_CAPTURE").is_some() {
@@ -900,6 +908,8 @@ pub(crate) fn start(proxy: super::HostProxy) {
             tab_menu.as_slice()
         } else if std::env::var_os("KWIL_TITLE_PROBE").is_some() {
             title_steps.as_slice()
+        } else if std::env::var_os("KWIL_WRAP_PROBE").is_some() {
+            wrap_steps.as_slice()
         } else if std::env::var_os("KWIL_MENUS_PROBE").is_some() {
             menus.as_slice()
         } else if std::env::var_os("KWIL_POLISH_PROBE").is_some() {
@@ -2033,6 +2043,7 @@ fn step_inner(app: &mut App, el: &ActiveEventLoop, step: Step) {
             let _ = app.gfx.as_ref().unwrap().window.request_inner_size(winit::dpi::LogicalSize::new(640.0, 650.0));
         }
         Step::Title(action) => title::step(app, el, dir.as_deref(), action),
+        Step::Wrap(action) => wrap::step(app, el, dir.as_deref(), action),
         Step::TabContextProbe => {
             let frame = app.tab_frame();
             let slot = frame.geometry.slots.first().expect("a tab").clone();

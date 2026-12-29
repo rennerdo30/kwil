@@ -1170,6 +1170,8 @@ struct VisualTaskState<S: CooperativeSource> {
     remaining: u64,
     syntax_index: usize,
     syntax_bytes: usize,
+    /// Text without a scalar mapping was left out since the last window.
+    syntax_gap: bool,
     credit: WorkCredit,
 }
 impl LayoutEngine {
@@ -1247,6 +1249,7 @@ impl LayoutEngine {
             remaining: 0,
             syntax_index: 0,
             syntax_bytes: 0,
+            syntax_gap: false,
             credit: WorkCredit::default(),
         });
         ControlFlow::Continue(VisualTask { owner, _header: header })
@@ -1619,9 +1622,18 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                         let atom = &page.atoms[self.syntax_index];
                         self.syntax_index += 1;
                         if atom.kind == AtomKind::Opaque {
+                            self.syntax_gap = true;
                             continue;
                         }
-                        let bytes = match usize::try_from(atom.source.end - atom.source.start) {
+                        // Rows follow each other without a hole, so only line
+                        // breaks can lie between two atoms here. One window for
+                        // all of them is one request instead of one per line.
+                        let joined = !std::mem::take(&mut self.syntax_gap);
+                        let from = match page.syntax.last() {
+                            Some(last) if joined => last.end,
+                            _ => atom.source.start,
+                        };
+                        let bytes = match usize::try_from(atom.source.end - from) {
                             Ok(bytes) => bytes,
                             Err(_) => return TaskPoll::Failed(WrapError::Admission("syntax span overflow").into()),
                         };
@@ -1630,7 +1642,7 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                             break;
                         }
                         if let Some(last) = page.syntax.data.last_mut()
-                            && last.end == atom.source.start
+                            && last.end == from
                             && atom.source.end - last.start <= SOURCE_WINDOW as u64
                         {
                             last.end = atom.source.end;
