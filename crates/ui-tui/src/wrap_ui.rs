@@ -22,7 +22,7 @@ use kwil_view_model::{
     wrap_host::{
         WrapHost, WrapHostAvailability, WrapHostContext, WrapHostInputError, WrapHostSettlementTicket, WrapHostSync,
     },
-    wrap_session::{CancelReason, CancelledInputs, MutationGate},
+    wrap_session::{CancelReason, CancelledInputs, MutationGate, SLOW_PAGE},
 };
 #[cfg(test)]
 use kwil_view_model::{
@@ -522,6 +522,8 @@ pub(super) struct Runtime {
     closed: bool,
     /// The page takes long or failed: draw without it.
     slow: bool,
+    /// Since when drawing waits for the next page.
+    held: Option<std::time::Instant>,
 }
 impl Runtime {
     pub fn new(host: Host) -> Self {
@@ -536,6 +538,7 @@ impl Runtime {
             progress: None,
             closed: false,
             slow: false,
+            held: None,
         }
     }
     pub fn attach(&mut self, view: &mut kwil_view_model::Workspace) -> WrapResult<()> {
@@ -547,8 +550,13 @@ impl Runtime {
     }
     /// The page after an edit is a moment away. Drawing waits for it, so the
     /// rows never lose their text or colours in between.
-    pub fn holds_frame(&self) -> bool {
-        !self.slow && self.host().is_some_and(|host| host.synchronized && host.shared.keeps_rows())
+    pub fn holds_frame(&mut self) -> bool {
+        let kept = self.host().is_some_and(|host| host.synchronized && host.shared.keeps_rows());
+        let holds = !self.slow && kept && self.held.is_none_or(|since| since.elapsed() < SLOW_PAGE);
+        if holds {
+            self.held.get_or_insert_with(std::time::Instant::now);
+        }
+        holds
     }
     /// This input needs a page or a cursor position that is not there yet.
     pub fn waits(&self, event: &Event) -> bool {
@@ -671,7 +679,10 @@ impl Runtime {
         let (Some(host), Some(source)) = (&mut self.host, &mut self.source) else { return false };
         match source.drain_host(host.shared_mut(), view.editor_mut()) {
             Ok(update) => {
-                self.slow = update.progress.is_some() || update.failure.is_some();
+                self.slow |= update.progress.is_some() || update.failure.is_some();
+                if update.publication.is_some() {
+                    (self.slow, self.held) = (false, None);
+                }
                 let mut changed = update.publication.is_some() || update.progress.is_some();
                 if update.publication.is_some() {
                     if let Some((scanned, target)) = self.progress.take()

@@ -18,7 +18,7 @@ use kwil_view_model::{
     wrap_host::{
         WrapHost, WrapHostAvailability, WrapHostContext, WrapHostDrainFailure, WrapHostInputError, WrapHostSync,
     },
-    wrap_session::{CancelReason, MutationGate},
+    wrap_session::{CancelReason, MutationGate, SLOW_PAGE},
 };
 #[cfg(test)]
 use kwil_view_model::{
@@ -51,6 +51,8 @@ pub(super) struct Host {
     waiting_for: (u64, u64),
     /// The page takes long or failed, so the frame no longer waits for it.
     slow: bool,
+    /// Since when frames wait for the next page.
+    held: Option<std::time::Instant>,
     /// The document, window size and font whose rows are in the body pixels.
     painted: Option<LayoutKey>,
     #[cfg(test)]
@@ -120,6 +122,7 @@ impl Host {
             waiting: VecDeque::new(),
             waiting_for: (0, 0),
             slow: false,
+            held: None,
             painted: None,
             #[cfg(test)]
             manual_injection: false,
@@ -751,8 +754,9 @@ impl App {
                 return;
             }
         };
-        self.wrap.slow = update.progress.is_some() || update.failure.is_some();
+        self.wrap.slow |= update.progress.is_some() || update.failure.is_some();
         if let Some(publication) = update.publication {
+            (self.wrap.slow, self.wrap.held) = (false, None);
             if let Some(host) = &mut self.highlighting {
                 host.scroll_prepared(&publication.damage);
             }
@@ -800,7 +804,15 @@ impl App {
     /// away. The frame waits for it, so a letter is one present, not a blank or
     /// half painted one first.
     pub(super) fn wrap_holds_frame(&self) -> bool {
-        !self.wrap.slow && self.wrap_keeps_rows()
+        !self.wrap.slow && self.wrap.held.is_none_or(|since| since.elapsed() < SLOW_PAGE) && self.wrap_keeps_rows()
+    }
+    /// The same for a frame that is due now.
+    pub(super) fn wrap_hold_frame(&mut self) -> bool {
+        let holds = self.wrap_holds_frame();
+        if holds {
+            self.wrap.held.get_or_insert_with(std::time::Instant::now);
+        }
+        holds
     }
     /// The rows stay as they are in the body pixels until the next page.
     pub(super) fn wrap_keeps_rows(&self) -> bool {

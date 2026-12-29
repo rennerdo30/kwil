@@ -1704,6 +1704,33 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_keys_wait_for_a_motion_and_come_back_in_their_order() {
+        let mut h = Harness::new(&"abcd".repeat(40));
+        h.enable_wrap();
+        h.reach_last_row(KeyCode::Down, KeyModifiers::NONE);
+        h.press(KeyCode::Down, KeyModifiers::NONE);
+        let key = |code| Msg::Input(crossterm::event::Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        let mut parked = crate::Parked::default();
+        for letter in ['x', 'y'] {
+            let msg = key(KeyCode::Char(letter));
+            assert!(parked.takes(&msg, h.wrap.as_ref()), "{letter} would land on the old caret");
+            parked.input.push_back(msg);
+        }
+        assert!(!parked.takes(&key(KeyCode::Esc), h.wrap.as_ref()), "Escape ends the wait");
+        assert!(parked.next(h.wrap.as_ref()).is_none());
+        h.until_stage("the row below the screen", |h| {
+            h.wrap.as_ref().unwrap().gate() == kwil_view_model::wrap_session::MutationGate::Allowed
+        });
+        for letter in ['x', 'y'] {
+            let msg = parked.next(h.wrap.as_ref()).expect("nothing is lost");
+            assert!(matches!(&msg, Msg::Input(crossterm::event::Event::Key(key)) if key.code == KeyCode::Char(letter)));
+            assert!(!parked.takes(&msg, h.wrap.as_ref()), "it does not wait twice");
+        }
+        assert!(parked.next(h.wrap.as_ref()).is_none());
+        h.finish();
+    }
+
+    #[test]
     fn wrapped_resolved_tombstone_custom_motion_and_palette_goto_share_the_busy_gate() {
         let mut h = Harness::new(&format!("{}\nsecond line", "abcdefghijklmnop".repeat(8)));
         h.enable_wrap();

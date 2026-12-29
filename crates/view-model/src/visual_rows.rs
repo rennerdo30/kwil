@@ -440,30 +440,6 @@ pub struct ScrollExtent {
     pub exact_visual_total: bool,
 }
 
-/// Allocation-free damage description for both hosts. `scroll` is visual-row
-/// displacement; overlays add their own bounded cursor/search/syntax damage.
-pub struct PageDelta<'a> {
-    pub full: bool,
-    pub scroll: i64,
-    previous: Option<&'a LayoutPage>,
-    current: &'a LayoutPage,
-}
-impl PageDelta<'_> {
-    pub fn changed_rows(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..usize::from(self.current.key.geometry.rows)).filter(move |&row| {
-            if self.full {
-                return true;
-            }
-            let Some(previous) = self.previous else { return true };
-            let before = row as i64 + self.scroll;
-            before < 0
-                || before >= previous.rows.len() as i64
-                || row >= self.current.rows.len()
-                || !self.current.same_row(row, previous, before as usize)
-        })
-    }
-}
-
 pub struct LayoutPage {
     pub key: LayoutKey,
     pub anchor: TopAnchor,
@@ -488,51 +464,6 @@ impl fmt::Debug for LayoutPage {
     }
 }
 impl LayoutPage {
-    pub fn delta_from<'a>(&'a self, previous: Option<&'a Self>) -> PageDelta<'a> {
-        let mut delta = PageDelta { full: true, scroll: 0, previous, current: self };
-        let Some(previous) = previous.filter(|previous| previous.key == self.key) else { return delta };
-        let candidate = self
-            .rows
-            .first()
-            .and_then(|first| {
-                previous.rows.iter().position(|row| {
-                    row.logical_line == first.logical_line && row.source_coverage == first.source_coverage
-                })
-            })
-            .map(|index| index as i64)
-            .or_else(|| {
-                previous
-                    .rows
-                    .first()
-                    .and_then(|first| {
-                        self.rows.iter().position(|row| {
-                            row.logical_line == first.logical_line && row.source_coverage == first.source_coverage
-                        })
-                    })
-                    .map(|index| -(index as i64))
-            });
-        let Some(scroll) = candidate else { return delta };
-        if scroll.unsigned_abs() >= u64::from(self.key.geometry.rows.max(1)) {
-            return delta;
-        }
-        let translation = (0..self.rows.len()).all(|row| {
-            let before = row as i64 + scroll;
-            before < 0 || before >= previous.rows.len() as i64 || self.same_row(row, previous, before as usize)
-        });
-        if translation {
-            delta.full = false;
-            delta.scroll = scroll;
-        }
-        delta
-    }
-    fn same_row(&self, row: usize, previous: &Self, before: usize) -> bool {
-        let (current, old) = (&self.rows[row], &previous.rows[before]);
-        current.logical_line == old.logical_line
-            && current.source_coverage == old.source_coverage
-            && current.continuation == old.continuation
-            && current.hard_line_end == old.hard_line_end
-            && self.atoms(row) == previous.atoms(before)
-    }
     pub fn rows(&self) -> &[VisualRow] {
         &self.rows
     }

@@ -23,6 +23,8 @@ use std::{
 };
 
 pub const RELATIVE_CAPACITY: usize = 128;
+/// A page that takes longer reports its progress, and frames stop waiting for it.
+pub const SLOW_PAGE: Duration = Duration::from_millis(250);
 const RETIREMENT_SLOTS: usize = 2;
 const WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
 /// A page is one read of the file: whether the file is still the same is
@@ -350,7 +352,7 @@ impl LayoutControl for WorkerControl<'_> {
                 }
     }
     fn progress(&self, scanned: u64, target: u64) {
-        if self.cancelled() || self.last_progress.get().elapsed() < Duration::from_millis(250) {
+        if self.cancelled() || self.last_progress.get().elapsed() < SLOW_PAGE {
             return;
         }
         self.last_progress.set(Instant::now());

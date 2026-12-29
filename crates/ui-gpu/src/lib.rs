@@ -2967,7 +2967,7 @@ impl App {
         }
         self.wrap_sync_live();
         self.wrap_lend_source();
-        if self.wrap_holds_frame() {
+        if self.wrap_hold_frame() {
             // The frame that brings the page is drawn when it arrives.
             if self.wrap_frame_painted() {
                 self.wrap_ready();
