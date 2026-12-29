@@ -210,14 +210,17 @@ fn store(path: &Path, p: Placement) -> io::Result<()> {
 /// Save the window state, and the panel sizes if they changed. One file that
 /// cannot be written does not keep the other from being saved.
 fn save(path: &Path, value: Placement, panels: Panels, stored: &mut Panels) -> Result<(), String> {
-    let window = store(path, value).map_err(|e| format!("Window placement could not be saved: {e}"));
-    if panels != *stored {
-        replace(&path.with_file_name(PANELS_FILE), &panels.encode())
-            .map(|()| *stored = panels)
-            .map_err(|e| format!("Panel sizes could not be saved: {e}"))
-            .and(window)
+    let window = store(path, value);
+    let sizes = if panels == *stored {
+        Ok(())
     } else {
-        window
+        replace(&path.with_file_name(PANELS_FILE), &panels.encode()).map(|()| *stored = panels)
+    };
+    match (window, sizes) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) => Err(format!("Window placement could not be saved: {e}")),
+        (Ok(()), Err(e)) => Err(format!("Panel sizes could not be saved: {e}")),
+        (Err(e), Err(_)) => Err(format!("Window placement and panel sizes could not be saved: {e}")),
     }
 }
 fn replace(path: &Path, text: &str) -> io::Result<()> {
@@ -489,6 +492,13 @@ mod tests {
         let moved = Placement { x: 50, ..p };
         save(&state, moved, sizes, &mut stored).unwrap();
         assert_eq!((load(&state).unwrap(), Panels::load(&state), stored), (Some(moved), sizes, sizes));
+        // If neither can be written, both are named.
+        for name in [PANELS_FILE, "window-state-v1"] {
+            std::fs::remove_file(root.join(name)).unwrap();
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        let error = save(&state, p, Panels::default(), &mut stored).unwrap_err();
+        assert!(error.starts_with("Window placement and panel sizes could not be saved: "), "{error}");
         std::fs::remove_dir_all(&root).unwrap();
     }
     #[test]

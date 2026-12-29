@@ -170,7 +170,9 @@ mod tests {
             app.folder_track();
             assert_eq!(app.folder.hover, None, "{surface:?} hides the hover");
             assert!(!app.folder_mouse() && app.folder.drag.is_none(), "{surface:?} keeps the click");
+            assert!(!app.accessibility_admits_folder_row(), "{surface:?} is also in the way of a screen reader");
             close(&mut app);
+            assert!(app.accessibility_admits_folder_row());
             assert_eq!(app.surface_at(app.pointer), Layer::Folder);
             app.folder_track();
             assert!(app.folder.hover.is_some());

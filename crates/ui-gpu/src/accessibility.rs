@@ -1310,11 +1310,15 @@ impl App {
         self.desktop_window.is_none()
             && (self.view.file_prompt().is_none() || matches!(target, Target::Prompt(_) | Target::Query))
             && (!self.palette_open() && self.goto.is_none() || matches!(target, Target::Palette(_) | Target::Query))
-            && !(matches!(target, Target::Search(_)) && self.search_covered())
+            && !(matches!(target, Target::Search(_) | Target::FolderRow(_)) && self.search_covered())
     }
     #[cfg(test)]
     pub(super) fn accessibility_admits_search(&self, target: search_view::Target) -> bool {
         self.accessibility_admits(&Target::Search(target))
+    }
+    #[cfg(test)]
+    pub(super) fn accessibility_admits_folder_row(&self) -> bool {
+        self.accessibility_admits(&Target::FolderRow(0))
     }
     pub(super) fn accessibility_event(&mut self, el: &ActiveEventLoop, event: accesskit_winit::Event) {
         let dialog = self.desktop_window.as_ref().is_some_and(|d| d.gfx.window.id() == event.window_id);
