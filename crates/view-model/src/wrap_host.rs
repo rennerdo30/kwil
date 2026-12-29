@@ -600,6 +600,10 @@ impl WrapHost {
             desired_cell: None,
         };
         let targets = CursorSet::new(self.budget(), &[target], 0)?;
+        if self.desired.is_some_and(|desired| desired.reveal.is_some()) {
+            // It was on its way to show the cursor that this replaces.
+            self.desired = None;
+        }
         if self.session.relative.moves() != 0 {
             // They started from the cursor that this replaces.
             self.active = None;
@@ -663,6 +667,10 @@ impl WrapHost {
         }
         self.session.relative.mutation_gate()
     }
+    /// The page of this text could not be laid out, and none is on its way.
+    pub fn page_failed(&self) -> bool {
+        self.terminal || self.page().is_none() && self.desired.is_none_or(|desired| desired.failed)
+    }
     /// A motion or scroll step will move the page on screen.
     pub fn page_moving(&self) -> bool {
         !self.session.relative.is_empty()
@@ -676,7 +684,7 @@ impl WrapHost {
     /// shown without word wrap. Steps that wait for the page are dropped. The
     /// next edit or another window size asks for a page again.
     pub fn page_refused(&mut self) -> bool {
-        let refused = self.terminal || self.page().is_none() && self.desired.is_some_and(|desired| desired.failed);
+        let refused = self.page_failed();
         if refused {
             self.active = None;
             self.session.cancel_relative(CancelReason::BodyChanged);

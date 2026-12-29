@@ -8,9 +8,9 @@
 //! carry no owner; the frontend's one bounded receiver restores settlement.
 
 use super::theme_ui;
-use crossterm::event::{Event, KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use crossterm::event::{Event, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 #[cfg(test)]
-use crossterm::event::{KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use kwil_view_model::workspace_wrap::{WorkspaceWrap, WorkspaceWrapSettlementState, WorkspaceWrapSettlementTicket};
 use kwil_view_model::{
     Editor,
@@ -576,7 +576,7 @@ impl Runtime {
         };
         let moving = self.gate() == MutationGate::RefusedPending;
         match event {
-            Event::Key(key) => moving && key.code != KeyCode::Esc,
+            Event::Key(_) => moving,
             Event::Paste(_) => moving,
             Event::Mouse(mouse) => {
                 let text = matches!(mouse.kind, MouseEventKind::Down(_) | MouseEventKind::Drag(_));
@@ -772,6 +772,11 @@ impl Runtime {
         self.host
             .as_mut()
             .map_or(Input::Refused(WrapHostInputError::Wrap(WrapError::Closed)), |host| host.command(id, count, extend))
+    }
+    pub fn drop_failed(&mut self) {
+        if !self.closed && self.gate() == MutationGate::RefusedFailed {
+            self.cancel();
+        }
     }
     pub fn cancel(&mut self) {
         if let Some(host) = &mut self.host {

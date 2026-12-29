@@ -1086,7 +1086,7 @@ fn step_inner(app: &mut App, el: &ActiveEventLoop, step: Step) {
             println!("kwil-session tabs=2 active_preserved=true");
         }
         Step::SessionExit => {
-            app.request_close(el, false);
+            app.request_close(Some(el), false);
             if std::env::var("KWIL_SESSION_PROBE").as_deref() == Ok("transient") {
                 assert!(!app.view.wants_exit());
                 assert!(app.view.close_pending());
@@ -1101,8 +1101,8 @@ fn step_inner(app: &mut App, el: &ActiveEventLoop, step: Step) {
                     )
                     .unwrap();
                 }
-                app.request_close(el, false);
-                app.request_close(el, true);
+                app.request_close(Some(el), false);
+                app.request_close(Some(el), true);
             }
         }
         Step::CompareOpen => {
@@ -1469,7 +1469,7 @@ fn step_inner(app: &mut App, el: &ActiveEventLoop, step: Step) {
             app.close_search();
             let button = app.menu.toolbar.iter().find(|t| t.command == "search.find").unwrap().rect;
             app.pointer = (button.x + button.w / 2, button.y + button.h / 2);
-            app.menu_mouse(el);
+            app.menu_mouse(Some(el));
             assert!(app.search_panel.is_open(), "SVG Find button dispatches the real command");
             assert!(app.render());
             if let Some(dir) = std::env::var_os("KWIL_CAPTURE_DIR").map(PathBuf::from) {

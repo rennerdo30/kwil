@@ -110,6 +110,8 @@ TAB_FILES = [
 SETTINGS_DEFAULT ="[files]\nrestore_session = false\n"
 SETTINGS_NO_WRAP = SETTINGS_DEFAULT + "[editor]\nword_wrap = false\n"
 SETTINGS_WRAP = SETTINGS_DEFAULT + "[editor]\nword_wrap = true\n"
+# On a monitor scaled to 150%: as many characters as the usual size has at 100%.
+SETTINGS_WRAP_SMALL = SETTINGS_WRAP + "[font]\nsize = 9.3\n"
 SETTINGS_LIGHT = SETTINGS_DEFAULT + '[theme]\nname = "light"\n'
 
 
@@ -248,8 +250,8 @@ PROBES = {
     "settings-categories": ({"KWIL_SETTINGS_CATEGORIES_CAPTURE": "1"}, sample_code, SETTINGS_DEFAULT, "every settings category"),
     "wrap-input": ({"KWIL_WRAP_PROBE": "1"}, sample_wrap, SETTINGS_WRAP, "clicks, drags, keys and typing with word wrap: times and repaints in wrap-input.txt"),
     "wrap-window": ({"KWIL_WRAP_PROBE": "1", "KWIL_WRAP_WINDOW": "2560x1440"}, sample_wrap_full, SETTINGS_WRAP, "the same in a full 2560 x 1440 window"),
-    "wrap-window-largest": ({"KWIL_WRAP_PROBE": "1", "KWIL_WRAP_WINDOW": "5120x2880-8"}, sample_wrap_full, SETTINGS_WRAP, "the same in a full 5120 x 2880 window at the smallest zoom"),
-    "wrap-window-wide": ({"KWIL_WRAP_PROBE": "1", "KWIL_WRAP_WINDOW": "5120x2880-8"}, sample_wrap_wide, SETTINGS_WRAP, "the same with wide characters"),
+    "wrap-window-largest": ({"KWIL_WRAP_PROBE": "1", "KWIL_WRAP_WINDOW": "5120x2880-8"}, sample_wrap_full, SETTINGS_WRAP_SMALL, "the same in a full 5120 x 2880 window at the smallest zoom"),
+    "wrap-window-wide": ({"KWIL_WRAP_PROBE": "1", "KWIL_WRAP_WINDOW": "5120x2880-8"}, sample_wrap_wide, SETTINGS_WRAP_SMALL, "the same with wide characters"),
     "wrap-input-large": ({"KWIL_WRAP_PROBE": "1"}, sample_wrap_large, SETTINGS_WRAP, "the same in a 20 MB file"),
     "renderer": ({"KWIL_RENDERER_PROBE": "1"}, sample_renderer, SETTINGS_NO_WRAP, "typing, scroll, repaint (frame counts)"),
 }
