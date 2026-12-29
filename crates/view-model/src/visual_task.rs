@@ -210,6 +210,12 @@ pub(crate) fn same_budget(left: &AllocationBudget, right: &AllocationBudget) -> 
     std::sync::Arc::ptr_eq(&left.0, &right.0)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes that were looked at in advance on this thread, for tests of the work a row takes.
+    pub(crate) static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Retains BOTH windows through a pause. Staging isolates source OS failures;
 /// cache publication occurs only after its admitted copy has completed.
 pub struct ReaderContinuation<S: CooperativeSource> {
@@ -260,6 +266,8 @@ impl<S: CooperativeSource> ReaderContinuation<S> {
             return "";
         };
         let bytes = self.ready_bytes(at, end.min(span.source.end));
+        #[cfg(test)]
+        LOOKED_AT.set(LOOKED_AT.get() + bytes.len());
         let valid = std::str::from_utf8(bytes).map_or_else(|error| error.valid_up_to(), str::len);
         std::str::from_utf8(&bytes[..valid]).expect("checked text")
     }
@@ -551,29 +559,21 @@ impl GraphemeContinuation {
             credit: WorkCredit::default(),
         })
     }
-    /// Plain characters from here on that fit into this many cells. Each is a
-    /// cluster of its own, because the one behind it is plain too or the text
-    /// ends there.
-    fn plain_text<'a, S: CooperativeSource>(&self, reader: &'a ReaderContinuation<S>, columns: usize) -> &'a str {
-        if !matches!(self.phase, ClusterPhase::Start) || columns == 0 {
-            return "";
+    /// Text from here on that is already read, about as much as this many cells
+    /// need, and whether the line ends with it.
+    fn ready_text<'a, S: CooperativeSource>(
+        &self,
+        reader: &'a ReaderContinuation<S>,
+        columns: usize,
+    ) -> (&'a str, bool) {
+        if !matches!(self.phase, ClusterPhase::Start) {
+            return ("", false);
         }
-        // Four bytes at most for each cell, and one character more to look at.
-        let near = self.end.min(self.next.saturating_add(4 * (columns as u64 + 1)));
+        // A cell has one character of up to four bytes, or a few with marks. If
+        // that is not enough for the row, the next part follows.
+        let near = self.end.min(self.next.saturating_add(4 * columns as u64 + DISPLAY_BYTES as u64 / 4));
         let text = reader.ready_text(self.next, near);
-        let ends = self.next + text.len() as u64 == self.end;
-        let (mut taken, mut cells) = (0, 0);
-        let mut characters = text.char_indices().peekable();
-        while let Some((at, character)) = characters.next() {
-            let Some(width) = plain_cells(character) else { break };
-            let followed = characters.peek().map_or(ends, |(_, next)| plain_cells(*next).is_some());
-            cells += usize::from(width);
-            if !followed || cells > columns {
-                break;
-            }
-            taken = at + character.len_utf8();
-        }
-        &text[..taken]
+        (text, self.next + text.len() as u64 == self.end)
     }
     /// The text up to here is done; a cluster starts here.
     fn skip_to(&mut self, at: u64) -> Result<(), WrapError> {
@@ -852,6 +852,7 @@ use crate::visual_rows::{
     VisualRow,
     atoms::{Mark, NewAtom, RowText, plain_cells},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 enum RowPhase {
@@ -923,20 +924,28 @@ impl RowContinuation {
                     self.phase = RowPhase::Cluster;
                 }
                 RowPhase::Cluster => {
-                    let stream = self.stream.as_mut().expect("row stream");
-                    let text = stream.plain_text(
-                        &context.reader,
-                        usize::from(geometry.columns) - self.column.min(usize::from(geometry.columns)),
-                    );
+                    let room = usize::from(geometry.columns).saturating_sub(self.column);
+                    let (text, ends) = self.stream.as_ref().expect("row stream").ready_text(&context.reader, room);
                     if !text.is_empty() {
                         ready!(self.credit.poll(ReadWork::new(text.len() as u64, text.len() as u64), work, cancel));
-                        if let Err(error) = self.take_plain(text) {
-                            return TaskPoll::Failed(error.into());
+                        let from = self.end;
+                        match self.take_ready(text, ends, geometry) {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                self.phase = RowPhase::Clip;
+                                continue;
+                            }
+                            Err(error) => return TaskPoll::Failed(error.into()),
                         }
-                        if let Err(error) = self.stream.as_mut().expect("row stream").skip_to(self.end) {
-                            return TaskPoll::Failed(error.into());
+                        if self.end != from {
+                            if let Err(error) = self.stream.as_mut().expect("row stream").skip_to(self.end) {
+                                return TaskPoll::Failed(error.into());
+                            }
+                            continue;
                         }
                     }
+                    // The end of this cluster is not here yet, or its bytes are no
+                    // text.
                     let cluster = ready!(self.stream.as_mut().expect("row stream").poll(
                         &mut context.reader,
                         &context.source,
@@ -987,27 +996,16 @@ impl RowContinuation {
                         Ok(atom) => atom,
                         Err(error) => return TaskPoll::Failed(error.into()),
                     };
-                    let next_column = usize::from(atom.cells.end);
-                    if next_column > usize::from(geometry.columns) && !self.atoms.is_empty() {
-                        if !atom.whitespace
-                            && let Some((mark, byte)) = self.whitespace_break
-                        {
-                            self.atoms.back_to(mark);
-                            self.end = byte;
+                    self.phase = match self.place(&atom, geometry) {
+                        Ok(full) => {
+                            if full {
+                                RowPhase::Clip
+                            } else {
+                                RowPhase::Cluster
+                            }
                         }
-                        self.phase = RowPhase::Clip;
-                        continue;
-                    }
-                    self.end = atom.source.end;
-                    self.column = next_column;
-                    if let Err(error) = self.atoms.push(&atom) {
-                        return TaskPoll::Failed(error.into());
-                    }
-                    if atom.whitespace {
-                        self.whitespace_break = Some((self.atoms.mark(), self.end));
-                    }
-                    self.phase =
-                        if self.column > usize::from(geometry.columns) { RowPhase::Clip } else { RowPhase::Cluster };
+                        Err(error) => return TaskPoll::Failed(error.into()),
+                    };
                 }
                 RowPhase::Clip => {
                     if self.end == self.cp.byte && self.cp.byte != self.line.expect("row line").content_end {
@@ -1031,6 +1029,56 @@ impl RowContinuation {
                 }
             }
         }
+    }
+    /// Puts an atom into the row. True if the row is full, with or without it.
+    fn place(&mut self, atom: &NewAtom, geometry: LayoutGeometry) -> Result<bool, WrapError> {
+        let columns = usize::from(geometry.columns);
+        let next_column = usize::from(atom.cells.end);
+        if next_column > columns && !self.atoms.is_empty() {
+            if !atom.whitespace
+                && let Some((mark, byte)) = self.whitespace_break
+            {
+                self.atoms.back_to(mark);
+                self.end = byte;
+            }
+            return Ok(true);
+        }
+        self.end = atom.source.end;
+        self.column = next_column;
+        self.atoms.push(atom)?;
+        if atom.whitespace {
+            self.whitespace_break = Some((self.atoms.mark(), self.end));
+        }
+        Ok(self.column > columns)
+    }
+    /// Takes the clusters of `text`, which starts with one, as many as fit into
+    /// the row. The character behind a cluster decides where it ends, so the last
+    /// one stays, unless the line `ends` with it. True if the row is full.
+    fn take_ready(&mut self, text: &str, ends: bool, geometry: LayoutGeometry) -> Result<bool, WrapError> {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let plain = plain_start(rest, ends, usize::from(geometry.columns).saturating_sub(self.column));
+            if !plain.is_empty() {
+                self.take_plain(plain)?;
+                rest = &rest[plain.len()..];
+                continue;
+            }
+            let first = rest.graphemes(true).next().expect("text");
+            if first.len() == rest.len() && !ends {
+                break;
+            }
+            let source = self.end..self.end + first.len() as u64;
+            let mut payload = [0; DISPLAY_BYTES];
+            let shown = if first.len() > DISPLAY_BYTES { "" } else { first };
+            payload[..shown.len()].copy_from_slice(shown.as_bytes());
+            let cluster = Cluster { source, valid: true, opaque: false };
+            let atom = atom_from_payload(&cluster, payload, shown.len(), self.column, geometry)?;
+            if self.place(&atom, geometry)? {
+                return Ok(true);
+            }
+            rest = &rest[first.len()..];
+        }
+        Ok(false)
     }
     /// Characters that need no cluster search, as many as fit into the row.
     fn take_plain(&mut self, text: &str) -> Result<(), WrapError> {
@@ -1068,6 +1116,24 @@ impl RowContinuation {
         };
         BuiltRow { row, text: self.atoms, columns }
     }
+}
+
+/// The plain characters at the start of `text` that fit into this many cells.
+/// Each is a cluster of its own, because the one behind it is plain too or the
+/// line `ends` there.
+fn plain_start(text: &str, ends: bool, columns: usize) -> &str {
+    let (mut taken, mut cells) = (0, 0);
+    let mut characters = text.char_indices().peekable();
+    while let Some((at, character)) = characters.next() {
+        let Some(width) = plain_cells(character) else { break };
+        let followed = characters.peek().map_or(ends, |(_, next)| plain_cells(*next).is_some());
+        cells += usize::from(width);
+        if !followed || cells > columns {
+            break;
+        }
+        taken = at + character.len_utf8();
+    }
+    &text[..taken]
 }
 
 fn atom_from_payload(

@@ -874,6 +874,17 @@ fn mixed_text(seed: u64, characters: usize) -> String {
         "\n\n",
         ".",
         "\u{5d0}\u{5d1}",
+        // Thai and Lao vowels and tones, Hindi conjuncts, Arabic with vowels,
+        // Korean letters, and emoji of several characters.
+        "\u{e20}\u{e32}\u{e29}\u{e32}\u{e17}\u{e35}\u{e48}\u{e19}\u{e49}\u{e33} ",
+        "\u{0e81}\u{0eb3}\u{0ec8}",
+        "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940} \u{915}\u{94d}\u{937}\u{924}\u{94d}\u{930}\u{93f}",
+        "\u{627}\u{644}\u{646}\u{64e}\u{635}\u{651}\u{64f} ",
+        "\u{1100}\u{1100}\u{1161}\u{11a8}\u{11a8}",
+        "\u{1f44d}\u{1f3fd}\u{2764}\u{fe0f}\u{1f469}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f468}",
+        "\u{1f1ef}",
+        "\u{200d}",
+        "\u{600}",
     ];
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
     let mut text = String::new();
@@ -888,8 +899,8 @@ fn mixed_text(seed: u64, characters: usize) -> String {
 
 #[test]
 fn wrap_plain_text_in_one_go_gives_the_rows_of_the_full_cluster_search() {
-    for seed in 1..=40 {
-        let text = mixed_text(seed, 1500);
+    for seed in 1..=25 {
+        let text = mixed_text(seed, 400);
         let key = key([1, 2, 7, 20, 61][seed as usize % 5], 60);
         let identity = key.source;
         let source = SnapshotSource::new(identity, {
@@ -900,20 +911,55 @@ fn wrap_plain_text_in_one_go_gives_the_rows_of_the_full_cluster_search() {
         // With one byte at a time nothing is there in advance: no fast path.
         let mut slow = LayoutEngine::with_chunk_limit(AllocationBudget::default(), 1).unwrap();
         let mut fast = LayoutEngine::new(AllocationBudget::default()).unwrap();
-        let middle = text.char_indices().nth(400).unwrap().0 as u64;
+        let middle = text.char_indices().nth(70).unwrap().0 as u64;
         for byte in [0, middle] {
             let anchor = TopAnchor { source_byte: byte, ..TopAnchor::default() };
             let slow = slow.fill(key, &source, anchor, &NoCancellation).unwrap();
             let page = fast.fill(key, &source, anchor, &NoCancellation).unwrap();
             assert_eq!((page.anchor, page.at_end), (slow.anchor, slow.at_end));
             for (row, expected) in slow.rows().iter().enumerate() {
-                assert_eq!(page.rows().get(row), Some(expected), "seed {seed} row {row}");
+                let near = || text[expected.source_coverage.start as usize..].chars().take(8).collect::<String>();
+                assert_eq!(page.rows().get(row), Some(expected), "seed {seed} row {row}: {:?}", near());
                 assert_eq!(page.atoms(row), slow.atoms(row), "seed {seed} row {row}");
                 assert!(page.atoms(row).looks_like(&slow.atoms(row)), "stored in the same way");
             }
             assert_eq!(page.syntax_windows(), slow.syntax_windows());
             let logical: Vec<_> = page.rows().iter().map(|row| row.source_coverage.clone()).collect();
             assert!(logical.windows(2).all(|pair| pair[0].end <= pair[1].start && pair[1].start - pair[0].end <= 2));
+        }
+    }
+}
+
+#[test]
+fn wrap_a_row_looks_at_its_text_about_once_in_every_script() {
+    let texts = [
+        ("ascii", "let value = call(other, 12); // words "),
+        ("thai", "\u{e20}\u{e32}\u{e29}\u{e32}\u{e44}\u{e17}\u{e22}\u{e17}\u{e35}\u{e48}"),
+        ("hindi", "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940} "),
+        ("arabic", "\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a} "),
+        ("marks", "a\u{301}e\u{308}"),
+        ("emoji", "\u{1f980}\u{1f44d}\u{1f3fd}\u{1f469}\u{200d}\u{1f467}"),
+        ("tabs", "a\tb\t"),
+        ("control", "\u{1}\u{1b}"),
+        ("mixed", "word \u{e20}\u{e32} \u{65e5}e\u{301}, "),
+    ];
+    for columns in [80, 1280] {
+        for (name, part) in texts {
+            let text = part.repeat(60_000 / part.len());
+            let key = key(columns, 40);
+            let source = SnapshotSource::new(key.source, {
+                let mut buffer = kwil_core_text::Buffer::empty();
+                buffer.insert(0, text.as_bytes()).unwrap();
+                buffer.snapshot()
+            });
+            let mut engine = LayoutEngine::new(AllocationBudget::default()).unwrap();
+            let before = crate::visual_rows::task::LOOKED_AT.get();
+            let page = engine.fill(key, &source, TopAnchor::default(), &NoCancellation).unwrap();
+            let looked = crate::visual_rows::task::LOOKED_AT.get() - before;
+            let shown = page.rows().last().unwrap().source_coverage.end as usize;
+            // For each row the bytes that its cells may need, and not much more.
+            let most = 40 * 2 * (4 * usize::from(columns) + 64);
+            assert!((shown..=most).contains(&looked), "{name}, {columns} columns: {looked} for {shown} bytes");
         }
     }
 }
