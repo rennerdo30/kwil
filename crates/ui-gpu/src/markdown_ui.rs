@@ -631,7 +631,7 @@ impl App {
             return false;
         };
         self.pointer = (tool.rect.x + tool.rect.w / 2, tool.rect.y + tool.rect.h / 2);
-        self.menu_mouse(el)
+        self.menu_mouse(Some(el))
     }
     /// The next paint measures preceding blocks without painting or extra IO,
     /// then starts exactly at this source section using the production layout.

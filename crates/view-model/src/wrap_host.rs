@@ -600,6 +600,10 @@ impl WrapHost {
             desired_cell: None,
         };
         let targets = CursorSet::new(self.budget(), &[target], 0)?;
+        if self.desired.is_some_and(|desired| desired.reveal.is_some()) {
+            // It was on its way to show the cursor that this replaces.
+            self.desired = None;
+        }
         if self.session.relative.moves() != 0 {
             // They started from the cursor that this replaces.
             self.active = None;
@@ -662,6 +666,10 @@ impl WrapHost {
             return MutationGate::Allowed;
         }
         self.session.relative.mutation_gate()
+    }
+    /// The page of this text could not be laid out, and none is on its way.
+    pub fn page_failed(&self) -> bool {
+        self.terminal || self.page().is_none() && self.desired.is_none_or(|desired| desired.failed)
     }
     /// A motion or scroll step will move the page on screen.
     pub fn page_moving(&self) -> bool {

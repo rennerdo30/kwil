@@ -57,19 +57,23 @@ impl App {
         matches!(self.surface_at(self.pointer), Layer::Page | Layer::Logs)
     }
 
+    /// Whether a press here goes to the rows of the text, not to its scrollbars.
+    pub(super) fn text_takes_press(&self) -> bool {
+        let body = self.body_area();
+        self.text_has_pointer()
+            && body.contains(self.pointer.0, self.pointer.1)
+            && self.pointer.0 - body.x < body.width.saturating_sub(self.ui.bar)
+            && self.pointer.1 - body.y < self.bars().0.length
+    }
+
     /// The left button goes down in the text or on its scrollbars.
     pub(super) fn text_press(&mut self) {
         if !self.text_has_pointer() {
             return;
         }
         self.pointer_down();
-        let body = self.body_area();
-        if self.drag.is_none()
-            && body.contains(self.pointer.0, self.pointer.1)
-            && self.pointer.0 - body.x < body.width.saturating_sub(self.ui.bar)
-            && self.pointer.1 - body.y < self.bars().0.length
-        {
-            if self.wrap_waits_with_press() {
+        if self.drag.is_none() && self.text_takes_press() {
+            if self.wrap_takes_text_press() {
                 return;
             }
             self.box_drag = None;
@@ -83,7 +87,7 @@ impl App {
                 self.place_caret(self.mods.shift_key());
             } else {
                 let slop = self.click_slop();
-                let clicks = self.click_count.register(std::time::Instant::now(), self.pointer, slop);
+                let clicks = self.click_count.register(self.input_time(), self.pointer, slop);
                 match clicks {
                     2 => {
                         self.selecting = false;
@@ -121,9 +125,6 @@ impl App {
 
     /// The button is up. Nothing of the drag may happen after this.
     pub(super) fn text_release(&mut self) {
-        if self.wrap_waits_with_release() {
-            return;
-        }
         self.selecting = false;
         self.edge_scroll_at = None;
         // The last place of a quick rectangle still counts. A scroll step does not.

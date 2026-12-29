@@ -1146,7 +1146,7 @@ impl App {
         match click {
             Click::Input(input) if row.is_some() => {
                 let slop = (4.0 * self.ui.scale).round().max(1.0) as usize;
-                let clicks = self.click_count.register(std::time::Instant::now(), self.pointer, slop);
+                let clicks = self.click_count.register(self.input_time(), self.pointer, slop);
                 self.search_input(if clicks > 1 { SearchInput::OpenResult } else { input });
             }
             Click::Input(input) => self.search_input(input),
@@ -1446,7 +1446,10 @@ pub(crate) mod host_dispatch_tests {
                 app.document_ready();
                 crate::document_ui::fixtures::publish(app);
             }
-            UserEvent::WrapReady => app.wrap_ready(),
+            UserEvent::WrapReady => {
+                app.wrap_ready();
+                app.wrap_run_waiting(None);
+            }
             UserEvent::FolderReady => app.folder_ready(),
             UserEvent::MarkdownReady(completion) => app.markdown_ready(*completion),
             UserEvent::LogReady => app.logs_ready(),

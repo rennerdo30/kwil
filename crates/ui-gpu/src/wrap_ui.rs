@@ -25,14 +25,13 @@ use kwil_view_model::{
     visual_rows::WrapSource,
     wrap_host::{WrapHostSettlementTicket, WrapHostSourceOwner, WrapHostSourceRefusal},
 };
-use std::collections::VecDeque;
 use std::ops::{ControlFlow as Flow, Range};
 #[cfg(test)]
 use std::sync::Arc;
 
 pub(super) struct Host {
     budget: AllocationBudget,
-    shared: Option<WrapHost>,
+    pub(super) shared: Option<WrapHost>,
     workspace: Option<WorkspaceWrap>,
     result_cell: Option<WorkspaceWrapResultCell>,
     settlement: Option<WorkspaceWrapSettlementTicket>,
@@ -46,9 +45,9 @@ pub(super) struct Host {
     exception: Exception,
     deferred_wake: bool,
     /// Input that needs the next page, in its order.
-    waiting: VecDeque<Waiting>,
-    /// The tab the waiting input is for.
-    waiting_for: (u64, u64),
+    pub(super) queue: wrap_input::Queue,
+    /// The worker has to put old pages away before it takes the current text.
+    pub(super) busy: bool,
     /// The page takes long or failed, so the frame no longer waits for it.
     slow: bool,
     /// Since when frames wait for the next page.
@@ -58,14 +57,6 @@ pub(super) struct Host {
     #[cfg(test)]
     manual_injection: bool,
 }
-/// The text is laid out again after every edit. What comes before that page is
-/// ready is carried out on it, never lost and never on the wrong place.
-enum Waiting {
-    Press((usize, usize), winit::keyboard::ModifiersState),
-    Release((usize, usize)),
-    Edit(input::Action),
-}
-const MAX_WAITING: usize = 256;
 /// Everything but the state of the text: the same rows, unless it was edited.
 fn window_key(key: LayoutKey) -> LayoutKey {
     let source = kwil_view_model::visual_rows::SourceIdentity { revision: 0, ..key.source };
@@ -119,8 +110,8 @@ impl Host {
             cursor_damage: None,
             exception: Exception::default(),
             deferred_wake: false,
-            waiting: VecDeque::new(),
-            waiting_for: (0, 0),
+            queue: Default::default(),
+            busy: false,
             slow: false,
             held: None,
             painted: None,
@@ -342,6 +333,7 @@ impl App {
     /// Refresh the shared scalar fence before dispatch. Source ownership and
     /// refusals stay in WorkspaceWrap; the GUI never retains another Arc.
     pub(super) fn wrap_sync_live(&mut self) {
+        self.wrap.busy = false;
         // Only the explicit WorkerOnly-source fixture sets this. Production
         // and the live key/configured-font controls use the normal manager.
         #[cfg(test)]
@@ -412,7 +404,7 @@ impl App {
             self.wrap.workspace.as_mut().expect("registered owner").prepare_context(&self.view, geometry, body);
         match context.and_then(|context| self.wrap_sync(context)) {
             Ok(_) => {}
-            Err(WrapError::Busy) => {} // fixed worker capacity wake owns retry
+            Err(WrapError::Busy) => self.wrap.busy = true, // fixed worker capacity wake owns retry
             Err(error) => self.wrap_notice(format!("Couldn't wrap the text: {error}")),
         }
     }
@@ -636,7 +628,7 @@ impl App {
     }
 
     /// Cheap last-moment fence, including unsynchronized body/tab/revision changes.
-    fn wrap_live(&self) -> bool {
+    pub(super) fn wrap_live(&self) -> bool {
         let Some(context) = self.wrap.context.filter(|context| context.enabled) else {
             return false;
         };
@@ -793,7 +785,6 @@ impl App {
         self.document_after_wrap_wake();
         self.box_follow();
         self.text_follow();
-        self.wrap_run_waiting();
         // A frame that waited for this page is due, whatever became of it.
         if self.pending != Damage::default() && !self.wrap_holds_frame() {
             self.request_frame();
@@ -830,83 +821,6 @@ impl App {
         {
             host.painted_without_result(painted);
         }
-    }
-
-    /// The page that the next click or letter needs is still being laid out.
-    fn wrap_input_waits(&self) -> bool {
-        let Some(host) = self.wrap.shared.as_ref().filter(|_| self.wrap_owns_text() && self.wrap_live()) else {
-            return false;
-        };
-        host.mutation_gate() == MutationGate::RefusedPending || !self.wrap.waiting.is_empty()
-    }
-    /// False: not taken, the caller goes on.
-    fn wrap_wait(&mut self, input: Waiting) -> bool {
-        let tab = (self.view.active_id().0, self.view.input_epoch());
-        if self.wrap.waiting_for != tab {
-            self.wrap.waiting.clear();
-            self.wrap.waiting_for = tab;
-        }
-        if self.wrap.waiting.len() == MAX_WAITING {
-            self.wrap_notice("Still wrapping the text; try again in a moment".into());
-        } else {
-            self.wrap.waiting.push_back(input);
-        }
-        true
-    }
-    /// A letter or an editing command that has to wait for a cursor motion.
-    pub(super) fn wrap_waits_with(&mut self, action: &input::Action) -> bool {
-        let edits = match action {
-            input::Action::Text(_) => true,
-            input::Action::Command(id) => {
-                *id != "edit.copy"
-                    && ["edit.", "motion.", "selection.", "search.replace"].iter().any(|prefix| id.starts_with(prefix))
-            }
-        };
-        self.wrap_sync_live();
-        edits && self.wrap_input_waits() && self.wrap_wait(Waiting::Edit(action.clone()))
-    }
-    /// A press in the text before its page is there. The row under the pointer
-    /// is only known then.
-    pub(super) fn wrap_waits_with_press(&mut self) -> bool {
-        self.wrap_sync_live();
-        let waits = self.wrap_owns_text()
-            && self.wrap_live()
-            && (self.wrap_page().is_none() && !self.wrap.slow || !self.wrap.waiting.is_empty());
-        waits && self.wrap_wait(Waiting::Press(self.pointer, self.mods))
-    }
-    pub(super) fn wrap_waits_with_release(&mut self) -> bool {
-        let pressed = self.wrap.waiting.iter().any(|input| matches!(input, Waiting::Press(..)));
-        pressed && self.wrap_wait(Waiting::Release(self.pointer))
-    }
-    fn wrap_run_waiting(&mut self) {
-        if self.wrap.waiting_for != (self.view.active_id().0, self.view.input_epoch()) {
-            self.wrap.waiting.clear();
-        }
-        while !self.wrap.waiting.is_empty() && self.wrap_page().is_some() && self.wrap_mutation_ready() {
-            // The queue is out of the way, or the input would wait again.
-            let mut rest = std::mem::take(&mut self.wrap.waiting);
-            let (pointer, mods) = (self.pointer, self.mods);
-            match rest.pop_front().expect("waiting input") {
-                Waiting::Edit(action) => self.edit(action),
-                Waiting::Press(at, with) => {
-                    (self.pointer, self.mods) = (at, with);
-                    self.text_press();
-                }
-                Waiting::Release(at) => {
-                    if at != self.text_drag_start() {
-                        self.pointer = at;
-                        self.text_drag_to();
-                    }
-                    self.text_release();
-                }
-            }
-            (self.pointer, self.mods) = (pointer, mods);
-            rest.append(&mut self.wrap.waiting);
-            self.wrap.waiting = rest;
-        }
-    }
-    fn wrap_mutation_ready(&self) -> bool {
-        self.wrap.shared.as_ref().is_some_and(|host| host.mutation_gate() == MutationGate::Allowed)
     }
 
     /// Return true to service ONE deferred wake after the current paint. This
@@ -963,11 +877,9 @@ impl App {
             self.wrap_notice("Word wrap is being turned off…".into());
             return false;
         }
-        if self.wrap_owns_text() && !self.wrap_live() {
-            self.wrap_notice("Still wrapping the text; try again in a moment".into());
-            return false;
-        }
-        let Some(host) = self.wrap.shared.as_ref().filter(|_| self.wrap_live()) else {
+        // The text and its carets are known without a page, unless one moves.
+        let live = self.wrap_live();
+        let Some(host) = self.wrap.shared.as_mut().filter(|_| live) else {
             return true;
         };
         match host.mutation_gate() {
@@ -976,9 +888,10 @@ impl App {
                 self.wrap_notice("Still moving the cursor. Press Escape to stop".into());
                 false
             }
+            // The step stays undone, and what is typed next is typed.
             MutationGate::RefusedFailed => {
-                self.wrap_notice("The cursor couldn't move there. Press Escape, then try again".into());
-                false
+                host.cancel_steps(CancelReason::SourceChanged);
+                true
             }
         }
     }
@@ -1001,6 +914,9 @@ impl App {
         }
         let host = self.wrap.shared.as_mut().expect("live host");
         let editor = self.view.editor_mut().expect("live editor");
+        if host.mutation_gate() == MutationGate::RefusedFailed {
+            host.cancel_steps(CancelReason::SourceChanged);
+        }
         if let Err(error) = host.navigate(motion, count, extend) {
             self.wrap_refused("The cursor couldn't move there", &error);
         } else if host.answer_steps(editor) {
@@ -1142,9 +1058,8 @@ impl App {
         let Some(host) = self.wrap.shared.as_mut() else {
             return false;
         };
-        let pending = host.mutation_gate() != MutationGate::Allowed || !self.wrap.waiting.is_empty();
+        let pending = host.mutation_gate() == MutationGate::RefusedPending;
         host.cancel_steps(CancelReason::Escape);
-        self.wrap.waiting.clear();
         if pending {
             self.wrap_notice("Stopped".into());
         }
@@ -1863,7 +1778,10 @@ mod tests {
 
     fn worker_event(app: &mut App, event: UserEvent) {
         match event {
-            UserEvent::WrapReady => app.wrap_ready(),
+            UserEvent::WrapReady => {
+                app.wrap_ready();
+                app.wrap_run_waiting(None);
+            }
             // Split/preview shares the App proxy with the Markdown worker.
             // Its completion cannot satisfy wrap retirement or layout readiness.
             UserEvent::MarkdownReady(completion) => app.markdown_ready(*completion),
