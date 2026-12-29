@@ -826,9 +826,10 @@ impl App {
     pub(super) fn wrap_rows_painted(&mut self, key: Option<LayoutKey>, painted: &[usize]) {
         self.wrap.painted = key.map(window_key);
         if key.is_some()
+            && let (Some(page), Some(context)) = (self.wrap.shared.as_ref().and_then(WrapHost::page), self.wrap.context)
             && let Some(host) = &mut self.highlighting
         {
-            host.painted_without_result(painted);
+            host.painted_prepared(&self.view, page, context, painted);
         }
     }
 

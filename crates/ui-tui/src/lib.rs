@@ -1225,9 +1225,12 @@ fn run_workspace_with_terminal_init(
                 if let Some(host) = wrap {
                     host.painted();
                 }
-                if let Some(host) = highlighting.as_mut().filter(|_| prepared) {
+                if let Some(host) = highlighting.as_mut().filter(|_| prepared)
+                    && let Some(body) = wrap.as_ref().and_then(|runtime| runtime.host())
+                    && let (Some(page), Some(context)) = (body.page(), body.context())
+                {
                     // Every frame paints all rows.
-                    host.painted_without_result(&(0..body.height as usize).collect::<Vec<_>>());
+                    host.painted_prepared(view, page, context, &(0..page.rows().len()).collect::<Vec<_>>());
                 }
             }
         }

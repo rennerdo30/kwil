@@ -296,7 +296,7 @@ impl HighlightSession {
             self.pending.push_back(0..0);
         }
         // Rows on screen keep their colours through an edit or a scroll step;
-        // `scroll_prepared` and `painted_without_result` keep this map in step.
+        // `scroll_prepared` and `painted_prepared` keep this map in step.
         let window = |identity: &Identity| {
             identity.prepared.map(|prepared| (prepared.key.geometry, prepared.key.source.incarnation))
         };
@@ -392,10 +392,18 @@ impl HighlightSession {
                 .collect();
         }
     }
+    /// All colours of this page are here.
+    pub fn prepared_complete(&self, view: &Workspace, page: &LayoutPage, current: WrapHostContext) -> bool {
+        self.prepared_key(view, page, current).is_some()
+            && !self.in_flight
+            && self.rejected.is_none()
+            && self.pending.is_empty()
+    }
     /// These rows were painted. Without the complete result of this page they
-    /// have no colours yet and are painted again when it arrives.
-    pub fn painted_without_result(&mut self, rows: &[usize]) {
-        if self.in_flight || self.rejected.is_some() || !self.pending.is_empty() {
+    /// have no colours yet and are painted again when it arrives. A page whose
+    /// request is not even accepted yet has no result either.
+    pub fn painted_prepared(&mut self, view: &Workspace, page: &LayoutPage, current: WrapHostContext, rows: &[usize]) {
+        if !self.prepared_complete(view, page, current) {
             for row in rows {
                 self.painted.remove(&(*row as u64));
             }
