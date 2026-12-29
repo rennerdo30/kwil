@@ -1055,6 +1055,7 @@ mod viewer_tests {
 }
 
 pub mod file_type_registration;
+pub mod folder_list;
 
 #[cfg(test)]
 mod cursor_cache_tests {

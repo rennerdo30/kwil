@@ -226,6 +226,10 @@ pub fn chord(key: &Key, mods: ModifiersState) -> Option<kwil_core_commands::KeyC
     ))
 }
 
+pub fn is_function_key(key: &Key) -> bool {
+    matches!(key, Key::Named(key) if FUNCTION_KEYS.contains(key))
+}
+
 const FUNCTION_KEYS: [NamedKey; 24] = [
     NamedKey::F1,
     NamedKey::F2,

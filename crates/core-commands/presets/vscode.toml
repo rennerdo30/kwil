@@ -95,6 +95,9 @@ command = "search.findNext"
 keys = "shift+f3"
 command = "search.findPrevious"
 [[bindings]]
+keys = "ctrl+b"
+command = "view.toggleFolderList"
+[[bindings]]
 keys = "f4"
 command = "search.nextResult"
 [[bindings]]

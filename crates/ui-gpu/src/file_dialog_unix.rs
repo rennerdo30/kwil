@@ -72,7 +72,7 @@ impl Port for Worker {
         // Never prefill a suggested name on Open prompts, and skip non-UTF-8
         // names because rfd::AsyncFileDialog::set_file_name accepts only String
         // (lossy replacement would corrupt the suggested filename).
-        if request.ticket.kind() != FilePromptKind::Open
+        if !matches!(request.ticket.kind(), FilePromptKind::Open | FilePromptKind::Folder)
             && let Some(name) = request.suggested_name.as_deref().and_then(|s| s.to_str())
         {
             dialog = dialog.set_file_name(name);
@@ -82,7 +82,8 @@ impl Port for Worker {
         let future: Reply = match request.ticket.kind() {
             FilePromptKind::SaveAs | FilePromptKind::SaveUncompressedAs => Box::pin(dialog.save_file()),
             FilePromptKind::Open => Box::pin(dialog.pick_file()),
-            _ => unreachable!("native ticket is Open or SaveAs"),
+            FilePromptKind::Folder => Box::pin(dialog.pick_folder()),
+            _ => unreachable!("native ticket is Open, Folder or SaveAs"),
         };
         if let Err(error) = sender.send((request, future)) {
             self.busy.store(false, Ordering::Release);

@@ -372,15 +372,16 @@ fn run_workspace_with_terminal_init(
                             let mut changed = false;
                             if let Some(host) = &mut palette {
                                 changed |= host.worker_ready();
-                                if let Some(report) = host.take_discovery_report()
-                                    && (report.errors > 0
-                                        || report.end != kwil_core_workspace::catalogue::WalkEnd::Complete)
-                                {
-                                    view.set_notice(format!(
-                                        "File catalogue: {} files, {} skipped; {:?}",
-                                        report.files, report.errors, report.end
-                                    ));
+                                if let Some(report) = host.take_discovery_report() {
                                     changed = true;
+                                    if report.errors > 0
+                                        || report.end != kwil_core_workspace::catalogue::WalkEnd::Complete
+                                    {
+                                        view.set_notice(format!(
+                                            "File catalogue: {} files, {} skipped; {:?}",
+                                            report.files, report.errors, report.end
+                                        ));
+                                    }
                                 }
                             }
                             changed
@@ -1166,7 +1167,7 @@ fn run_workspace_with_terminal_init(
                         prepared,
                     );
                     if let Some(host) = &palette {
-                        palette_ui::draw(f, host.model(), &keys);
+                        palette_ui::draw(f, host.model(), host.is_scanning(), &keys);
                     }
                     if let Some(menu) = &language_menu {
                         draw_language(f, menu);
@@ -2540,6 +2541,10 @@ fn invoke(
     if call.id == "view.retryWrap" {
         return KeyResult::RetryWrap;
     }
+    if call.id == "view.toggleFolderList" {
+        view.set_notice("The folder list is part of the window; use Find File here".into());
+        return KeyResult::Changed(true);
+    }
     if matches!(call.id, "view.zoomIn" | "view.zoomOut" | "view.zoomReset") {
         view.set_notice("Terminal font size is controlled by your terminal; use its zoom shortcuts".into());
         return KeyResult::Changed(true);
@@ -2557,6 +2562,7 @@ fn invoke(
         call.id,
         "file.new"
             | "file.openFolder"
+            | "file.closeFolder"
             | "file.setEncoding"
             | "file.setLineEnding"
             | "file.reload"
@@ -3791,6 +3797,7 @@ mod tests {
             "file.reload",
             "file.keepChanges",
             "file.openFolder",
+            "file.closeFolder",
             "file.new",
             "file.open",
             "file.saveAs",

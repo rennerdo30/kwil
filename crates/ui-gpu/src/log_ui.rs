@@ -1257,7 +1257,7 @@ impl App {
         self.logs_repaint();
     }
     pub(super) fn logs_key(&mut self, event: &HostKey<'_>) -> bool {
-        if !self.logs.open || self.logs_blocked() {
+        if !self.logs.open || self.logs_blocked() || self.folder_has_keys() {
             return false;
         }
         self.sync_logs();
@@ -1443,7 +1443,7 @@ impl App {
         true // all remaining keys belong to the card, never the document.
     }
     pub(super) fn capture_logs_composition(&self) -> Option<Composition> {
-        if self.logs_blocked() || Source::capture(&self.view) != self.logs.source {
+        if self.logs_blocked() || self.folder_has_keys() || Source::capture(&self.view) != self.logs.source {
             return None;
         }
         self.logs.destination()
@@ -1474,6 +1474,7 @@ impl App {
         if !self.logs.owns_point(self.pointer) {
             return false;
         }
+        self.folder_focus(false);
         if !self.logs.geometry_matches(self.size, &self.ui) {
             self.logs_repaint();
             return true;

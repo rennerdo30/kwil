@@ -50,6 +50,7 @@ impl SearchPanel {
             error
         };
         let failures = self.take_failures();
+        self.keep_report();
         self.folder.reset();
         self.pending = false;
         self.request_key = None;
@@ -65,6 +66,13 @@ impl SearchPanel {
             rows.push(failure_row(format!("… and {} more", grouped(more))));
         }
         rows
+    }
+    /// A search folder that changed during the replacement counts for the next
+    /// search; a search of its own would replace what is said at the end.
+    fn keep_report(&mut self) {
+        if self.folder.applying {
+            self.refresh_needed = false;
+        }
     }
     /// List what was not replaced; an empty list shows the panel as before.
     fn report(&mut self, failures: Vec<SearchResultRow>) {
@@ -323,6 +331,7 @@ impl SearchPanel {
             self.folder.index += 1;
         }
         if self.folder.cancel.load(Ordering::Acquire) || self.folder.index >= plan.len() {
+            self.keep_report();
             self.folder.applying = false;
             self.pending = false;
             self.status = format!(

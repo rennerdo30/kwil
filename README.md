@@ -21,6 +21,9 @@ important files.
   Search completeness and folder replacement remain beta limitations.
 - **Configurable controls:** VS Code, Notepad++ and Vim keymap presets, custom
   bindings and TOML settings, with settings interfaces in both frontends.
+- **Folders:** Open Folder, `kwil <folder>` or a dropped folder shows a plain
+  file list beside the text, only while a folder is open. See
+  [folders](docs/FOLDERS.md).
 - **Text encodings:** UTF-8, UTF-16 LE/BE, UTF-32 LE/BE and supported stateless
   legacy encodings, including Shift_JIS, EUC-JP, GBK, Big5 and Windows-1252.
   Untouched encoded bytes and malformed-byte provenance are preserved by the

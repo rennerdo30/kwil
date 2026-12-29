@@ -361,6 +361,10 @@ impl KeymapEngine {
     pub fn is_pending(&self) -> bool {
         !self.pending.is_empty() || self.vim.as_ref().is_some_and(crate::vim::Vim::is_begun)
     }
+    /// The first keys of a sequence such as Ctrl+K S were pressed.
+    pub fn in_sequence(&self) -> bool {
+        !self.pending.is_empty()
+    }
     pub fn cancel_pending(&mut self) {
         self.pending.clear();
         if let Some(vim) = &mut self.vim {

@@ -33,7 +33,7 @@ pub(super) const MENUS: &[Menu] = &[
             Item("&Open File\u{2026}", "file.open"),
             Item("Open &Folder\u{2026}", "file.openFolder"),
             Item("Open &Recent\u{2026}", "file.recent"),
-            Item("Reopen Close&d Tab", "file.reopenClosed"),
+            Item("Reo&pen Closed Tab", "file.reopenClosed"),
             Separator,
             Item("&Save", "file.save"),
             Item("Save &As\u{2026}", "file.saveAs"),
@@ -42,6 +42,7 @@ pub(super) const MENUS: &[Menu] = &[
             Separator,
             Item("&Close Tab", "file.close"),
             Item("Clos&e All Tabs", "file.closeAll"),
+            Item("Close Fol&der", "file.closeFolder"),
             Separator,
             Item("Se&ttings", "view.settings"),
             Item("E&xit", "file.quit"),
@@ -92,6 +93,7 @@ pub(super) const MENUS: &[Menu] = &[
             Separator,
             Item("&Word Wrap", "view.toggleWordWrap"),
             Item("Show White&space", "view.toggleWhitespace"),
+            Item("&Folder List", "view.toggleFolderList"),
             Separator,
             Item("Zoom &In", "view.zoomIn"),
             Item("Zoom &Out", "view.zoomOut"),
@@ -195,6 +197,9 @@ pub(super) struct Available {
     pub recent: bool,
     pub closed: bool,
     pub dirty: bool,
+    /// A folder is open, and its list is shown.
+    pub folder: bool,
+    pub folder_list: bool,
     /// The fixed search worker and current Editor snapshot are available.
     pub search: bool,
     pub zoom_in: bool,
@@ -230,6 +235,8 @@ pub(super) fn enabled(available: &Available, command: &str) -> bool {
         "file.recent" => available.recent,
         "file.reopenClosed" => available.closed,
         "file.saveAll" => available.dirty,
+        "file.closeFolder" => available.folder,
+        "view.toggleFolderList" => available.folder && available.settings,
         "view.settings"
         | "view.settingsFile"
         | "view.toggleWordWrap"
@@ -251,6 +258,7 @@ pub(super) fn checked(available: &Available, command: &str) -> Option<bool> {
     Some(match command {
         "view.toggleWordWrap" => available.wrap,
         "view.toggleWhitespace" => available.whitespace,
+        "view.toggleFolderList" => available.folder_list,
         "view.toggleIndentGuides" => available.guides,
         "view.toggleHex" => available.hex,
         "view.markdownText" => mode(markdown_ui::Mode::Text),
@@ -960,6 +968,8 @@ impl App {
             settings: self.settings_panel.is_some(),
             recent: !self.view.session().recent().is_empty(),
             closed: !self.view.session().closed().is_empty(),
+            folder: self.folder.list.root().is_some(),
+            folder_list: self.folder_shown(),
             dirty: tabs.iter().any(|tab| {
                 self.view
                     .view(tab.id)
@@ -1029,7 +1039,8 @@ impl App {
 
     /// IME destination for a new composition or an uncaptured commit.
     pub(super) fn ime_capture(&self) -> ime::Destination {
-        ime_target(self.menu.state.is_open(), || self.capture_input_destination())
+        let nowhere = self.menu.state.is_open() || self.folder_has_keys();
+        ime_target(nowhere, || self.capture_input_destination())
     }
 
     /// Accepted settings changed: an open list shows the new effective keymap
@@ -1554,6 +1565,8 @@ mod tests {
             .collect();
         for command in [
             "file.openFolder",
+            "file.closeFolder",
+            "view.toggleFolderList",
             "file.reload",
             "search.findNext",
             "search.findPrevious",

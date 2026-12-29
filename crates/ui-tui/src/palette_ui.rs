@@ -225,7 +225,7 @@ pub(super) fn panel(area: Rect) -> Option<Rect> {
     Some(Rect { x: area.x + (area.width - width) / 2, y: area.y + (area.height - height) / 3, width, height })
 }
 
-pub(super) fn draw(frame: &mut ratatui::Frame, palette: &Palette, keys: &KeymapEngine) {
+pub(super) fn draw(frame: &mut ratatui::Frame, palette: &Palette, scanning: bool, keys: &KeymapEngine) {
     if !palette.is_open() {
         return;
     }
@@ -271,7 +271,8 @@ pub(super) fn draw(frame: &mut ratatui::Frame, palette: &Palette, keys: &KeymapE
             Rect { x: area.x + 1 + (columns - key_width) as u16, width: key_width as u16, ..row_area },
         );
     }
-    let footer = if palette.results_are_fresh() { "Enter: open   Esc: cancel" } else { "Searching...   Esc: cancel" };
+    let complete = palette.results_are_fresh() && !scanning;
+    let footer = if complete { "Enter: open   Esc: cancel" } else { "Searching...   Esc: cancel" };
     frame.render_widget(
         Paragraph::new(footer).style(style),
         Rect { x: area.x + 1, y: area.y + area.height - 1, width: columns as u16, height: 1 },
@@ -309,7 +310,7 @@ mod tests {
             ];
             let keys = KeymapEngine::new(Preset::VsCode, &bindings).unwrap();
             let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 22)).unwrap();
-            terminal.draw(|frame| draw(frame, &palette, &keys)).unwrap();
+            terminal.draw(|frame| draw(frame, &palette, false, &keys)).unwrap();
             let screen: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
             assert!(screen.contains("Save"));
             assert_eq!(screen.contains("f6"), present);

@@ -2,7 +2,7 @@
 //! completions address a document ID, never whichever tab happens to be active.
 use crate::document_worker::{DocumentRequest, DocumentResult, DocumentWorker};
 use crate::{CommandStatus, Damage, Editor, View, ViewBodyPolicy};
-use kwil_core_workspace::session::{DocumentId, Session};
+use kwil_core_workspace::session::{DocumentId, OpenFolder, Session};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io,
@@ -48,6 +48,8 @@ struct BinaryFlight {
     path: PathBuf,
     phase: BinaryPhase,
     return_to: Option<DocumentId>,
+    /// Asked for as a file: a folder of that name is not opened instead.
+    file_only: bool,
     preview_ready: bool,
 }
 #[derive(Default)]
@@ -267,6 +269,10 @@ struct FolderClosed {
 struct FileFlow {
     save_folder: Option<PathBuf>,
     folder: Option<PathBuf>,
+    /// The user opened a folder, other than one that came back with the session.
+    folder_opened: bool,
+    /// A listed file turned out to be a folder.
+    folder_outdated: bool,
     live_document_metadata: Option<crate::visual_rows::MetadataReservation>,
     document_budget: Option<crate::visual_rows::AllocationBudget>,
     // Bound shutdown keeps the actual sender alive, but ordinary pumps must
@@ -1384,6 +1390,7 @@ impl Workspace {
             tab.first_visible_line.hash(&mut hasher);
             tab.first_byte_column.hash(&mut hasher);
         }
+        self.session.folder().hash(&mut hasher);
         self.session.recent().len().hash(&mut hasher);
         for path in self.session.recent() {
             path.hash(&mut hasher);
@@ -1874,6 +1881,16 @@ impl Workspace {
         self.files.queue.push_back(request);
         self.pump_files();
         self.checkpoint_session();
+        Ok(id)
+    }
+
+    /// Open a file from the folder list. If a folder has its name by now, that
+    /// folder does not take the place of the open one.
+    pub fn open_listed_file(&mut self, path: PathBuf) -> io::Result<DocumentId> {
+        let id = self.open_path(path)?;
+        if let Some(flight) = self.binary.flights.get_mut(&id) {
+            flight.file_only = true;
+        }
         Ok(id)
     }
 
@@ -2477,12 +2494,19 @@ impl Workspace {
         let mut damage = Damage { status: true, ..Default::default() };
         match result {
             DocumentResult::FolderReady(result) => match result {
+                // Said when its placeholder is gone, in `checked_opened`.
+                Ok(root) if self.binary.flights.values().any(|flight| flight.file_only && flight.path == root) => {}
                 Ok(root) => {
-                    self.set_notice(format!("Workspace folder: {}", root.display()));
+                    self.set_notice(String::new());
+                    // The same folder again keeps what is expanded in it.
+                    if self.session.folder().is_none_or(|folder| folder.root != root) {
+                        self.set_open_folder(Some(OpenFolder { root: root.clone(), expanded: Vec::new() }));
+                    }
                     self.files.folder = Some(root);
+                    self.files.folder_opened = true;
                 }
                 Err(error) => {
-                    self.set_notice(format!("Open Folder: {error}"));
+                    self.set_notice(format!("The folder was not opened: {error}"));
                 }
             },
             DocumentResult::SourceBarrier(_) => {
@@ -3132,12 +3156,18 @@ impl Workspace {
         }
         let old_tabs = self.session.tabs().to_vec();
         let old_active = self.active_id();
+        let open_folder = self.session.folder().cloned();
         let mut old_views = std::mem::take(&mut self.views);
         // Only bounded display state is discarded. Editor/backing ownership
         // remains in old_views while document identities are remapped below.
         self.hex = HexFlow::default();
         self.input_epoch = self.input_epoch.wrapping_add(1);
         self.session = prepared.session;
+        // A folder opened while the session was loading wins over the saved one.
+        match open_folder {
+            Some(folder) => self.set_open_folder(Some(folder)),
+            None => self.files.folder = self.session.folder().map(|folder| folder.root.clone()),
+        }
         for (id, document) in prepared.documents {
             let tab = self.session.tabs().iter().find(|t| t.id == id).unwrap().clone();
             let mut view = View::new(None);
@@ -3471,6 +3501,7 @@ impl Workspace {
         self.binary.flights.insert(
             id,
             BinaryFlight {
+                file_only: false,
                 ticket,
                 path: path.clone(),
                 phase: BinaryPhase::Opening,
@@ -3601,8 +3632,12 @@ impl Workspace {
             }
             return std::ops::ControlFlow::Continue(Damage::default());
         }
+        // An opening flight ends without a document when its path is a folder.
         if matches!(&result, Ok(None))
-            && !matches!(self.binary.flights[&id].phase, BinaryPhase::Resolving(BinaryChoice::Cancel))
+            && !matches!(
+                self.binary.flights[&id].phase,
+                BinaryPhase::Opening | BinaryPhase::Resolving(BinaryChoice::Cancel)
+            )
         {
             return std::ops::ControlFlow::Continue(Damage::default());
         }
@@ -3613,16 +3648,26 @@ impl Workspace {
                 // This exact flight was never accepted, and the scalar receipt
                 // proves its physical source retired on the worker. Removing
                 // its placeholder must not evict legitimate closed history.
+                let active = self.session.active() == Some(id);
                 assert!(self.session.cancel_open(id));
+                // What was opened from this tab goes back to where it came from.
+                for later in self.binary.flights.values_mut().filter(|later| later.return_to == Some(id)) {
+                    later.return_to = flight.return_to;
+                }
                 self.waits.settle(&self.session);
                 self.views.remove(&id);
                 self.files.failed_opens.remove(&id);
                 self.input_epoch = self.input_epoch.wrapping_add(1);
-                if let Some(previous) = flight.return_to {
+                // Another tab that became active meanwhile stays active.
+                if let Some(previous) = flight.return_to.filter(|_| active) {
                     self.session.activate(previous);
                 }
                 if self.views.is_empty() {
                     self.open(View::new(None)).expect("cancelled placeholder leaves tab capacity");
+                }
+                if flight.file_only && matches!(flight.phase, BinaryPhase::Opening) {
+                    self.files.folder_outdated = true;
+                    self.set_notice("This is a folder by now, not a file".into());
                 }
                 self.refresh_save_destinations();
                 self.checkpoint_session();
@@ -5631,7 +5676,10 @@ impl Workspace {
     /// Capture only native-chooser prompt kinds. TUI's String path stays intact.
     pub fn native_file_prompt(&self) -> Option<NativeFilePrompt> {
         let prompt = self.files.prompt.as_ref()?;
-        if !matches!(prompt.kind, FilePromptKind::Open | FilePromptKind::SaveAs | FilePromptKind::SaveUncompressedAs) {
+        if !matches!(
+            prompt.kind,
+            FilePromptKind::Open | FilePromptKind::Folder | FilePromptKind::SaveAs | FilePromptKind::SaveUncompressedAs
+        ) {
             return None;
         }
         Some(NativeFilePrompt {
@@ -5672,7 +5720,9 @@ impl Workspace {
             self.cancel_native_file_prompt(ticket);
             return Err(io::Error::other("Document or file action changed while choosing a path; retry"));
         }
-        if !path.is_absolute() || path.file_name().is_none() {
+        // A drive root is a folder without a name of its own.
+        let folder = ticket.kind == FilePromptKind::Folder;
+        if !path.is_absolute() || (path.file_name().is_none() && !folder) {
             self.cancel_native_file_prompt(ticket);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -5680,6 +5730,9 @@ impl Workspace {
             ));
         }
         self.files.prompt = None;
+        if folder {
+            return self.open_folder(path);
+        }
         let hex = std::mem::take(&mut self.hex.prompt);
         let compare = std::mem::take(&mut self.compare.prompt);
         let folder_path = path.clone();

@@ -26,13 +26,15 @@ pub(super) struct Placement {
 pub(super) struct Panels {
     /// Height of the docked search panel.
     pub dock: u32,
+    /// Width of the folder list.
+    pub side: u32,
 }
 const PANELS_FILE: &str = "panel-sizes-v1";
 const PANELS_TAG: &str = "kwil-panels-v1";
 const PANEL_MOST: u32 = 100_000;
 impl Panels {
     fn encode(self) -> String {
-        format!("{PANELS_TAG} {}\n", self.dock)
+        format!("{PANELS_TAG} {} {}\n", self.dock, self.side)
     }
     /// A size that cannot be read is only a lost preference. Further fields
     /// belong to a newer Kwil.
@@ -42,7 +44,7 @@ impl Panels {
             return Self::default();
         }
         let mut size = || fields.next().and_then(|size| size.parse().ok()).filter(|size| *size <= PANEL_MOST);
-        Self { dock: size().unwrap_or(0) }
+        Self { dock: size().unwrap_or(0), side: size().unwrap_or(0) }
     }
     fn load(state: &Path) -> Self {
         let mut text = String::new();
@@ -208,14 +210,17 @@ fn store(path: &Path, p: Placement) -> io::Result<()> {
 /// Save the window state, and the panel sizes if they changed. One file that
 /// cannot be written does not keep the other from being saved.
 fn save(path: &Path, value: Placement, panels: Panels, stored: &mut Panels) -> Result<(), String> {
-    let window = store(path, value).map_err(|e| format!("Window placement could not be saved: {e}"));
-    if panels != *stored {
-        replace(&path.with_file_name(PANELS_FILE), &panels.encode())
-            .map(|()| *stored = panels)
-            .map_err(|e| format!("Panel sizes could not be saved: {e}"))
-            .and(window)
+    let window = store(path, value);
+    let sizes = if panels == *stored {
+        Ok(())
     } else {
-        window
+        replace(&path.with_file_name(PANELS_FILE), &panels.encode()).map(|()| *stored = panels)
+    };
+    match (window, sizes) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) => Err(format!("Window placement could not be saved: {e}")),
+        (Ok(()), Err(e)) => Err(format!("Panel sizes could not be saved: {e}")),
+        (Err(e), Err(_)) => Err(format!("Window placement and panel sizes could not be saved: {e}")),
     }
 }
 fn replace(path: &Path, text: &str) -> io::Result<()> {
@@ -354,8 +359,8 @@ impl App {
         self.window_latest = Some(value);
         if self.window_placement_loaded {
             if let Some(service) = &self.window_placement {
-                let dock = self.search_view.dock.height.map_or(0, |height| height.round() as u32);
-                service.set_panels(Panels { dock });
+                let size = |size: Option<f64>| size.map_or(0, |size| size.round() as u32);
+                service.set_panels(Panels { dock: size(self.search_view.dock.height), side: size(self.folder.width) });
             }
             self.flush_placement();
         }
@@ -372,6 +377,9 @@ impl App {
         let panels = self.window_placement.as_ref().map_or_else(Panels::default, Service::panels);
         if panels.dock != 0 {
             self.search_view.dock.height.get_or_insert(f64::from(panels.dock));
+        }
+        if panels.side != 0 {
+            self.folder.width.get_or_insert(f64::from(panels.side));
         }
         let untouched =
             !self.window_touched && self.gfx.as_ref().and_then(|g| g.native.as_ref()).is_none_or(|n| !n.user_placed());
@@ -454,13 +462,14 @@ mod tests {
         let state = root.join("window-state-v1");
         assert_eq!(Panels::load(&state), Panels::default(), "no file yet");
         let p = Placement { x: 1, y: 2, width: 1200, height: 800, scale: 1.5, maximized: false };
-        let panels = Panels { dock: 310 };
+        let panels = Panels { dock: 310, side: 240 };
         store(&state, p).unwrap();
         replace(&state.with_file_name(PANELS_FILE), &panels.encode()).unwrap();
         assert!(beta_12_reads(&std::fs::read(&state).unwrap()));
         assert_eq!((load(&state).unwrap(), Panels::load(&state)), (Some(p), panels));
         // A newer Kwil may add sizes; nonsense costs only the preference.
         assert_eq!(Panels::decode("kwil-panels-v1 310 240 7\n"), panels);
+        assert_eq!(Panels::decode("kwil-panels-v1 310\n"), Panels { side: 0, ..panels });
         for text in ["", "kwil-panels-v1", "kwil-panels-v1 -4", "kwil-panels-v1 9999999", "other 310"] {
             assert_eq!(Panels::decode(text), Panels::default(), "{text:?}");
         }
@@ -483,6 +492,13 @@ mod tests {
         let moved = Placement { x: 50, ..p };
         save(&state, moved, sizes, &mut stored).unwrap();
         assert_eq!((load(&state).unwrap(), Panels::load(&state), stored), (Some(moved), sizes, sizes));
+        // If neither can be written, both are named.
+        for name in [PANELS_FILE, "window-state-v1"] {
+            std::fs::remove_file(root.join(name)).unwrap();
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        let error = save(&state, p, Panels::default(), &mut stored).unwrap_err();
+        assert!(error.starts_with("Window placement and panel sizes could not be saved: "), "{error}");
         std::fs::remove_dir_all(&root).unwrap();
     }
     #[test]

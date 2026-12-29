@@ -187,7 +187,8 @@ mod tests {
         for _ in 1..tabs {
             workspace.file_command("file.new").unwrap();
         }
-        let frame = tabs::frame(&workspace, size, m, 18, kind, None, chrome::Hover::None, State::default());
+        let layout = chrome::layout(size, m, kind);
+        let frame = tabs::frame(&workspace, layout, m, 18, kind, None, chrome::Hover::None, State::default());
         (frame.title_map(&[], &[]), frame)
     }
 

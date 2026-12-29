@@ -18,7 +18,7 @@ macro_rules! commands {
 commands! {
     "File" => {
         "file.new" => "New File", "file.open" => "Open File",
-        "file.openFolder" => "Open Folder", "file.save" => "Save",
+        "file.openFolder" => "Open Folder", "file.closeFolder" => "Close Folder", "file.save" => "Save",
         "file.saveAs" => "Save As", "file.saveAll" => "Save All",
         "file.saveUncompressedAs" => "Save Uncompressed As…",
         "file.close" => "Close File", "file.closeAll" => "Close All Files",
@@ -86,7 +86,8 @@ commands! {
         "view.zoomOut" => "Zoom Out", "view.zoomReset" => "Reset Zoom",
         "view.logFilters" => "Filter Log Levels and Time",
         "view.markdownText" => "Markdown: Text", "view.markdownPreview" => "Markdown: Preview", "view.markdownSplit" => "Markdown: Split",
-        "view.toggleMarkdown" => "Toggle Markdown Preview", "view.settings" => "Open Settings",
+        "view.toggleMarkdown" => "Toggle Markdown Preview", "view.toggleFolderList" => "Toggle Folder List",
+        "view.settings" => "Open Settings",
         "view.settingsFile" => "Open Settings File"
     },
     "Keymap" => {

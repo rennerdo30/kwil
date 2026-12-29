@@ -158,6 +158,8 @@ small_file_threshold_bytes = 67108864
 backup = false
 restore_session = true
 journal_interval_seconds = 3
+[folder]
+show_list = true
 [undo]
 memory_limit_bytes = 67108864
 persist = false

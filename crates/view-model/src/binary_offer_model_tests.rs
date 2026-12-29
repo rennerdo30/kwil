@@ -197,7 +197,14 @@ fn offered_channel(capacity: usize) -> (Workspace, mpsc::Receiver<DocumentReques
     let offer = Offer { ticket, len: 16 };
     workspace.binary.flights.insert(
         id,
-        BinaryFlight { ticket, path, phase: BinaryPhase::Offered(offer), return_to: None, preview_ready: false },
+        BinaryFlight {
+            ticket,
+            path,
+            phase: BinaryPhase::Offered(offer),
+            return_to: None,
+            file_only: false,
+            preview_ready: false,
+        },
     );
     let (worker, rx) = DocumentWorker::replacement_test_channel(capacity);
     workspace.files.worker = Some(worker);

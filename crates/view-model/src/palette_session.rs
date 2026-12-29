@@ -1,8 +1,9 @@
 //! GUI/TUI lifecycle adapter for the asynchronous command and file palette.
 //!
-//! Construct once after the first frame with a captured workspace root. Input
-//! methods only edit bounded query state and submit latest-wins requests. The
-//! wake callback posts an event; the host calls `worker_ready` on that event.
+//! Construct once after the first frame with a captured workspace root. The
+//! folder is only scanned once files are asked for. Input methods only edit
+//! bounded query state and submit latest-wins requests. The wake callback posts
+//! an event; the host calls `worker_ready` on that event.
 use kwil_core_commands::palette::{
     IndexLimits, Palette, PaletteAction, PaletteMode, PaletteQuery, PaletteWorker, QueryError, Tab,
 };
@@ -11,7 +12,10 @@ use std::{
     io,
     ops::ControlFlow,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
 };
 
@@ -36,6 +40,10 @@ pub struct PaletteSession {
     input_epoch: u64,
     model: Palette,
     worker: PaletteWorker,
+    /// The folder to scan, until files are asked for.
+    unread: Option<PathBuf>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    scanning: Arc<AtomicBool>,
     discovery: Option<JoinHandle<()>>,
     cancel: Cancellation,
     report: Arc<Mutex<Option<WalkReport>>>,
@@ -47,37 +55,53 @@ impl PaletteSession {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "palette root must be absolute"));
         }
         let limits = IndexLimits::default();
-        let mut worker = PaletteWorker::new(limits, wake.clone())?;
-        let mut feed = worker.feed();
-        let cancel = Cancellation::default();
-        let discovery_cancel = cancel.clone();
-        let report = Arc::new(Mutex::new(None));
-        let discovery_report = report.clone();
-        let discovery = match thread::Builder::new().name("kwil-catalogue".into()).spawn(move || {
-            let result = catalogue::walk(&root, WalkLimits::default(), &discovery_cancel, |path| {
-                let label = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().into_owned();
-                if feed.push(path, label.into()).is_ok() { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
-            });
-            *discovery_report.lock().unwrap() = Some(result);
-            wake();
-        }) {
-            Ok(handle) => handle,
-            Err(error) => {
-                // No input/event loop exists yet. Signal the worker; do not join
-                // it on the caller's input path, including construction failure.
-                let _ = worker.stop();
-                return Err(error);
-            }
-        };
+        let worker = PaletteWorker::new(limits, wake.clone())?;
         Ok(Self {
             tabs: Vec::new(),
             input_epoch: 0,
             model: Palette::new(limits.result_limit),
             worker,
-            discovery: Some(discovery),
-            cancel,
-            report,
+            unread: Some(root),
+            wake,
+            scanning: Arc::default(),
+            discovery: None,
+            cancel: Cancellation::default(),
+            report: Arc::default(),
         })
+    }
+
+    /// Scan the folder for the file finder. Not before it is used: an opened or
+    /// restored folder may be huge, or on a slow drive.
+    fn scan(&mut self) -> io::Result<()> {
+        let Some(root) = self.unread.take() else { return Ok(()) };
+        let mut feed = self.worker.feed();
+        let (cancel, wake) = (self.cancel.clone(), self.wake.clone());
+        let (scanning, report) = (self.scanning.clone(), self.report.clone());
+        self.scanning.store(true, Ordering::Release);
+        let folder = root.clone();
+        let spawned = thread::Builder::new().name("kwil-catalogue".into()).spawn(move || {
+            let result = catalogue::walk(&root, WalkLimits::default(), &cancel, |path| {
+                let label = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().into_owned();
+                if feed.push(path, label.into()).is_ok() { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+            });
+            *report.lock().unwrap() = Some(result);
+            scanning.store(false, Ordering::Release);
+            wake();
+        });
+        match spawned {
+            Ok(handle) => self.discovery = Some(handle),
+            Err(error) => {
+                self.scanning.store(false, Ordering::Release);
+                self.unread = Some(folder);
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// The finder is open and may still find more files.
+    pub fn is_scanning(&self) -> bool {
+        self.model.mode() == PaletteMode::Files && self.scanning.load(Ordering::Acquire)
     }
 
     pub fn model(&self) -> &Palette {
@@ -193,8 +217,11 @@ impl PaletteSession {
         Ok(None)
     }
 
-    fn submit(&self, request: Option<PaletteQuery>) -> Result<(), QueryError> {
+    fn submit(&mut self, request: Option<PaletteQuery>) -> Result<(), QueryError> {
         if let Some(request) = request {
+            if self.model.mode() == PaletteMode::Files && self.scan().is_err() {
+                return Err(QueryError::Stopped);
+            }
             self.worker.request(request)?;
         } else {
             self.worker.cancel_query();
@@ -215,6 +242,7 @@ impl PaletteSession {
         }
     }
 
+    /// Once, when the scan is done.
     pub fn take_discovery_report(&self) -> Option<WalkReport> {
         self.report.lock().unwrap().take()
     }
@@ -263,7 +291,13 @@ mod tests {
         });
         let mut host = PaletteSession::new(root.join("first"), wake.clone()).unwrap();
         let wait = |host: &mut PaletteSession, name: &str| {
+            // Commands and tabs do not need the files; the finder reads them.
+            for query in [">", "#", ":1"] {
+                host.open(query).unwrap();
+                assert!(host.unread.is_some() && host.discovery.is_none() && !host.is_scanning());
+            }
             host.open("").unwrap();
+            assert!(host.unread.is_none() && host.discovery.is_some());
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 host.worker_ready();
@@ -276,6 +310,10 @@ mod tests {
                 }
                 rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).unwrap();
             }
+            while host.take_discovery_report().is_none() {
+                rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).unwrap();
+            }
+            assert!(!host.is_scanning(), "the end of the scan is reported when it is over");
         };
         wait(&mut host, "alpha.txt");
         host.set_root(root.join("second"), wake).unwrap();

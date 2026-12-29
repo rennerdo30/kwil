@@ -26,6 +26,7 @@ mod file_prompt;
 mod window_placement;
 // Until ROOT adopts the file-type registration backend; then `mod filetypes_ui;`.
 mod filetypes_ui;
+mod folder_ui;
 mod font;
 #[cfg(all(windows, feature = "gpu"))]
 mod gpu_surface;
@@ -217,6 +218,7 @@ enum UserEvent {
     WrapReady,
     StartupFontReady,
     SearchReady,
+    FolderReady,
     WindowPlacementLoaded(Result<Option<window_placement::Placement>, String>),
     WindowPlacementProgress,
     #[cfg(windows)]
@@ -271,6 +273,7 @@ impl UserEvent {
             | Self::WrapReady
             | Self::StartupFontReady
             | Self::SearchReady
+            | Self::FolderReady
             | Self::PaletteReady
             | Self::ThemeReady
             | Self::SettingsPanelReady
@@ -318,6 +321,7 @@ impl UserEvent {
             Self::WrapReady => "WrapReady",
             Self::StartupFontReady => "StartupFontReady",
             Self::SearchReady => "SearchReady",
+            Self::FolderReady => "FolderReady",
             Self::WindowPlacementLoaded(_) => "WindowPlacementLoaded",
             Self::WindowPlacementProgress => "WindowPlacementProgress",
             #[cfg(windows)]
@@ -928,6 +932,7 @@ struct App {
     last_cursor_row: Option<u64>,
     last_bracket_rows: Option<[u64; 2]>,
     search_view: search_view::View,
+    folder: folder_ui::Host,
     goto: Option<palette_ui::GoToPrompt>,
     goto_epoch: u64,
     goto_reveal: Option<(kwil_view_model::SessionDocumentId, u64)>,
@@ -1156,6 +1161,7 @@ pub fn run_workspace_with_external_open(
                 last_cursor_row: None,
                 last_bracket_rows: None,
                 search_view: Default::default(),
+                folder: folder_ui::Host::new(&proxy),
                 goto: None,
                 goto_epoch: 0,
                 goto_reveal: None,
@@ -1763,7 +1769,7 @@ impl App {
         let title = self.title_state();
         let mut frame = tabs::frame(
             &self.view,
-            self.size,
+            self.layout(),
             &self.ui,
             self.ch(),
             self.settings.tabs.layout,
@@ -1771,7 +1777,6 @@ impl App {
             self.hover,
             title,
         );
-        frame.layout = self.layout();
         frame.drag = self.tab_drag.filter(|drag| drag.drop.is_some());
         let body = self.body_area();
         frame.geometry.body = body;
@@ -1864,6 +1869,9 @@ impl App {
         if self.search_view.dock.drag.is_some() {
             return CursorIcon::NsResize;
         }
+        if self.folder.drag.is_some() {
+            return CursorIcon::EwResize;
+        }
         if self.tab_drag.is_some_and(|drag| drag.drop.is_some()) {
             return CursorIcon::Grabbing;
         }
@@ -1933,6 +1941,13 @@ impl App {
                 CursorIcon::Default
             };
         }
+        if self.surface_at(pointer) == Layer::Folder {
+            return match self.folder.hover {
+                Some(folder_ui::Target::Edge) => CursorIcon::EwResize,
+                Some(folder_ui::Target::Row(_)) => CursorIcon::Pointer,
+                None => CursorIcon::Default,
+            };
+        }
         let modal = self.file_modal() || self.language_owns_input() || self.logs.is_open();
         let over_button = matches!(
             self.hover,
@@ -1961,7 +1976,7 @@ impl App {
     }
     fn update_hover(&mut self) {
         let (x, y) = self.pointer;
-        let lay = chrome::layout(self.size, &self.ui, self.settings.tabs.layout);
+        let lay = self.layout();
         let hover = if let Some(index) = self.menu.titles.iter().position(|title| title.contains(x, y)) {
             chrome::Hover::Title(index)
         } else if lay.strip.contains(x, y) {
@@ -2336,6 +2351,10 @@ impl App {
             self.update_file_prompt();
             return;
         }
+        // Before everything that is shown in place of the text.
+        if self.folder_key(ev) {
+            return;
+        }
         if self.compare_key(ev) {
             return;
         }
@@ -2457,6 +2476,9 @@ impl App {
                 match keys.feed_with_selection(chord) {
                     VimResult::Pending => return,
                     VimResult::Command(call) => {
+                        if !self.folder_admits(call.id, true) {
+                            return;
+                        }
                         if call.id == "mode.normal" && mode == kwil_core_commands::Mode::Normal && self.search_escape()
                         {
                             return;
@@ -2468,6 +2490,7 @@ impl App {
                             return;
                         }
                         if self.dispatch_logs(call.id)
+                            || self.dispatch_folder(call.id)
                             || self.dispatch_language(call.id)
                             || self.dispatch_search_call(&call)
                             || self.dispatch_settings(call.id)
@@ -2645,7 +2668,8 @@ impl App {
         if self.file_modal() || self.language_owns_input() {
             return;
         }
-        if self.hex_edit(&action) {
+        let id = if let input::Action::Command(id) = action { id } else { "edit.insert" };
+        if !self.folder_admits(id, true) || self.hex_edit(&action) {
             return;
         }
         let typed = matches!(action, input::Action::Text(_));
@@ -2662,6 +2686,7 @@ impl App {
         if self.dispatch_format(id)
             || self.dispatch_language(id)
             || self.dispatch_compare(id)
+            || self.dispatch_folder(id)
             || self.dispatch_logs(id)
             || self.dispatch_markdown(id)
             || self.dispatch_search(id)
@@ -2973,6 +2998,7 @@ impl App {
             self.search_area = None;
             self.pending.full = true;
         }
+        let folder = self.folder_frame();
         let rows = self.text_rows();
         let view_rows = self.content_rows();
         if view_rows != self.view.rows() {
@@ -3538,7 +3564,14 @@ impl App {
                 winit::dpi::PhysicalSize::new(caret.w as u32, caret.h as u32),
             );
         }
-        // Search surfaces come before the menus, which open above them.
+        // The side and bottom panels come before the menus, which open above.
+        if let (Some(area), Some(ui_font)) = (folder, self.ui_font.as_mut())
+            && (p.full || self.folder.dirty || content_restored)
+        {
+            let below_tabs = self.settings.tabs.layout == kwil_core_commands::settings::TabLayout::Vertical;
+            folder_ui::draw(&mut self.folder, pixels, w, ui_font, theme, &self.ui, area, below_tabs);
+            damage.push(area);
+        }
         if let Some(ui_font) = self.ui_font.as_mut() {
             self.search_view.unfocused = self.search_unfocused;
             let session = self.search.as_ref();
@@ -3587,6 +3620,7 @@ impl App {
         if let (Some(palette), Some(ui_font)) =
             (self.palette.as_ref().filter(|palette| palette.model().is_open()), self.ui_font.as_mut())
         {
+            self.palette_view.scanning = palette.is_scanning();
             self.palette_area = palette_view::draw(
                 palette.model(),
                 pixels,
@@ -3652,6 +3686,7 @@ impl App {
             spawn_ui_fallback(&self.proxy, id, ui_font.needs_symbols());
         }
         if let (Some(prompt), Some(ui_font)) = (self.goto.as_ref(), self.ui_font.as_mut()) {
+            self.palette_view.scanning = false;
             self.palette_area = palette_view::draw(
                 &prompt.model,
                 pixels,
@@ -5032,6 +5067,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.search_ready();
                 Damage::default()
             }
+            UserEvent::FolderReady => {
+                self.folder_ready();
+                return;
+            }
             UserEvent::CloseDialog(reply) => {
                 if !self.consume_close_dialog_notification(reply) {
                     return;
@@ -5093,15 +5132,17 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PaletteReady => {
                 let mut notice = false;
                 if let Some(palette) = &mut self.palette {
-                    let changed = palette.worker_ready();
-                    if let Some(report) = palette.take_discovery_report()
-                        && (report.errors > 0 || report.end != kwil_core_workspace::catalogue::WalkEnd::Complete)
-                    {
-                        notice = true;
-                        self.view.set_notice(format!(
-                            "File catalogue: {} files, {} skipped; {:?}",
-                            report.files, report.errors, report.end
-                        ));
+                    let mut changed = palette.worker_ready();
+                    if let Some(report) = palette.take_discovery_report() {
+                        // An empty list says "No matches" from now on.
+                        changed |= palette.model().is_open();
+                        if report.errors > 0 || report.end != kwil_core_workspace::catalogue::WalkEnd::Complete {
+                            notice = true;
+                            self.view.set_notice(format!(
+                                "File catalogue: {} files, {} skipped; {:?}",
+                                report.files, report.errors, report.end
+                            ));
+                        }
                     }
                     if changed {
                         self.palette_redraw();
@@ -5308,7 +5349,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.apply_language_mappings(language_mappings);
                 let font_changed = settings.font != self.settings.font;
                 let tabs_changed = settings.editor.tab_size != self.settings.editor.tab_size;
-                let layout_changed = settings.tabs.layout != self.settings.tabs.layout;
+                let layout_changed =
+                    settings.tabs.layout != self.settings.tabs.layout || settings.folder != self.settings.folder;
                 let keymap_changed =
                     settings.keymap != self.settings.keymap || settings.bindings != self.settings.bindings;
                 self.settings = *settings;
@@ -5329,6 +5371,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 self.search_settings_ready();
+                self.folder_sync();
                 self.view.set_editor_settings(&self.settings);
                 self.view.set_session_restore(self.settings.files.restore_session);
                 if layout_changed {
@@ -5634,6 +5677,7 @@ impl ApplicationHandler<UserEvent> for App {
                 {
                     if *state == ElementState::Pressed && *button == MouseButton::Left {
                         self.search_unfocus();
+                        self.folder_focus(false);
                         self.compare_click();
                     }
                     return;
@@ -5692,7 +5736,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = (position.x.max(0.0) as usize, position.y.max(0.0) as usize);
-                if self.search_dock_drag() {
+                if self.search_dock_drag() || self.folder_drag() {
                     self.update_pointer_cursor();
                     return;
                 }
@@ -5707,6 +5751,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.menu.state.is_open() {
                     self.menu_track();
                 }
+                self.folder_track();
                 self.search_hover();
                 if self.settings_open() {
                     self.settings_track();
@@ -5761,6 +5806,9 @@ impl ApplicationHandler<UserEvent> for App {
                     self.hex_cancel_input();
                     return;
                 }
+                if self.folder_contains(self.pointer) {
+                    return;
+                }
                 self.open_context();
                 self.update_pointer_cursor();
             }
@@ -5779,7 +5827,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if state == ElementState::Pressed && self.menu.state.is_open() && self.menu_mouse(el) {
                     return;
                 }
-                if state == ElementState::Released && self.search_dock_release() {
+                if state == ElementState::Released && (self.search_dock_release() || self.folder_release()) {
                     return;
                 }
                 if self.panels_button(state == ElementState::Pressed) {
@@ -5807,6 +5855,10 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                     if self.menu_mouse(el) {
+                        return;
+                    }
+                    if self.folder_mouse() {
+                        self.click_count.clear();
                         return;
                     }
                     let frame = self.tab_frame();
@@ -5889,7 +5941,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.user_event(el, UserEvent::DroppedFile(path));
             }
-            WindowEvent::Focused(true) => self.user_event(el, UserEvent::SessionChanged(remote::detect())),
+            WindowEvent::Focused(true) => {
+                // Files may have changed while another program was in front.
+                self.folder.list.refresh();
+                self.user_event(el, UserEvent::SessionChanged(remote::detect()));
+            }
             WindowEvent::Occluded(false) => self.apply(Damage { full: true, ..Default::default() }),
             WindowEvent::KeyboardInput { event, .. } => {
                 if !self.language_owns_input() && self.save_path.is_none() && self.menu_alt(&event) {
@@ -6028,6 +6084,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.close_context();
                 self.drag = None;
                 self.search_dock_release();
+                self.folder_release();
                 self.selecting = false;
                 self.click_count.clear();
                 self.composing = false;
@@ -6089,6 +6146,7 @@ impl ApplicationHandler<UserEvent> for App {
                         // Scrolls the list; selection, drafts and reviews stay put.
                         Layer::Settings if steps != 0 => self.settings_wheel(steps < 0),
                         Layer::Search => self.search_wheel(steps),
+                        Layer::Folder => self.folder_wheel(steps),
                         Layer::Palette => {
                             for _ in 0..steps.unsigned_abs().min(8) {
                                 self.palette_input(if steps < 0 {
@@ -6103,6 +6161,7 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 self.menu.alt_tap = false;
+
                 let (x, y) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (-f64::from(x) * 3.0, -f64::from(y) * 3.0),
                     MouseScrollDelta::PixelDelta(p) => (
@@ -6241,10 +6300,11 @@ impl App {
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
                 let Some(tabs::Drag { document, drop: Some(drop), .. }) = self.tab_drag.take() else { return false };
-                let (title, ch, kind, size) = (self.title_state(), self.ch(), self.settings.tabs.layout, self.size);
+                let (title, ch, kind) = (self.title_state(), self.ch(), self.settings.tabs.layout);
+                let layout = self.layout();
                 let (ui, font) = (&self.ui, &mut self.ui_font);
                 let shown = |view: &Workspace| {
-                    tabs::frame(view, size, ui, ch, kind, font.as_mut(), chrome::Hover::None, title).geometry
+                    tabs::frame(view, layout, ui, ch, kind, font.as_mut(), chrome::Hover::None, title).geometry
                 };
                 if let Err(error) = tabs::drop_tab(&mut self.view, document, drop, shown) {
                     self.view.set_notice(error.to_string());

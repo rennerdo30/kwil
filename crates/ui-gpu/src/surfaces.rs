@@ -16,13 +16,15 @@ pub(super) enum Layer {
     Menu,
     /// The Find card or the docked folder search.
     Search,
+    /// The list of the open folder.
+    Folder,
     Logs,
     /// The text and the window chrome.
     Page,
 }
 
 /// Topmost first: the reverse of the order in which `App::paint` draws them.
-pub(super) const TOP_DOWN: [Layer; 8] = [
+pub(super) const TOP_DOWN: [Layer; 9] = [
     Layer::Language,
     Layer::Context,
     Layer::Palette,
@@ -30,6 +32,7 @@ pub(super) const TOP_DOWN: [Layer; 8] = [
     Layer::Prompt,
     Layer::Menu,
     Layer::Search,
+    Layer::Folder,
     Layer::Logs,
 ];
 
@@ -39,8 +42,8 @@ pub(super) fn wheel_kind(surface: Layer) -> Option<u64> {
 }
 
 impl App {
-    /// An open surface that takes the pointer at `point`. All but the search
-    /// surface are modal for the pointer: they take the whole window.
+    /// An open surface that takes the pointer at `point`. All but the panels
+    /// beside the text are modal for the pointer: they take the whole window.
     fn surface_takes(&self, surface: Layer, point: (usize, usize)) -> bool {
         match surface {
             Layer::Language => self.language_owns_input(),
@@ -50,14 +53,15 @@ impl App {
             Layer::Prompt => self.save_path.is_some(),
             Layer::Menu => self.menu.state.is_open(),
             Layer::Search => self.search_panel.is_open() && self.search_area.is_some_and(|area| area.contains(point)),
+            Layer::Folder => self.folder_contains(point),
             Layer::Logs => self.logs.is_open(),
             Layer::Page => true,
         }
     }
     pub(super) fn surface_at(&self, point: (usize, usize)) -> Layer {
         let surface = TOP_DOWN.into_iter().find(|surface| self.surface_takes(*surface, point)).unwrap_or(Layer::Page);
-        // A drag that began in the text keeps the pointer, also over the search.
-        if surface == Layer::Search && self.selecting { Layer::Page } else { surface }
+        // A drag that began in the text keeps the pointer, also over the panels.
+        if matches!(surface, Layer::Search | Layer::Folder) && self.selecting { Layer::Page } else { surface }
     }
     /// Something is open above the search surface, over it or beside it.
     pub(super) fn search_covered(&self) -> bool {
@@ -150,6 +154,34 @@ mod tests {
         }
         app.pointer = (area.x + 5, area.y - 5);
         assert_eq!(app.surface_at(app.pointer), Layer::Page);
+        document_ui::fixtures::settle_app(app);
+    }
+
+    #[test]
+    fn nothing_over_the_folder_list_lets_the_pointer_through() {
+        let (mut app, _rx) = host("text");
+        app.folder.list.open(std::env::temp_dir().join("kwil-no-such-folder"), &[]).unwrap();
+        let area = app.folder_area().expect("the list is shown");
+        app.folder.painted = Some(area);
+        app.pointer = (area.x + area.w - 1, area.y + 40);
+        for (surface, open, close) in COVERS {
+            open(&mut app);
+            assert_eq!(app.surface_at(app.pointer), surface);
+            app.folder_track();
+            assert_eq!(app.folder.hover, None, "{surface:?} hides the hover");
+            assert!(!app.folder_mouse() && app.folder.drag.is_none(), "{surface:?} keeps the click");
+            assert!(!app.accessibility_admits_folder_row(), "{surface:?} is also in the way of a screen reader");
+            close(&mut app);
+            assert!(app.accessibility_admits_folder_row());
+            assert_eq!(app.surface_at(app.pointer), Layer::Folder);
+            app.folder_track();
+            assert!(app.folder.hover.is_some());
+            assert!(app.folder_mouse() && app.folder.drag.take().is_some(), "without a cover the edge can be dragged");
+        }
+        app.selecting = true;
+        assert_eq!(app.surface_at(app.pointer), Layer::Page, "a selection goes on over the list");
+        app.selecting = false;
+        app.folder.list.close();
         document_ui::fixtures::settle_app(app);
     }
 
