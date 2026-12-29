@@ -1346,6 +1346,36 @@ impl Editor {
         self.set_cursors(cursors, primary)
     }
 
+    /// Alt+click: add a cursor at `at`, or remove the one that is there.
+    /// The last cursor always stays.
+    pub fn toggle_cursor(&mut self, at: u64) -> io::Result<Damage> {
+        let mut cursors = self.cursors.clone();
+        let here = cursors.iter().position(|cursor| {
+            let selection = cursor.selection();
+            selection.contains(&at) || cursor.head == at
+        });
+        let primary = match here {
+            Some(_) if cursors.len() == 1 => return Ok(Damage::default()),
+            Some(index) => {
+                cursors.remove(index);
+                self.primary - usize::from(index < self.primary || self.primary == cursors.len())
+            }
+            None => {
+                cursors.push(Cursor::caret(at));
+                cursors.len() - 1
+            }
+        };
+        self.set_cursors(cursors, primary)
+    }
+
+    /// Escape: only the main cursor stays, with its selection.
+    pub fn single_cursor(&mut self) -> io::Result<Damage> {
+        if self.cursors.len() == 1 {
+            return Ok(Damage::default());
+        }
+        self.set_cursors(vec![self.primary_cursor().clone()], 0)
+    }
+
     pub fn column_selection(&mut self, a_row: u64, a_col: u64, h_row: u64, h_col: u64) -> io::Result<Damage> {
         if a_col.max(h_col) > text::WINDOW {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "box column exceeds bounded text window"));

@@ -46,6 +46,7 @@ mod markdown_diagram;
 mod markdown_images;
 mod markdown_ui;
 mod menu;
+mod mouse_ui;
 mod notification;
 mod palette_ui;
 mod palette_view;
@@ -877,6 +878,14 @@ impl ClickCount {
         self.last = None;
     }
 
+    /// A drag is not a click: the next press starts counting again.
+    fn drag(&mut self, pos: (usize, usize), slop: usize, selected: bool) {
+        let still = |start: (usize, usize)| pos.0.abs_diff(start.0) <= slop && pos.1.abs_diff(start.1) <= slop;
+        if selected || self.last.is_some_and(|(_, start, _)| !still(start)) {
+            self.clear();
+        }
+    }
+
     fn register(&mut self, now: std::time::Instant, pos: (usize, usize), slop: usize) -> u8 {
         let count = match self.last {
             Some((at, prev, prev_count))
@@ -991,6 +1000,9 @@ struct App {
     ime_destination: Option<ime::Destination>,
     selecting: bool,
     aids: kwil_view_model::editing_aids::EditingAids,
+    box_drag: Option<mouse_ui::BoxDrag>,
+    text_drag: mouse_ui::TextDrag,
+    edge_scroll_at: Option<std::time::Instant>,
     close_pending: bool,
     save_path: Option<String>,
     file_dialogs: file_dialog::Dialogs,
@@ -1220,6 +1232,9 @@ pub fn run_workspace_with_external_open(
                 ime_destination: None,
                 selecting: false,
                 aids: Default::default(),
+                box_drag: None,
+                text_drag: Default::default(),
+                edge_scroll_at: None,
                 close_pending: false,
                 save_path: None,
                 file_dialogs: file_dialog::Dialogs::default(),
@@ -1860,6 +1875,9 @@ impl App {
         if self.tab_drag.is_some_and(|drag| drag.drop.is_some()) {
             return CursorIcon::Grabbing;
         }
+        if self.selecting && !self.view.hex_active() && self.surface_at(pointer) == Layer::Page {
+            return CursorIcon::Text;
+        }
         if self.context.is_open() {
             return if self.context.interactive_at(pointer) { CursorIcon::Pointer } else { CursorIcon::Default };
         }
@@ -2448,10 +2466,22 @@ impl App {
                     kwil_core_commands::Context::Editor
                 });
                 use kwil_core_commands::vim::VimResult;
+                let chord_begun = keys.is_pending();
+                let mode = keys.mode();
                 match keys.feed_with_selection(chord) {
                     VimResult::Pending => return,
                     VimResult::Command(call) => {
-                        if !self.folder_admits(call.id, true) || self.dispatch_hex(call.id) {
+                        if !self.folder_admits(call.id, true) {
+                            return;
+                        }
+                        if call.id == "mode.normal"
+                            && mode == kwil_core_commands::Mode::Normal
+                            && self.several_cursors()
+                            && self.search_escape()
+                        {
+                            return;
+                        }
+                        if self.dispatch_hex(call.id) {
                             return;
                         }
                         if self.logs.owns_body() && call.id.starts_with("edit.") {
@@ -2528,6 +2558,16 @@ impl App {
                     VimResult::Unbound => {
                         let suppressed = keys.suppresses_fallback();
                         let fallback = Self::unbound_key(keys, &ev.logical_key, ev.text, self.mods);
+                        if matches!(ev.logical_key, Key::Named(NamedKey::Escape))
+                            && !suppressed
+                            && !chord_begun
+                            && self.several_cursors()
+                        {
+                            if !self.search_escape() {
+                                self.edit(input::Action::Command("edit.singleCursor"));
+                            }
+                            return;
+                        }
                         if self.view.hex_active() {
                             if suppressed {
                                 return;
@@ -2782,6 +2822,11 @@ impl App {
         self.dispatch_file("file.save");
     }
 
+    /// Pointer travel that still counts as staying in place.
+    fn click_slop(&self) -> usize {
+        (4.0 * self.ui.scale).round().max(1.0) as usize
+    }
+
     fn place_caret(&mut self, extend: bool) {
         if self.hex_pointer(extend) {
             return;
@@ -2791,13 +2836,11 @@ impl App {
             return;
         }
         let body = self.body_area();
-        let Some(font) = &self.font else {
-            return;
-        };
+        let (cw, ch) = self.grid();
         let row = self.view.top()
-            + (self.pointer.1.saturating_sub(body.y) / font.ch).min(self.view.rows().saturating_sub(1)) as u64;
+            + (self.pointer.1.saturating_sub(body.y) / ch).min(self.view.rows().saturating_sub(1)) as u64;
         let screen_row = row.saturating_sub(self.view.top()) as usize;
-        let column = self.pointer.0.saturating_sub(body.x + self.text_start_px(font.cw)) / font.cw;
+        let column = self.pointer.0.saturating_sub(body.x + self.text_start_px(cw)) / cw;
         let columns = self.columns() as usize;
         let bytes = self.view.line(screen_row).unwrap_or_default();
         let cells = text::cells(bytes, columns, self.settings.editor.tab_size as usize);
@@ -4823,11 +4866,13 @@ impl ApplicationHandler<UserEvent> for App {
         self.sync_caption();
         self.sync_close_dialog();
         self.resume_external_open();
+        self.edge_scroll(std::time::Instant::now());
         // No timer survives a consumed resize. This is a dirty-geometry wake,
         // never a recurring animation/idle frame source.
         self.search_pace_due(std::time::Instant::now());
         let paced = self.search_view.dock.pace.due;
-        let next = self.resize_ready_at.into_iter().chain(self.smooth_scroll.next).chain(paced).min();
+        let timers = [self.resize_ready_at, self.smooth_scroll.next, self.edge_scroll_at, paced];
+        let next = timers.into_iter().flatten().min();
         el.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
     fn resumed(&mut self, el: &ActiveEventLoop) {
@@ -5719,7 +5764,7 @@ impl ApplicationHandler<UserEvent> for App {
                     };
                     self.scroll_bar(drag.vertical, drag.position(pixel));
                 } else if self.selecting {
-                    self.place_caret(true);
+                    self.text_drag_to();
                 }
                 if self.drag.is_some() {
                     self.view.checkpoint_session();
@@ -5837,44 +5882,11 @@ impl ApplicationHandler<UserEvent> for App {
                         self.click_count.clear();
                         return;
                     }
-                    self.pointer_down();
-                    let body = self.body_area();
-                    if self.drag.is_none()
-                        && body.contains(self.pointer.0, self.pointer.1)
-                        && self.pointer.0 - body.x < body.width.saturating_sub(self.ui.bar)
-                        && self.pointer.1 - body.y < self.bars().0.length
-                    {
-                        if self.mods.shift_key() || self.view.hex_active() {
-                            self.click_count.clear();
-                            self.selecting = !self.view.hex_active() || !self.view.document_busy(self.view.active_id());
-                            self.place_caret(self.mods.shift_key());
-                        } else {
-                            let slop = (4.0 * self.ui.scale).round().max(1.0) as usize;
-                            let clicks = self.click_count.register(std::time::Instant::now(), self.pointer, slop);
-                            match clicks {
-                                2 => {
-                                    self.selecting = false;
-                                    self.place_caret(false);
-                                    self.edit(input::Action::Command("edit.selectWord"));
-                                }
-                                3 => {
-                                    self.selecting = false;
-                                    self.place_caret(false);
-                                    self.edit(input::Action::Command("edit.selectLine"));
-                                }
-                                _ => {
-                                    self.selecting = true;
-                                    self.place_caret(false);
-                                }
-                            }
-                        }
-                    } else {
-                        self.click_count.clear();
-                    }
+                    self.text_press();
                     self.view.checkpoint_session();
                 } else {
                     let dragged = self.drag.take().is_some();
-                    self.selecting = false;
+                    self.text_release();
                     if dragged {
                         // Repaint the thumb in its resting colour.
                         self.apply(Damage { status: true, ..Default::default() });
@@ -6562,6 +6574,22 @@ impl App {
 #[cfg(test)]
 mod input_ux_tests {
     use super::*;
+
+    #[test]
+    fn a_press_where_a_drag_began_is_a_single_click() {
+        let mut cc = ClickCount::default();
+        let t0 = std::time::Instant::now();
+        assert_eq!(cc.register(t0, (100, 100), 4), 1);
+        cc.drag((102, 101), 4, false);
+        assert_eq!(cc.register(t0, (100, 100), 4), 2, "a trembling hand still double-clicks");
+        cc.clear();
+        cc.register(t0, (100, 100), 4);
+        cc.drag((160, 100), 4, false);
+        cc.drag((100, 100), 4, false);
+        assert_eq!(cc.register(t0, (100, 100), 4), 1, "back at the start after a drag");
+        cc.drag((103, 100), 4, true);
+        assert_eq!(cc.register(t0, (100, 100), 4), 1, "a drag inside the slop that selected text");
+    }
 
     #[test]
     fn click_count_tracks_double_and_triple_clicks_with_timeout_and_slop() {

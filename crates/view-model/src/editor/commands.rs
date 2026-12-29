@@ -46,6 +46,7 @@ impl Editor {
             "edit.selectNextMatch" => return self.add_next_occurrence(1 << 20),
             "edit.addCursorAbove" => self.add_cursor_vertical(false)?,
             "edit.addCursorBelow" => self.add_cursor_vertical(true)?,
+            "edit.singleCursor" => self.single_cursor()?,
             "edit.addCursor" => {
                 let Some(cursor) = args.cursor.clone() else {
                     return Ok(message("addCursor requires a cursor"));
@@ -289,6 +290,10 @@ impl Editor {
             }
             "mode.normal" => {
                 self.finish_insert();
+                // The first Escape leaves the mode, the next one the other cursors.
+                if self.mode == Mode::Normal {
+                    self.single_cursor()?;
+                }
                 self.mode = Mode::Normal;
                 let cursors = self.cursors.iter().map(|c| Cursor::caret(c.head)).collect();
                 Ok(applied(self.set_cursors(cursors, self.primary)?))

@@ -391,6 +391,27 @@ fn overrides_add_rebind_unbind_and_validate_atomically() {
 }
 
 #[test]
+fn escape_ends_a_begun_vim_command_before_anything_else() {
+    let mut engine = KeymapEngine::new(Preset::Vim, &[binding("z z", "edit.copy", None, None)]).unwrap();
+    for begun in ["d", "3", "\"", "g", "2d3", "\"a", "z"] {
+        for key in begun.chars() {
+            assert_eq!(engine.feed(chord(&key.to_string())), VimResult::Pending, "{begun}");
+        }
+        assert!(engine.is_pending(), "{begun}");
+        assert_eq!(engine.feed(chord("escape")), VimResult::Pending, "{begun}: only the command ends");
+        assert!(!engine.is_pending(), "{begun}");
+        assert!(matches!(engine.feed(chord("escape")), VimResult::Command(c) if c.id == "mode.normal"), "{begun}");
+    }
+    for mode in ["i", "v", "v3"] {
+        for key in mode.chars() {
+            engine.feed(chord(&key.to_string()));
+        }
+        assert!(matches!(engine.feed(chord("escape")), VimResult::Command(c) if c.id == "mode.normal"), "{mode}");
+        assert_eq!(engine.mode(), Mode::Normal);
+    }
+}
+
+#[test]
 fn resolution_handles_sequences_contexts_modes_and_prefix_conflicts() {
     let map = Keymap::default()
         .with_overrides(&[

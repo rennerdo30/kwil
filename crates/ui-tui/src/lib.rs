@@ -2369,7 +2369,9 @@ fn key(
     preset: Preset,
 ) -> KeyResult {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let mut chord_begun = false;
     if let Some(chord) = chord(k) {
+        chord_begun = keys.is_pending();
         match keys.feed_with_selection(chord) {
             VimResult::Pending => return KeyResult::Changed(false),
             VimResult::Command(call) => {
@@ -2395,6 +2397,9 @@ fn key(
     let command = match k.code {
         KeyCode::Char('q' | 'Q') if ctrl => return KeyResult::Quit,
         KeyCode::Char('s' | 'S') if ctrl => return KeyResult::Save(None),
+        KeyCode::Esc if !chord_begun && view.editor().is_some_and(|editor| editor.cursors().len() > 1) => {
+            "edit.singleCursor"
+        }
         KeyCode::Esc => return KeyResult::Cancel,
         KeyCode::Char('z' | 'Z') if ctrl && k.modifiers.contains(KeyModifiers::SHIFT) => "edit.redo",
         KeyCode::Char('z') if ctrl => "edit.undo",
@@ -3333,6 +3338,25 @@ mod tests {
         sender.send(Ok(())).unwrap();
         retry_pending_shutdown(Duration::from_millis(100)).unwrap();
         ensure_shutdown_idle().unwrap();
+    }
+
+    #[test]
+    fn escape_goes_back_to_one_cursor_after_a_begun_shortcut() {
+        let mut view = View::new(None);
+        view.set_rows(3);
+        execute(&mut view, "edit.insert", Some("one\ntwo".into()), false, Duration::ZERO);
+        let cursors = [0, 4].map(kwil_view_model::Cursor::caret).to_vec();
+        view.editor_mut().unwrap().set_cursors(cursors, 1).unwrap();
+        let mut keys = KeymapEngine::new(Preset::VsCode, &[]).unwrap();
+        let mut press = |view: &mut View, code, modifiers| {
+            key(view, KeyEvent::new(code, modifiers), Duration::ZERO, &mut keys, Preset::VsCode)
+        };
+        press(&mut view, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert!(matches!(press(&mut view, KeyCode::Esc, KeyModifiers::NONE), KeyResult::Cancel));
+        assert_eq!(view.editor().unwrap().cursors().len(), 2);
+        press(&mut view, KeyCode::Esc, KeyModifiers::NONE);
+        assert_eq!(view.editor().unwrap().cursors(), [kwil_view_model::Cursor::caret(4)]);
+        assert!(matches!(press(&mut view, KeyCode::Esc, KeyModifiers::NONE), KeyResult::Cancel));
     }
 
     #[test]
