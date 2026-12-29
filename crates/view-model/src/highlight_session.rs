@@ -460,23 +460,28 @@ impl HighlightSession {
             if result.key == key {
                 self.last_detection = Some(result.detection);
                 self.results.retain(|result| result.key == key);
+                let new = result.highlights.requested.clone();
                 self.results.push(result);
                 for (row, metadata) in page.rows().iter().enumerate() {
-                    let mut styles = Vec::new();
+                    let line = metadata.source_coverage.start as usize..metadata.source_coverage.end as usize;
+                    if new.end <= line.start || new.start >= line.end {
+                        continue;
+                    }
+                    let atoms = page.atoms(row);
+                    let mut styles: Vec<(Range<usize>, _)> = Vec::new();
                     for result in &self.results {
-                        let requested = &result.highlights.requested;
-                        if requested.end as u64 <= metadata.source_coverage.start
-                            || requested.start as u64 >= metadata.source_coverage.end
-                        {
-                            continue;
-                        }
-                        for atom in page.atoms(row).iter().filter(|atom| atom.kind != AtomKind::Opaque) {
-                            let spans = &result.highlights.spans;
-                            let first = spans.partition_point(|span| span.range.end as u64 <= atom.source.start);
-                            for span in
-                                spans[first..].iter().take_while(|span| (span.range.start as u64) < atom.source.end)
-                            {
-                                styles.push((usize::from(atom.cells.start)..usize::from(atom.cells.end), span.class));
+                        let spans = &result.highlights.spans;
+                        let first = spans.partition_point(|span| span.range.end <= line.start);
+                        for span in spans[first..].iter().take_while(|span| span.range.start < line.end) {
+                            let Some(cells) = atoms.cells_of(span.range.start as u64..span.range.end as u64) else {
+                                continue;
+                            };
+                            let cells = usize::from(cells.start)..usize::from(cells.end);
+                            match styles.last_mut() {
+                                Some((last, class)) if *class == span.class && last.end == cells.start => {
+                                    last.end = cells.end;
+                                }
+                                _ => styles.push((cells, span.class)),
                             }
                         }
                     }
@@ -777,15 +782,17 @@ fn prepared_windows(page: &LayoutPage) -> Result<Vec<Range<usize>>, WrapError> {
     // prefix when the page could not admit every non-opaque atom for syntax.
     let mut window = 0;
     for row in 0..page.rows().len() {
-        for atom in page.atoms(row).iter().filter(|atom| atom.kind != AtomKind::Opaque) {
-            while window < windows.len() && windows[window].end as u64 <= atom.source.start {
-                window += 1;
-            }
-            if windows
-                .get(window)
-                .is_none_or(|range| range.start as u64 > atom.source.start || (range.end as u64) < atom.source.end)
-            {
-                return Err(WrapError::Admission("prepared syntax omits normal atom coverage"));
+        for stretch in page.atoms(row).stretches().filter(|stretch| stretch.kind != AtomKind::Opaque) {
+            // Windows touch each other where one of them is full.
+            let mut at = stretch.source.start;
+            while at < stretch.source.end {
+                while window < windows.len() && windows[window].end as u64 <= at {
+                    window += 1;
+                }
+                let Some(range) = windows.get(window).filter(|range| range.start as u64 <= at) else {
+                    return Err(WrapError::Admission("prepared syntax omits normal atom coverage"));
+                };
+                at = range.end as u64;
             }
         }
     }

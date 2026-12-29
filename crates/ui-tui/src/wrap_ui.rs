@@ -2050,8 +2050,8 @@ mod tests {
         let mut fixture = Fixture::new(text.as_bytes(), 1, 3);
         fixture.fill();
         let page = fixture.host().page().unwrap();
-        assert_eq!(page.atoms(0)[0].kind, AtomKind::Opaque);
-        let source = page.atoms(0)[0].source.clone();
+        assert_eq!(page.atoms(0).first().unwrap().kind, AtomKind::Opaque);
+        let source = page.atoms(0).first().unwrap().source.clone();
         assert!(source.end - source.start > 256);
         assert!(fixture.host().check_syntax_request(source.clone(), 0).is_err());
         assert!(fixture.host().check_syntax_request(0..1, 1).is_err());

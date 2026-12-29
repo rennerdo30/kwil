@@ -3,6 +3,8 @@
 //! ROOT hooks: `pub mod visual_rows; pub mod wrap_session;` in lib.rs. Raw
 //! `View::line/line_source` are deliberately not changed. Wrapped renderers use
 //! `LayoutPage::rows/atoms/syntax_windows`, never re-layout display payloads.
+#[path = "visual_atoms.rs"]
+mod atoms;
 #[path = "visual_task.rs"]
 pub mod task;
 
@@ -11,6 +13,10 @@ use crate::grid::{GraphemeStep, GraphemeStepper};
 use kwil_core_text::Snapshot;
 // Public source-contract types let frontend fixtures implement concrete query
 // adapters without adding a core-text dependency or altering manifests.
+#[cfg(test)]
+use atoms::NewAtom;
+pub use atoms::{AtomIter, AtomKind, Atoms, PaintAtom};
+use atoms::{RowText, Run};
 pub use kwil_core_text::compare_input::{InputError, LineSpan, Rank, ReadWork, Terminator};
 use std::{
     fmt, io,
@@ -33,7 +39,6 @@ pub const MAX_ROWS: usize = 4096;
 pub const SOURCE_WINDOW: usize = 64 * 1024;
 pub const DISPLAY_BYTES: usize = 256;
 pub const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
-pub const MAX_ATOMS: usize = 262_144;
 pub const MAX_OVERSCAN: usize = 8;
 pub const MAX_CHECKPOINTS: usize = 4096;
 pub const MAX_CHECKPOINT_BYTES: usize = 1024 * 1024;
@@ -284,6 +289,15 @@ impl<T> AccountedVec<T> {
         self.aggregate_charge = aggregate_charge;
         Ok(())
     }
+    pub(crate) fn extend(&mut self, values: &[T]) -> WrapResult<()>
+    where
+        T: Copy,
+    {
+        let length = self.data.len().checked_add(values.len());
+        self.reserve_len(length.ok_or(WrapError::Admission("record count overflow"))?)?;
+        self.data.extend_from_slice(values);
+        Ok(())
+    }
     pub(crate) fn push(&mut self, value: T) -> WrapResult<()> {
         self.reserve_len(self.data.len().checked_add(1).ok_or(WrapError::Admission("record count overflow"))?)?;
         self.data.push(value);
@@ -371,54 +385,6 @@ pub struct TopAnchor {
     pub affinity: CaretAffinity,
     pub intra_row_offset: u16,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AtomKind {
-    Normal,
-    InvalidByte,
-    Opaque,
-}
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PaintAtom {
-    pub source: Range<u64>,
-    pub cells: Range<u16>,
-    pub kind: AtomKind,
-    payload: [u8; DISPLAY_BYTES],
-    payload_len: u16,
-    whitespace: bool,
-    tab: bool,
-    byte_exact: bool,
-}
-impl PaintAtom {
-    pub fn text(&self) -> &str {
-        std::str::from_utf8(&self.payload[..usize::from(self.payload_len)]).expect("prepared UTF-8 payload")
-    }
-    pub fn is_tab(&self) -> bool {
-        self.tab
-    }
-    pub fn is_whitespace(&self) -> bool {
-        self.whitespace
-    }
-    /// Compatibility for a CURRENT byte cursor produced by scalar Left/Right.
-    /// It does not authorize hits or NEW navigation targets inside a cluster.
-    pub fn known_caret_cell(&self, byte: u64) -> Option<u16> {
-        if byte == self.source.start {
-            return Some(self.cells.start);
-        }
-        if byte == self.source.end {
-            return Some(self.cells.end);
-        }
-        if byte < self.source.start
-            || byte > self.source.end
-            || self.kind != AtomKind::Normal
-            || !self.byte_exact
-            || self.source.end - self.source.start != u64::from(self.payload_len)
-        {
-            return None;
-        }
-        let local = usize::try_from(byte - self.source.start).ok()?;
-        self.text().is_char_boundary(local).then_some(self.cells.start)
-    }
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VisualRow {
     pub logical_line: u64,
@@ -426,7 +392,9 @@ pub struct VisualRow {
     pub continuation: bool,
     pub hard_line_end: bool,
     pub ordinal_in_line: u64,
-    pub atoms: Range<usize>,
+    /// Where the page keeps the characters of this row.
+    runs: Range<usize>,
+    text: Range<usize>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VisualPoint {
@@ -450,7 +418,8 @@ pub struct LayoutPage {
     pub key: LayoutKey,
     pub anchor: TopAnchor,
     rows: AccountedVec<VisualRow>,
-    atoms: AccountedVec<PaintAtom>,
+    runs: AccountedVec<Run>,
+    text: AccountedVec<u8>,
     syntax: AccountedVec<Range<u64>>,
     pub at_start: bool,
     pub at_end: bool,
@@ -470,11 +439,61 @@ impl fmt::Debug for LayoutPage {
     }
 }
 impl LayoutPage {
+    fn append(&mut self, row: &BuiltRow) -> WrapResult<()> {
+        let (runs, text) = (self.runs.len(), self.text.len());
+        self.runs.extend(&row.text.runs)?;
+        self.text.extend(&row.text.text)?;
+        let (runs, text) = (runs..self.runs.len(), text..self.text.len());
+        self.rows.push(VisualRow { runs, text, ..row.row.clone() })
+    }
+    /// The readable text in as few windows as possible: an opaque cluster ends
+    /// one, and so does its size. Rows follow each other without a hole, so only
+    /// line breaks lie between two of them, and one window for all rows is one
+    /// request instead of one per line.
+    fn find_syntax(&mut self) -> WrapResult<()> {
+        let mut windows: Vec<Range<u64>> = Vec::new();
+        let (mut bytes, mut joined) = (0, false);
+        'rows: for row in 0..self.rows.len() {
+            for stretch in self.atoms(row).stretches() {
+                if stretch.kind == AtomKind::Opaque {
+                    joined = false;
+                    continue;
+                }
+                // All of it at once, or atom by atom up to where a window ends.
+                let fits = windows.last().is_some_and(|window| {
+                    joined
+                        && stretch.source.end - window.start <= SOURCE_WINDOW as u64
+                        && bytes + (stretch.source.end - window.end) <= MAX_SYNTAX_BYTES as u64
+                });
+                let step = if fits { stretch.source.end - stretch.source.start } else { stretch.bytes };
+                let mut at = stretch.source.start;
+                while at < stretch.source.end {
+                    let end = at + step;
+                    let from = windows.last().filter(|_| joined).map_or(at, |window| window.end);
+                    if bytes + (end - from) > MAX_SYNTAX_BYTES as u64 {
+                        break 'rows;
+                    }
+                    let full = windows.len() == MAX_SYNTAX_WINDOWS;
+                    match windows.last_mut() {
+                        Some(window) if joined && end - window.start <= SOURCE_WINDOW as u64 => window.end = end,
+                        _ if full => break 'rows,
+                        _ => windows.push(at..end),
+                    }
+                    bytes += end - from;
+                    (at, joined) = (end, true);
+                }
+            }
+        }
+        windows.into_iter().try_for_each(|window| self.syntax.push(window))
+    }
     pub fn rows(&self) -> &[VisualRow] {
         &self.rows
     }
-    pub fn atoms(&self, row: usize) -> &[PaintAtom] {
-        self.rows.get(row).map_or(&[], |r| &self.atoms[r.atoms.clone()])
+    pub fn atoms(&self, row: usize) -> Atoms<'_> {
+        let columns = self.key.geometry.columns;
+        self.rows.get(row).map_or(Atoms::EMPTY, |row| {
+            Atoms::new(&self.runs[row.runs.clone()], &self.text[row.text.clone()], row.source_coverage.start, columns)
+        })
     }
     /// Zero-based column of `point` in its logical line, as the unwrapped view
     /// counts it: tab stops run on across wrapped rows. None when the line
@@ -512,7 +531,7 @@ impl LayoutPage {
         Ok(())
     }
     pub fn retained_bytes(&self) -> usize {
-        self._header.bytes + self.rows.bytes() + self.atoms.bytes() + self.syntax.bytes()
+        self._header.bytes + self.rows.bytes() + self.runs.bytes() + self.text.bytes() + self.syntax.bytes()
     }
     #[cfg(test)]
     pub(crate) fn aggregate_bytes(&self) -> usize {
@@ -589,10 +608,7 @@ impl LayoutPage {
     }
     /// Allocation-free selection/search painting, including opaque atom overlap.
     pub fn selection_cells(&self, row: usize, source: Range<u64>) -> impl Iterator<Item = Range<u16>> + '_ {
-        self.atoms(row)
-            .iter()
-            .filter(move |a| source.start < source.end && source.start < a.source.end && a.source.start < source.end)
-            .map(|a| a.cells.clone())
+        self.atoms(row).cells_of(source).into_iter()
     }
     pub fn scroll_extent(&self, source_total: u64) -> ScrollExtent {
         ScrollExtent { source_position: self.anchor.source_byte, source_total, exact_visual_total: false }
@@ -650,8 +666,7 @@ impl PageView<'_> {
             if selected.end < coverage.start || selected.start > coverage.end {
                 return None;
             }
-            let mut cells = self.page.selection_cells(row, selected);
-            let cells = cells.next().map(|first| first.start..cells.last().map_or(first.end, |last| last.end));
+            let cells = self.page.atoms(row).cells_of(selected);
             let caret = self
                 .page
                 .source_to_screen(cursor.head, cursor.head_affinity)
@@ -666,18 +681,10 @@ impl PageView<'_> {
         let (Some(new_row), Some(old_row)) = (self.page.rows().get(row), old.page.rows().get(before)) else {
             return false;
         };
-        let (atoms, old_atoms) = (self.page.atoms(row), old.page.atoms(before));
         let active = self.active(row);
         new_row.logical_line == old_row.logical_line
             && new_row.continuation == old_row.continuation
-            && atoms.len() == old_atoms.len()
-            && atoms.iter().zip(old_atoms).all(|(a, b)| {
-                a.cells == b.cells
-                    && a.kind == b.kind
-                    && a.tab == b.tab
-                    && a.whitespace == b.whitespace
-                    && a.text() == b.text()
-            })
+            && self.page.atoms(row).looks_like(&old.page.atoms(before))
             && active.is_some()
             && active == old.active(before)
             && self.marks(row).eq(old.marks(before))
@@ -1102,6 +1109,8 @@ pub struct LayoutEngine {
     chunk_limit: usize,
     checkpoint_capacity: usize,
     page_allocation: Option<AllocationBudget>,
+    /// The storage of the row that was built last.
+    spare: Option<RowText>,
     _scratch: AllocationCharge,
 }
 impl LayoutEngine {
@@ -1127,8 +1136,18 @@ impl LayoutEngine {
             chunk_limit,
             checkpoint_capacity,
             page_allocation: None,
+            spare: None,
             _scratch: scratch,
         })
+    }
+    fn row_text(&mut self) -> WrapResult<RowText> {
+        match self.spare.take() {
+            Some(mut row) => {
+                row.clear();
+                Ok(row)
+            }
+            None => RowText::new(&self.budget),
+        }
     }
     pub fn checkpoint_count(&self) -> usize {
         self.checkpoints.len()
@@ -1189,7 +1208,7 @@ impl LayoutEngine {
         valid: bool,
         column: usize,
         geometry: LayoutGeometry,
-    ) -> WrapResult<PaintAtom> {
+    ) -> WrapResult<NewAtom> {
         let mut payload = [0; DISPLAY_BYTES];
         let mut length: u16;
         let mut kind = AtomKind::Normal;
@@ -1226,7 +1245,7 @@ impl LayoutEngine {
             }
         };
         let end = column.checked_add(width).ok_or(WrapError::Admission("cell overflow"))?;
-        Ok(PaintAtom {
+        Ok(NewAtom {
             source: range,
             cells: column as u16..end.min(u16::MAX as usize) as u16,
             kind,
@@ -1241,10 +1260,7 @@ impl LayoutEngine {
     fn row(&mut self, reader: &mut Reader<'_>, cp: Checkpoint) -> WrapResult<BuiltRow> {
         let geometry = self.key.expect("prepared key").geometry;
         let line = Self::line_bounds(reader, cp.logical_line)?;
-        let mut atoms = match &self.page_allocation {
-            Some(aggregate) => AccountedVec::with_aggregate(&self.budget, aggregate, MAX_COLUMNS + 1, MAX_PAGE_BYTES)?,
-            None => AccountedVec::new(&self.budget, MAX_COLUMNS + 1, MAX_PAGE_BYTES)?,
-        };
+        let mut atoms = RowText::new(&self.budget)?;
         let mut stream = ClusterStream::new(cp.byte, line.end)?;
         let (mut column, mut whitespace_break) = (0usize, None);
         let mut end = cp.byte;
@@ -1253,9 +1269,9 @@ impl LayoutEngine {
             let next_column = usize::from(atom.cells.end);
             if next_column > usize::from(geometry.columns) && !atoms.is_empty() {
                 if !atom.whitespace
-                    && let Some((count, byte)) = whitespace_break
+                    && let Some((mark, byte)) = whitespace_break
                 {
-                    atoms.data.truncate(count);
+                    atoms.back_to(mark);
                     end = byte;
                 }
                 break;
@@ -1263,17 +1279,13 @@ impl LayoutEngine {
             end = atom.source.end;
             column = next_column;
             let white = atom.whitespace;
-            atoms.push(atom)?;
+            atoms.push(&atom)?;
             if white {
-                whitespace_break = Some((atoms.len(), end));
+                whitespace_break = Some((atoms.mark(), end));
             }
             if column > usize::from(geometry.columns) {
                 break;
             }
-        }
-        // Clipping does not change the original source atom's endpoints.
-        for atom in &mut atoms.data {
-            atom.cells.end = atom.cells.end.min(geometry.columns);
         }
         let row = VisualRow {
             logical_line: cp.logical_line,
@@ -1281,13 +1293,14 @@ impl LayoutEngine {
             continuation: cp.byte != line.start,
             hard_line_end: end == line.end,
             ordinal_in_line: cp.ordinal,
-            atoms: 0..atoms.len(),
+            runs: 0..0,
+            text: 0..0,
         };
         if end == cp.byte && cp.byte != line.end {
             return Err(WrapError::Invalid("wrap failed to advance"));
         }
         self.remember(cp)?;
-        Ok(BuiltRow { row, atoms })
+        Ok(BuiltRow { row, text: atoms, columns: geometry.columns })
     }
     #[cfg(test)]
     fn next_checkpoint(reader: &Reader<'_>, row: &VisualRow) -> Option<Checkpoint> {
@@ -1393,7 +1406,8 @@ impl LayoutEngine {
             key,
             anchor,
             rows: AccountedVec::with_aggregate(&self.budget, &aggregate, MAX_ROWS + 2 * MAX_OVERSCAN, MAX_PAGE_BYTES)?,
-            atoms: AccountedVec::with_aggregate(&self.budget, &aggregate, MAX_ATOMS, MAX_PAGE_BYTES)?,
+            runs: AccountedVec::with_aggregate(&self.budget, &aggregate, MAX_PAGE_BYTES, MAX_PAGE_BYTES)?,
+            text: AccountedVec::with_aggregate(&self.budget, &aggregate, MAX_PAGE_BYTES, MAX_PAGE_BYTES)?,
             syntax: AccountedVec::with_aggregate(
                 &self.budget,
                 &aggregate,
@@ -1417,14 +1431,7 @@ impl LayoutEngine {
         page.anchor.affinity = CaretAffinity::Downstream;
         page.at_start = page.anchor.source_byte == 0;
         for _ in 0..key.geometry.rows {
-            page.rows.reserve_len(page.rows.len() + 1)?;
-            page.atoms.reserve_len(
-                page.atoms.len().checked_add(row.atoms.len()).ok_or(WrapError::Admission("page atom overflow"))?,
-            )?;
-            let first = page.atoms.len();
-            page.atoms.data.append(&mut row.atoms.data);
-            row.row.atoms = first..page.atoms.len();
-            page.rows.data.push(row.row);
+            page.append(&row)?;
             let last = page.rows.last().expect("appended row");
             if last.hard_line_end && last.logical_line + 1 == source.line_count() {
                 page.at_end = true;
@@ -1437,31 +1444,31 @@ impl LayoutEngine {
         }
         let mut syntax_bytes = 0usize;
         let mut joined = false;
-        for atom in &page.atoms.data {
-            if atom.kind == AtomKind::Opaque {
+        let atoms = (0..page.rows.len()).flat_map(|row| page.atoms(row)).map(|atom| (atom.source, atom.kind));
+        for (source, kind) in atoms.collect::<Vec<_>>() {
+            if kind == AtomKind::Opaque {
                 joined = false;
                 continue;
             }
-            let from = page.syntax.last().filter(|_| joined).map_or(atom.source.start, |last| last.end);
+            let from = page.syntax.last().filter(|_| joined).map_or(source.start, |last| last.end);
             joined = true;
-            let bytes =
-                usize::try_from(atom.source.end - from).map_err(|_| WrapError::Admission("syntax span overflow"))?;
+            let bytes = usize::try_from(source.end - from).map_err(|_| WrapError::Admission("syntax span overflow"))?;
             let Some(next_bytes) = syntax_bytes.checked_add(bytes) else { break };
             if next_bytes > MAX_SYNTAX_BYTES {
                 break;
             }
             if let Some(last) = page.syntax.data.last_mut()
                 && last.end == from
-                && atom.source.end - last.start <= SOURCE_WINDOW as u64
+                && source.end - last.start <= SOURCE_WINDOW as u64
             {
-                last.end = atom.source.end;
+                last.end = source.end;
                 syntax_bytes = next_bytes;
                 continue;
             }
             if page.syntax.len() == MAX_SYNTAX_WINDOWS {
                 break;
             }
-            page.syntax.push(atom.source.clone())?;
+            page.syntax.push(source)?;
             syntax_bytes = next_bytes;
         }
         Ok(page)
@@ -1506,7 +1513,13 @@ impl LayoutEngine {
 }
 struct BuiltRow {
     row: VisualRow,
-    atoms: AccountedVec<PaintAtom>,
+    text: RowText,
+    columns: u16,
+}
+impl BuiltRow {
+    fn atoms(&self) -> Atoms<'_> {
+        self.text.atoms(self.row.source_coverage.start, self.columns)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1661,8 +1674,8 @@ impl LayoutEngine {
                 }
                 let mut row =
                     self.locate(&mut reader, SourcePoint { byte: target.head, affinity: target.head_affinity })?;
-                let mut goal = row.atoms.last().map_or(0, |a| a.cells.end);
-                for atom in &row.atoms.data {
+                let mut goal = row.atoms().last().map_or(0, |a| a.cells.end);
+                for atom in row.atoms() {
                     if target.head > atom.source.start && target.head < atom.source.end {
                         goal = atom
                             .known_caret_cell(target.head)
@@ -1694,7 +1707,7 @@ impl LayoutEngine {
                         None => break,
                     }
                 }
-                let atom = row.atoms.iter().find(|a| goal < a.cells.end);
+                let atom = row.atoms().iter().find(|a| goal < a.cells.end);
                 let (head, affinity) = atom.map_or((row.row.source_coverage.end, CaretAffinity::Upstream), |a| {
                     (a.source.start, CaretAffinity::Downstream)
                 });
@@ -2200,6 +2213,7 @@ pub mod fixtures {
             chunk_limit: engine.chunk_limit,
             checkpoint_capacity: engine.checkpoint_capacity,
             page_allocation: None,
+            spare: None,
             _scratch: charge,
         };
         let owned = std::mem::replace(engine, replacement);

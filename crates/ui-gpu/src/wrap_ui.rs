@@ -1469,7 +1469,7 @@ fn paint_row(
                 }
                 continue;
             }
-            let color = atom_color(atom, spans, foreground);
+            let color = atom_color(&atom, spans, foreground);
             let width = col1.saturating_sub(col0);
             if atom.text().bytes().all(|byte| (32..127).contains(&byte)) {
                 for (index, byte) in atom.text().bytes().take(width).enumerate() {
