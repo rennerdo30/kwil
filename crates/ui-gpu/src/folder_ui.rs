@@ -828,6 +828,8 @@ mod tests {
         {
             app.folder_focus(true);
             assert!(app.folder_has_keys() && app.hex_body_blocked());
+            // As after any frame, the hex view knows that the list has the keyboard.
+            app.apply(Damage::default());
             open(&mut app);
             assert!(prompt(&app), "{name}");
             app.apply(Damage::default());
@@ -868,6 +870,12 @@ mod tests {
         named(&mut app, NamedKey::Tab, false);
         text(&mut app, "m");
         assert_eq!(body(&app), 4);
+        app.folder_focus(true);
+        control(&mut app, "k");
+        app.pointer = (app.body_area().x + 50, app.body_area().y + 5);
+        assert!(!app.folder_mouse(), "a click into the text");
+        text(&mut app, "m");
+        assert_eq!(body(&app), 5);
         // In the list it works as anywhere, except for the text.
         app.folder_focus(true);
         control(&mut app, "k");
@@ -876,7 +884,7 @@ mod tests {
         app.palette_input(kwil_view_model::palette_session::PaletteInput::Cancel);
         control(&mut app, "k");
         text(&mut app, "m");
-        assert_eq!((body(&app), app.view.notice()), (4, NOT_FOR_THE_TEXT), "and it says why nothing happens");
+        assert_eq!((body(&app), app.view.notice()), (5, NOT_FOR_THE_TEXT), "and it says why nothing happens");
         control(&mut app, "k");
         named(&mut app, NamedKey::ArrowDown, false);
         text(&mut app, "j");
