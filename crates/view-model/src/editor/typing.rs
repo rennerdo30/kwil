@@ -260,8 +260,9 @@ impl Editor {
     }
 
     /// Whether a closing bracket typed at `at` belongs to `pair` and not to
-    /// something later in its block. On a line of its own (`own`) it does,
-    /// except inside a comment or a string that began further up.
+    /// something later in its block: nothing is open in between, and it stands
+    /// in no comment or string. In a block too long to look through, one on a
+    /// line of its own (`own`) does.
     fn ends_the_pair(&self, s: &Snapshot, pair: &FreshPair, at: u64, own: bool, budget: &mut u64) -> io::Result<bool> {
         let Some(open) = opening(pair.closing) else { return Ok(true) };
         let inside = pair.open + 1..at;
@@ -271,7 +272,7 @@ impl Editor {
         }
         *budget -= length;
         let (open, part) = self.syntax().open_at_end(&text::read(s, inside, text::WINDOW)?, (open, pair.closing));
-        Ok(part == Part::Code && (own || open == 0))
+        Ok(part == Part::Code && open == 0)
     }
 
     fn step_over(&mut self, close: u8, steps: Vec<StepOver>, at: Duration) -> io::Result<Damage> {
@@ -590,6 +591,34 @@ mod tests {
         assert_eq!(shown(&editor), "if (a) {\n    x = {b: 1};|\n}");
         press(&mut editor, "\n}");
         assert_eq!(shown(&editor), "if (a) {\n    x = {b: 1};\n}|");
+    }
+
+    /// Type `block`, Enter and `statement`, then `opening` in front of the
+    /// statement, and close first that one and then the block.
+    fn closed_in_turn(block: &str, statement: &str, opening: &str) -> [String; 2] {
+        let mut editor = editor(Some("a.js"), "");
+        press(&mut editor, &format!("{block}\n{statement}"));
+        let start = editor.primary_cursor().head - statement.len() as u64;
+        carets(&mut editor, &[start]);
+        // In front of a word it gets no partner.
+        press(&mut editor, &format!("{opening}\n"));
+        editor.execute("motion.lineEnd", &CommandArgs::default(), 1).unwrap();
+        ["\n}", "\n}"].map(|keys| {
+            press(&mut editor, keys);
+            shown(&editor)
+        })
+    }
+    #[test]
+    fn a_brace_on_its_own_line_closes_the_if_in_front_of_a_statement() {
+        let shown = closed_in_turn("function f() {", "doIt();", "if (x) {");
+        assert_eq!(shown[0], "function f() {\n    if (x) {\n    doIt();\n    }|\n}");
+        assert_eq!(shown[1], "function f() {\n    if (x) {\n    doIt();\n    }\n}|", "now the block's own one");
+    }
+    #[test]
+    fn a_brace_on_its_own_line_closes_the_object_in_a_callback() {
+        let shown = closed_in_turn("g(() => {", "a: 1", "return {");
+        assert_eq!(shown[0], "g(() => {\n    return {\n    a: 1\n    }|\n})");
+        assert_eq!(shown[1], "g(() => {\n    return {\n    a: 1\n    }\n}|)", "now the block's own one");
     }
 
     #[test]

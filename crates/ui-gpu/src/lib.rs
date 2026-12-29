@@ -2452,10 +2452,7 @@ impl App {
                 match keys.feed_with_selection(chord) {
                     VimResult::Pending => return,
                     VimResult::Command(call) => {
-                        if call.id == "mode.normal"
-                            && mode == kwil_core_commands::Mode::Normal
-                            && self.several_cursors()
-                            && self.search_escape()
+                        if call.id == "mode.normal" && mode == kwil_core_commands::Mode::Normal && self.search_escape()
                         {
                             return;
                         }
@@ -2535,15 +2532,14 @@ impl App {
                     VimResult::Unbound => {
                         let suppressed = keys.suppresses_fallback();
                         let fallback = Self::unbound_key(keys, &ev.logical_key, ev.text, self.mods);
-                        if matches!(ev.logical_key, Key::Named(NamedKey::Escape))
-                            && !suppressed
-                            && !chord_begun
-                            && self.several_cursors()
-                        {
-                            if !self.search_escape() {
-                                self.edit(input::Action::Command("edit.singleCursor"));
+                        if matches!(ev.logical_key, Key::Named(NamedKey::Escape)) && !suppressed && !chord_begun {
+                            if self.search_escape() {
+                                return;
                             }
-                            return;
+                            if self.several_cursors() {
+                                self.edit(input::Action::Command("edit.singleCursor"));
+                                return;
+                            }
                         }
                         if self.view.hex_active() {
                             if suppressed {
