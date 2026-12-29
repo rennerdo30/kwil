@@ -157,13 +157,14 @@ impl RelativeQueue {
     pub fn retry(&mut self) {
         self.failed = false;
     }
-    /// The head was carried out without the worker.
-    pub(crate) fn answered(&mut self, id: u64) {
-        if !self.active && !self.failed && self.head().is_some_and(|head| head.id == id) {
-            self.records[self.start] = None;
+    /// The head was carried out without the worker. It may have been offered to
+    /// the worker before, which was busy then.
+    pub(crate) fn answered(&mut self) {
+        if self.records[self.start].take().is_some() {
             self.start = (self.start + 1) % RELATIVE_CAPACITY;
             self.length -= 1;
         }
+        self.active = false;
     }
     pub(crate) fn published(&mut self, id: u64) -> Result<(), QueueError> {
         if !self.active || self.failed || self.head().is_none_or(|head| head.id != id) {

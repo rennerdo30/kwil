@@ -613,12 +613,12 @@ impl WrapHost {
         let mut moved = false;
         while self.active.is_none()
             && self.session.relative.mutation_gate() == MutationGate::RefusedPending
-            && let Some(RelativeRecord { id, input }) = self.session.relative.head()
+            && let Some(RelativeRecord { input, .. }) = self.session.relative.head()
             && let RelativeKind::Move { motion, count, extend } = input.kind
             && let Some(targets) = self.targets_on_page(motion, count, extend)
             && self.place(editor, targets).is_ok()
         {
-            self.session.relative.answered(id);
+            self.session.relative.answered();
             moved = true;
         }
         moved

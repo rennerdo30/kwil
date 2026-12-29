@@ -14,6 +14,9 @@ use std::{
     time::Instant,
 };
 
+#[path = "wrap_host_input_tests.rs"]
+mod input;
+
 fn settle_final(
     ticket: WrapHostSettlementTicket,
     timeout: Duration,

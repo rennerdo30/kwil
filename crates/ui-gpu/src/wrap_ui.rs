@@ -1555,6 +1555,9 @@ fn copy_atom_tile(
 }
 
 #[cfg(test)]
+#[path = "wrap_input_tests.rs"]
+mod input_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     fn settle_host(
@@ -1604,7 +1607,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    fn geometry(app: &mut App, columns: usize, rows: usize) {
+    pub(super) fn geometry(app: &mut App, columns: usize, rows: usize) {
         let text_x = app.text_start_px(8);
         app.size =
             (text_x + columns * 8 + app.ui.bar, app.ui.menu + app.ui.tabs + app.ui.status + app.ui.bar + rows * 16);
@@ -1856,7 +1859,7 @@ mod tests {
         }
     }
 
-    fn until(app: &mut App, rx: &mpsc::Receiver<UserEvent>, done: impl Fn(&App) -> bool) {
+    pub(super) fn until(app: &mut App, rx: &mpsc::Receiver<UserEvent>, done: impl Fn(&App) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !done(app) {
             let event = rx
@@ -1906,7 +1909,7 @@ mod tests {
         }
     }
 
-    fn stop_live(app: &mut App) {
+    pub(super) fn stop_live(app: &mut App) {
         let owner = app.wrap.workspace.take().expect("live manager");
         let host = app.wrap.shared.take().expect("live host");
         let ticket = match owner.stop(host) {
