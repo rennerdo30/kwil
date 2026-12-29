@@ -215,6 +215,9 @@ impl Editor {
         let moved = |at: u64| moved[places.partition_point(|place| *place < at as usize)] as u64;
         let cursor = |c: &Cursor| Cursor { anchor: moved(c.anchor), head: moved(c.head), desired_column: None };
         let cursors = self.cursors.iter().map(cursor).collect();
-        self.apply_and_place(edits, cursors)
+        self.apply_and_place(edits, |editor| {
+            editor.cursors = cursors;
+            Ok(())
+        })
     }
 }

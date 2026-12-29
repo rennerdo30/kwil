@@ -226,7 +226,7 @@ fn worker_admission_real_refusals_keep_messages_and_do_not_queue() {
     let (mut workspace, receiver) = channel_workspace(1);
     let id = workspace.active_id();
     assert!(workspace.files.worker.as_ref().unwrap().try_submit(DocumentRequest::SessionTimer).is_ok());
-    let busy = "Document/recovery worker is busy; retry replacement";
+    let busy = "The file is busy right now. Try again in a moment.";
     workspace.files.quit = true;
     assert_eq!(workspace.format_command(false, None).unwrap_err().to_string(), busy);
     workspace.files.quit = false;
@@ -236,7 +236,7 @@ fn worker_admission_real_refusals_keep_messages_and_do_not_queue() {
     workspace.files.journal_failed.insert(id, "fixture failure".into());
     assert_eq!(
         workspace.submit_search_replacement(insert_recipe(&workspace)).unwrap_err().to_string(),
-        "Replacement requires an admitted recovery observer"
+        "This file can't be changed now because its recovery copy isn't ready. Try again in a moment."
     );
     workspace.file_command("file.setLineEnding").unwrap();
     workspace.file_prompt_mut().unwrap().text = "2".into();
@@ -250,7 +250,7 @@ fn worker_admission_real_refusals_keep_messages_and_do_not_queue() {
     workspace.hex.disposing = true; // prevents observer installation
     assert_eq!(
         workspace.format_command(false, None).unwrap_err().to_string(),
-        "Replacement requires an admitted recovery observer"
+        "This file can't be changed now because its recovery copy isn't ready. Try again in a moment."
     );
     workspace.hex.disposing = false;
     workspace.install_journal_observers();
@@ -367,6 +367,38 @@ fn formatting_document_worker_returns_exact_editor_and_one_undo_edit() {
     workspace.activate(id);
     workspace.execute("edit.undo", &crate::CommandArgs::default(), 1).unwrap();
     assert_eq!(bytes(&workspace, id), original.as_bytes());
+    stop(workspace, &receiver);
+}
+
+#[test]
+fn large_text_commands_run_on_the_worker_and_small_ones_do_not() {
+    let root = Scratch::new();
+    let (mut workspace, receiver) = real_workspace(&root);
+    let id = workspace.active_id();
+    let lines: Vec<String> = (0..20_000).rev().map(|n| format!("word {n:05}")).collect();
+    let original = lines.join("\n");
+    workspace
+        .execute("edit.insert", &crate::CommandArgs { text: Some(original.clone()), ..Default::default() }, 1)
+        .unwrap();
+    assert!(!workspace.start_text_command("edit.selectWord").unwrap(), "other commands are not its business");
+    assert!(!workspace.start_text_command("edit.upperCase").unwrap(), "one word is done at once");
+    assert!(workspace.start_text_command("edit.sortLinesAscending").unwrap());
+    assert!(workspace.editor().is_none(), "the worker owns the editor meanwhile");
+    drive(&mut workspace, &receiver, |workspace| !workspace.search_replacement_pending());
+    assert_eq!(workspace.view(id).unwrap().notice(), "Lines sorted");
+    let mut sorted = lines;
+    sorted.sort();
+    assert_eq!(bytes(&workspace, id), sorted.join("\n").as_bytes());
+    workspace.execute("edit.undo", &crate::CommandArgs::default(), 1).unwrap();
+    assert_eq!(bytes(&workspace, id), original.as_bytes(), "one undo step, also after the worker");
+    workspace.execute("edit.redo", &crate::CommandArgs::default(), 1).unwrap();
+
+    // A refusal comes back with the editor and says why.
+    workspace.execute("edit.selectAll", &crate::CommandArgs::default(), 1).unwrap();
+    assert!(workspace.start_text_command("edit.upperCase").unwrap());
+    drive(&mut workspace, &receiver, |workspace| !workspace.search_replacement_pending());
+    assert!(bytes(&workspace, id).starts_with(b"WORD 00000\n"));
+    assert_eq!(workspace.view(id).unwrap().notice(), "Case changed");
     stop(workspace, &receiver);
 }
 

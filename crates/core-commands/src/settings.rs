@@ -105,6 +105,7 @@ group!(EditorSettings {
     show_whitespace: bool = false,
     indent_guides: bool = true,
     highlight_occurrences: bool = true,
+    auto_close_brackets: bool = true,
     trim_trailing_whitespace_on_save: bool = false
 });
 group!(FilesSettings {
@@ -113,6 +114,7 @@ group!(FilesSettings {
     restore_session: bool = true,
     journal_interval_seconds: u32 = 3
 });
+group!(FolderSettings { show_list: bool = true });
 group!(UndoSettings { memory_limit_bytes: u64 = 64 * 1024 * 1024, persist: bool = false });
 group!(SearchSettings { regex: bool = false, case_sensitive: bool = false, whole_word: bool = false,
     in_selection: bool = false, include: Vec<String> = Vec::new(), exclude: Vec<String> = Vec::new() });
@@ -147,6 +149,7 @@ group!(Settings {
     render: RenderSettings = RenderSettings::default(), update: UpdateSettings = UpdateSettings::default(),
     font: FontSettings = FontSettings::default(), theme: ThemeSettings = ThemeSettings::default(),
     editor: EditorSettings = EditorSettings::default(), files: FilesSettings = FilesSettings::default(),
+    folder: FolderSettings = FolderSettings::default(),
     undo: UndoSettings = UndoSettings::default(), search: SearchSettings = SearchSettings::default(),
     compare: CompareSettings = CompareSettings::default(), syntax: SyntaxSettings = SyntaxSettings::default(),
     log: LogSettings = LogSettings::default(), formatters: BTreeMap<String, Formatter> = BTreeMap::new()
@@ -441,6 +444,7 @@ fn known(path: &str) -> &'static [&'static str] {
             "theme",
             "editor",
             "files",
+            "folder",
             "undo",
             "search",
             "compare",
@@ -450,7 +454,7 @@ fn known(path: &str) -> &'static [&'static str] {
             "file_types",
             "tabs",
         ],
-        "render" => &["remote", "smooth_scrolling", "cursor_blink"],
+        "render" => &["backend", "remote", "smooth_scrolling", "cursor_blink"],
         "tabs" => &["layout"],
         "update" => &["check", "channel"],
         "font" => &["family", "size", "line_height", "ligatures"],
@@ -463,9 +467,11 @@ fn known(path: &str) -> &'static [&'static str] {
             "show_whitespace",
             "indent_guides",
             "highlight_occurrences",
+            "auto_close_brackets",
             "trim_trailing_whitespace_on_save",
         ],
         "files" => &["small_file_threshold_bytes", "backup", "restore_session", "journal_interval_seconds"],
+        "folder" => &["show_list"],
         "undo" => &["memory_limit_bytes", "persist"],
         "search" => &["regex", "case_sensitive", "whole_word", "in_selection", "include", "exclude"],
         "compare" => &["ignore_whitespace", "collapse_unchanged", "context_lines"],
@@ -854,6 +860,20 @@ impl SettingsWorker {
 impl Drop for SettingsWorker {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod known_key_tests {
+    /// A setting that is missing there would be reported as a mistake.
+    #[test]
+    fn every_setting_of_the_settings_page_is_a_known_key() {
+        let missing = |id: &&str| {
+            let (group, key) = id.rsplit_once('.').unwrap_or(("", id));
+            !super::known(group).contains(&key) || !group.is_empty() && !super::known("").contains(&group)
+        };
+        let ids = crate::settings_ui::SCHEMA.iter().map(|spec| spec.id);
+        assert_eq!(ids.filter(missing).collect::<Vec<_>>(), [""; 0]);
     }
 }
 

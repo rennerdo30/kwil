@@ -80,6 +80,42 @@ impl Workspace {
     pub fn take_workspace_folder(&mut self) -> Option<PathBuf> {
         self.files.folder.take()
     }
+    /// True once after the user opened a folder, also the one that is open
+    /// already; not for a folder that came back with the session.
+    pub fn take_folder_opened(&mut self) -> bool {
+        std::mem::take(&mut self.files.folder_opened)
+    }
+    /// True once after a listed file turned out to be a folder.
+    pub fn take_folder_outdated(&mut self) -> bool {
+        std::mem::take(&mut self.files.folder_outdated)
+    }
+    /// The open folder, saved and restored with the session.
+    pub fn open_folder_state(&self) -> Option<&OpenFolder> {
+        self.session.folder()
+    }
+    /// Check the folder on the file worker, then adopt it.
+    pub fn open_folder(&mut self, path: PathBuf) -> io::Result<()> {
+        if self.files.queue.len() >= 256 {
+            return Err(io::Error::other("File worker is busy; retry"));
+        }
+        self.files.queue.push_back(DocumentRequest::SetFolder { path });
+        self.pump_files();
+        Ok(())
+    }
+    /// Remember which folders are expanded, for the next start.
+    pub fn set_expanded_folders(&mut self, expanded: Vec<PathBuf>) {
+        if let Some(folder) = self.session.folder().filter(|folder| folder.expanded != expanded) {
+            let root = folder.root.clone();
+            self.set_open_folder(Some(OpenFolder { root, expanded }));
+        }
+    }
+
+    pub(super) fn set_open_folder(&mut self, folder: Option<OpenFolder>) {
+        if let Err(error) = self.session.set_folder(folder) {
+            self.set_notice(format!("The folder is not remembered: {error}"));
+        }
+        self.checkpoint_session();
+    }
 
     pub(super) fn command_prompt(&mut self, kind: FilePromptKind) {
         self.files.next_prompt = self.files.next_prompt.wrapping_add(1);
@@ -98,11 +134,21 @@ impl Workspace {
             "file.openFolder" => Some(FilePromptKind::Folder),
             "file.setEncoding" => Some(FilePromptKind::Encoding),
             "file.setLineEnding" => Some(FilePromptKind::LineEnding),
-            "file.reload" | "file.keepChanges" => None,
+            "file.reload" | "file.keepChanges" | "file.closeFolder" => None,
             _ => return Ok(false),
         };
         if command == "file.openFolder" {
             self.command_prompt(FilePromptKind::Folder);
+            return Ok(true);
+        }
+        if command == "file.closeFolder" {
+            if self.session.folder().is_none() {
+                self.set_notice("No folder is open".into());
+            } else {
+                self.set_open_folder(None);
+                // Find in Files and the file finder go back to where Kwil started.
+                self.files.folder = std::env::current_dir().ok();
+            }
             return Ok(true);
         }
         if self.hex_owns_document(self.active_id()) {
@@ -138,16 +184,11 @@ impl Workspace {
     pub(super) fn submit_command_prompt(&mut self, prompt: FilePrompt) -> io::Result<()> {
         let result = (|| {
             if prompt.kind == FilePromptKind::Folder {
-                if self.files.queue.len() >= 256 {
-                    return Err(io::Error::other("File worker is busy; retry"));
-                }
                 let path = PathBuf::from(&prompt.text);
                 if !path.is_absolute() {
                     return Err(io::Error::other("Enter an absolute folder path"));
                 }
-                self.files.queue.push_back(DocumentRequest::SetFolder { path });
-                self.pump_files();
-                return Ok(());
+                return self.open_folder(path);
             }
             if prompt.document != self.active_id() || self.editor_job_revision(prompt.document) != prompt.revision {
                 return Err(io::Error::other("Document changed; reopen the file command"));
@@ -448,6 +489,24 @@ mod tests {
         choose(&mut workspace, root.to_str().unwrap());
         drive(&mut workspace, &rx, |w| w.files.folder.is_some());
         assert_eq!(workspace.take_workspace_folder(), Some(root.clone()));
+        assert!(workspace.take_folder_opened() && !workspace.take_folder_opened(), "the user opened it, said once");
+        workspace.set_expanded_folders(vec![root.join("state")]);
+        drive(&mut workspace, &rx, |w| !w.files.persist_inflight && !w.files.persist_pending);
+        drop(workspace);
+        while !matches!(rx.recv_timeout(Duration::from_secs(15)).unwrap(), DocumentResult::Stopped(Ok(()))) {}
+        // The next start brings the folder back, which is not opening one.
+        let (tx, rx) = mpsc::channel();
+        let mut workspace = Workspace::new(View::new(None)).unwrap();
+        workspace
+            .start_document_worker_at(Some(root.join("state")), move |result| {
+                tx.send(result).unwrap();
+            })
+            .unwrap();
+        drive(&mut workspace, &rx, Workspace::recovery_ready);
+        let folder = OpenFolder { root: root.clone(), expanded: vec![root.join("state")] };
+        assert_eq!(workspace.open_folder_state(), Some(&folder));
+        assert_eq!(workspace.take_workspace_folder(), Some(root.clone()));
+        assert!(!workspace.take_folder_opened());
         drop(workspace);
         while !matches!(rx.recv_timeout(Duration::from_secs(15)).unwrap(), DocumentResult::Stopped(Ok(()))) {}
         std::fs::remove_dir_all(root).unwrap();
@@ -462,6 +521,91 @@ mod tests {
         workspace.execute("navigation.goToLine", &place, 1).unwrap();
         let args = crate::CommandArgs { text: Some(text.into()), ..Default::default() };
         workspace.execute("edit.insert", &args, 1).unwrap();
+    }
+
+    fn copy_folder(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_folder(&entry.path(), &target);
+            } else {
+                std::fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_sorted_file_with_unreadable_bytes_saves_and_survives_a_crash() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "kwil-sort-recovery-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let start = |state: std::path::PathBuf| {
+            let (tx, rx) = mpsc::channel();
+            let mut workspace = Workspace::new(View::new(None)).unwrap();
+            workspace.set_session_restore(true);
+            workspace
+                .start_document_worker_at(Some(state), move |result| {
+                    let _ = tx.send(result);
+                })
+                .unwrap();
+            drive(&mut workspace, &rx, Workspace::recovery_ready);
+            (workspace, rx)
+        };
+        // Far from both ends, where the encoding is not looked for. The second
+        // file is Shift_JIS with a character its encoder writes differently.
+        let line =
+            |n: u32, extra: &[u8]| [format!("line {n:05}").as_bytes(), if n == 9000 { extra } else { b"" }].concat();
+        let text = |lines: &mut dyn Iterator<Item = u32>, extra: &[u8]| {
+            lines.map(|n| line(n, extra)).collect::<Vec<_>>().join(&b"\r\n"[..])
+        };
+        for (name, extra) in [("utf8.txt", &b" caf\x92"[..]), ("japanese.txt", b" \x93\xfa\x87\x9a\xfd")] {
+            let path = root.join(name);
+            let (before, after) = (text(&mut (0..18_000).rev(), extra), text(&mut (0..18_000), extra));
+            std::fs::write(&path, &before).unwrap();
+            let (mut workspace, rx) = start(root.join(format!("state-{name}")));
+            let id = workspace.open_path(path.clone()).unwrap();
+            drive(&mut workspace, &rx, |w| w.editor().is_some() && !w.document_busy(id));
+            if name == "japanese.txt" {
+                workspace.file_command("file.setEncoding").unwrap();
+                choose(&mut workspace, "1");
+                let label = ENCODINGS.iter().position(|label| label.eq_ignore_ascii_case("shift_jis")).unwrap() + 1;
+                choose(&mut workspace, &label.to_string());
+                drive(&mut workspace, &rx, |w| !w.document_busy(id));
+            } else {
+                let document = workspace.editor().unwrap().document();
+                assert_eq!(document.encoding, crate::DocumentEncoding::Utf8, "found without the bad byte");
+            }
+            assert!(workspace.start_text_command("edit.sortLinesAscending").unwrap(), "large enough for the worker");
+            drive(&mut workspace, &rx, |w| !w.search_replacement_pending() && !w.document_busy(id));
+            assert_eq!(workspace.notice(), "Lines sorted");
+            drive(&mut workspace, &rx, |w| !w.recovery_pending(id));
+
+            // What is on disk now is all a crash would leave.
+            let crashed = root.join(format!("crashed-{name}"));
+            copy_folder(&root.join(format!("state-{name}")), &crashed);
+            let (mut restarted, restarted_rx) = start(crashed);
+            restarted.activate(id);
+            drive(&mut restarted, &restarted_rx, |w| w.editor().is_some() && !w.document_busy(id));
+            let copy = root.join(format!("recovered-{name}"));
+            restarted.save_document(id, Some(copy.clone())).unwrap();
+            drive(&mut restarted, &restarted_rx, |w| !w.file_saves_pending());
+            assert!(std::fs::read(&copy).unwrap() == after, "{name}: recovery replays the sort byte for byte");
+
+            workspace.save_document(id, None).unwrap();
+            drive(&mut workspace, &rx, |w| !w.file_saves_pending());
+            assert!(std::fs::read(&path).unwrap() == after, "{name}: {}", workspace.notice());
+            for (workspace, rx) in [(workspace, rx), (restarted, restarted_rx)] {
+                drop(workspace);
+                while !matches!(rx.recv_timeout(Duration::from_secs(15)).unwrap(), DocumentResult::Stopped(Ok(()))) {}
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

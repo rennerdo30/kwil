@@ -141,7 +141,7 @@ fn random_clicks_and_keys_end_at_the_same_places_as_without_word_wrap() {
                     // One to four keys; the worker answers after the last one.
                     let keys: Vec<_> = (0..1 + random.below(4))
                         .map(|_| match random.below(14) {
-                            0..=2 => (Key::Character(["x", "z", "日"][random.below(3)].into()), none),
+                            0..=2 => (Key::Character(["x", "z", "日", "(", ")", "\""][random.below(6)].into()), none),
                             3 => (Key::Named(NamedKey::Space), none),
                             4 => (Key::Named(NamedKey::Enter), none),
                             5 => (Key::Named(NamedKey::Backspace), none),

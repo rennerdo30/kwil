@@ -3,6 +3,7 @@
 //! caches, never from a document read or a selection-sized allocation.
 use super::*;
 use accesskit::{Action, ActionData, Node, NodeId, Role, TextPosition, TextSelection, TreeInfo, TreeUpdate};
+use kwil_view_model::folder_list::RowKind;
 use std::collections::BTreeMap;
 
 const ROOT: NodeId = NodeId(1);
@@ -17,10 +18,12 @@ const WINDOW_BUTTONS: [NodeId; 3] = [NodeId(9), NodeId(10), NodeId(11)];
 const TAB_PLACE: NodeId = NodeId(12);
 const SEARCH: NodeId = NodeId(13);
 const SEARCH_STATUS: NodeId = NodeId(14);
+const FOLDER: NodeId = NodeId(15);
 const ROW: u64 = 1 << 32;
 const TAB: u64 = 2 << 32;
 const ITEM: u64 = 3 << 32;
 const FIND: u64 = 4 << 32;
+const ENTRY: u64 = 5 << 32;
 
 struct Handler {
     window: WindowId,
@@ -105,6 +108,37 @@ mod tests {
         assert!(!after.nodes.contains_key(&OVERLAY));
         assert!(update.nodes.iter().any(|(id, _)| *id == ROOT));
         document_ui::fixtures::settle_app(app);
+    }
+
+    #[test]
+    fn list_entries_tell_their_level_place_and_number_also_when_the_folder_is_scrolled_away() {
+        use crate::search_ui::host_dispatch_tests::{until, worker_host, worker_stop};
+        let (mut app, rx, root) = worker_host("");
+        let project = root.join("project");
+        std::fs::create_dir_all(project.join("src")).unwrap();
+        for file in ["src/a.rs", "src/b.rs", "src/c.rs", "z.txt"] {
+            std::fs::write(project.join(file), "").unwrap();
+        }
+        app.view.open_folder(project).unwrap();
+        until(&mut app, &rx, |app| app.folder.list.rows().len() == 2);
+        app.folder.painted = app.folder_area();
+        app.folder_press(0);
+        until(&mut app, &rx, |app| app.folder.list.rows().len() == 5);
+        // Rows: src, a.rs, b.rs, c.rs, z.txt. The first two are scrolled away.
+        app.folder_wheel_for_test(2, 3);
+        let snapshot = app.accessibility_snapshot(false);
+        let place = |row: u64| {
+            let id = NodeId(ENTRY + row);
+            let node = &snapshot.nodes[&id];
+            let (around, _) = snapshot.nodes.iter().find(|(_, other)| other.children().contains(&id)).unwrap();
+            (*around, node.level(), node.position_in_set(), snapshot.nodes[around].size_of_set())
+        };
+        assert_eq!(place(0), (FOLDER, Some(0), Some(0), Some(2)));
+        assert_eq!(place(2), (NodeId(ENTRY), Some(1), Some(1), Some(3)));
+        assert_eq!(place(4), (FOLDER, Some(0), Some(1), Some(2)));
+        assert!(!snapshot.nodes.contains_key(&NodeId(ENTRY + 1)), "other hidden rows cost nothing");
+        assert_eq!(snapshot.focus, Some(NodeId(ENTRY)), "the keyboard is still on the folder");
+        worker_stop(app, rx, root);
     }
 
     #[test]
@@ -490,6 +524,7 @@ enum Target {
     Prompt(String),
     Query,
     Search(search_view::Target),
+    FolderRow(usize),
 }
 
 fn push_mapped_span(text: &mut String, positions: &mut Vec<u64>, span: &str, start: u64, end: u64, exact: bool) {
@@ -928,7 +963,35 @@ impl App {
                 .collect::<Vec<_>>()
                 .join("; ");
             tree.insert(STATUS, Role::Status, status, None).set_live(accesskit::Live::Polite);
-            root.extend([MENU, TABS, NEW_TAB, EDITOR]);
+            root.extend([MENU, TABS, NEW_TAB]);
+            if self.folder_shown() {
+                tree.insert(FOLDER, Role::Tree, self.folder.list.title(), None);
+                let entry = |row: usize| NodeId(ENTRY + row as u64);
+                let mut levels: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
+                for (index, row) in self.folder_rows() {
+                    let (id, selected) = (entry(index), index == self.folder.list.selected());
+                    let node = tree.insert(id, Role::TreeItem, folder_ui::label(row), Some(Target::FolderRow(index)));
+                    node.set_selected(selected);
+                    // Both count from 0. The size of the set is read from the
+                    // node around it, so every folder contains its entries.
+                    node.set_level(row.depth);
+                    node.set_position_in_set(row.position);
+                    if let RowKind::Folder { open } = row.kind {
+                        node.set_expanded(open);
+                    }
+                    if selected && self.folder_has_keys() {
+                        tree.focus = Some(id);
+                    }
+                    let level = row.parent.map_or(FOLDER, entry);
+                    tree.nodes.get_mut(&level).unwrap().set_size_of_set(row.siblings);
+                    levels.entry(level).or_default().push(id);
+                }
+                for (level, rows) in levels {
+                    tree.children(level, rows);
+                }
+                root.push(FOLDER);
+            }
+            root.push(EDITOR);
             if self.search_panel.is_open() {
                 self.search_nodes(&mut tree);
                 root.push(SEARCH);
@@ -1241,6 +1304,22 @@ impl App {
         children.push(SEARCH_STATUS);
         tree.children(SEARCH, children);
     }
+    /// Whether a control of the main window can be used. What keeps the pointer
+    /// away from it also keeps assistive technology away.
+    fn accessibility_admits(&self, target: &Target) -> bool {
+        self.desktop_window.is_none()
+            && (self.view.file_prompt().is_none() || matches!(target, Target::Prompt(_) | Target::Query))
+            && (!self.palette_open() && self.goto.is_none() || matches!(target, Target::Palette(_) | Target::Query))
+            && !(matches!(target, Target::Search(_) | Target::FolderRow(_)) && self.search_covered())
+    }
+    #[cfg(test)]
+    pub(super) fn accessibility_admits_search(&self, target: search_view::Target) -> bool {
+        self.accessibility_admits(&Target::Search(target))
+    }
+    #[cfg(test)]
+    pub(super) fn accessibility_admits_folder_row(&self) -> bool {
+        self.accessibility_admits(&Target::FolderRow(0))
+    }
     pub(super) fn accessibility_event(&mut self, el: &ActiveEventLoop, event: accesskit_winit::Event) {
         let dialog = self.desktop_window.as_ref().is_some_and(|d| d.gfx.window.id() == event.window_id);
         let host = if dialog {
@@ -1270,12 +1349,7 @@ impl App {
                 let expected_identity = snapshot.identity;
                 let expected_text = snapshot.text.clone();
                 let current = self.accessibility_snapshot(dialog);
-                if !dialog
-                    && (self.desktop_window.is_some()
-                        || (self.view.file_prompt().is_some() && !matches!(target, Target::Prompt(_) | Target::Query))
-                        || ((self.palette_open() || self.goto.is_some())
-                            && !matches!(target, Target::Palette(_) | Target::Query)))
-                {
+                if !dialog && !self.accessibility_admits(&target) {
                     return;
                 }
                 if expected_identity != current.identity
@@ -1323,6 +1397,13 @@ impl App {
                                 self.menu_set(menu::State::Open { menu, item: Some(item), keyboard: true }, true);
                             }
                         }
+                        Target::FolderRow(row) => {
+                            if request.action == Action::Click {
+                                self.folder_press(row);
+                            } else {
+                                self.folder_select(row);
+                            }
+                        }
                         Target::Search(target) => {
                             // Focusing a button must not press it.
                             if request.action == Action::Click || matches!(target, search_view::Target::Field(_)) {
@@ -1336,6 +1417,7 @@ impl App {
                         }
                         Target::Tab(id) => {
                             self.view.activate(id);
+                            self.folder_focus(false);
                             self.sync_file_ui();
                             self.close_search();
                             self.view.checkpoint_session();
@@ -1439,6 +1521,7 @@ impl App {
                         }
                         Target::Editor => {
                             self.menu_set(menu::State::Closed, false);
+                            self.folder_focus(false);
                         }
                     }
                     if request.action == Action::Focus {

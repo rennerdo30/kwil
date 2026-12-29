@@ -151,12 +151,15 @@ auto_indent = true
 show_whitespace = false
 indent_guides = true
 highlight_occurrences = true
+auto_close_brackets = true
 trim_trailing_whitespace_on_save = false
 [files]
 small_file_threshold_bytes = 67108864
 backup = false
 restore_session = true
 journal_interval_seconds = 3
+[folder]
+show_list = true
 [undo]
 memory_limit_bytes = 67108864
 persist = false

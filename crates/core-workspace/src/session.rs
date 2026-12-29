@@ -13,6 +13,8 @@ use std::{
 pub const MAX_TABS: usize = 128;
 pub const MAX_RECENT: usize = 64;
 pub const MAX_CLOSED: usize = 64;
+/// Expanded folders remembered for the open folder.
+pub const MAX_FOLDERS: usize = 64;
 pub const MAX_PATH_BYTES: usize = 32 * 1024;
 const MAX_METADATA: usize = 9 * 1024 * 1024;
 
@@ -38,6 +40,13 @@ pub struct Tab {
     pub first_byte_column: u64,
 }
 
+/// The folder shown beside the text and the folders open inside it.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub struct OpenFolder {
+    pub root: PathBuf,
+    pub expanded: Vec<PathBuf>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Session {
     next_id: u64,
@@ -45,13 +54,32 @@ pub struct Session {
     active: Option<DocumentId>,
     recent: VecDeque<PathBuf>,
     closed: VecDeque<Tab>,
+    folder: Option<OpenFolder>,
 }
 impl Default for Session {
     fn default() -> Self {
-        Self { next_id: 1, tabs: Vec::new(), active: None, recent: VecDeque::new(), closed: VecDeque::new() }
+        Self {
+            next_id: 1,
+            tabs: Vec::new(),
+            active: None,
+            recent: VecDeque::new(),
+            closed: VecDeque::new(),
+            folder: None,
+        }
     }
 }
 impl Session {
+    pub fn folder(&self) -> Option<&OpenFolder> {
+        self.folder.as_ref()
+    }
+    pub fn set_folder(&mut self, mut folder: Option<OpenFolder>) -> io::Result<()> {
+        if let Some(folder) = &mut folder {
+            folder.expanded.truncate(MAX_FOLDERS);
+        }
+        validate_folder(folder.as_ref())?;
+        self.folder = folder;
+        Ok(())
+    }
     pub fn tabs(&self) -> &[Tab] {
         &self.tabs
     }
@@ -261,7 +289,7 @@ impl Session {
         if self.active.is_some_and(|id| !self.tabs.iter().any(|t| t.id == id)) {
             return Err(invalid("invalid active tab"));
         }
-        Ok(())
+        validate_folder(self.folder.as_ref())
     }
     fn encode(&self) -> io::Result<Vec<u8>> {
         self.validate()?;
@@ -336,10 +364,81 @@ impl Session {
         r.end()?;
         let closed = groups.pop().unwrap().into();
         let tabs = groups.pop().unwrap();
-        let session = Self { next_id, active, tabs, closed, recent };
+        let session = Self { next_id, active, tabs, closed, recent, folder: None };
         session.validate()?;
         Ok(session)
     }
+}
+
+/// The open folder has a file of its own next to the session: beta 12 and older
+/// refuse a session with more in it, and would lose the tabs.
+impl OpenFolder {
+    fn file(session: &Path) -> PathBuf {
+        session.with_extension("folder")
+    }
+    fn encode(&self) -> io::Result<Vec<u8>> {
+        let mut b = b"KWF1".to_vec();
+        put_path(&mut b, Some(&self.root))?;
+        put32(&mut b, self.expanded.len() as u32);
+        for path in &self.expanded {
+            put_path(&mut b, Some(path))?;
+        }
+        let checksum = checksum(&b);
+        put32(&mut b, checksum);
+        Ok(b)
+    }
+    fn decode(b: &[u8]) -> io::Result<Self> {
+        let (body, tail) = b.split_at_checked(b.len().saturating_sub(4)).ok_or_else(|| invalid("folder size"))?;
+        if tail != checksum(body).to_le_bytes() {
+            return Err(invalid("folder checksum"));
+        }
+        let mut r = Decoder::new(body);
+        if r.take(4)? != b"KWF1" {
+            return Err(invalid("folder version"));
+        }
+        let root = r.path()?.ok_or_else(|| invalid("missing folder path"))?;
+        let expanded = (0..r.count(MAX_FOLDERS)?)
+            .map(|_| r.path()?.ok_or_else(|| invalid("missing folder path")))
+            .collect::<io::Result<_>>()?;
+        r.end()?;
+        let folder = Self { root, expanded };
+        validate_folder(Some(&folder))?;
+        Ok(folder)
+    }
+    /// A folder that cannot be read back is only closed; the tabs are not lost.
+    fn load(session: &Path) -> Option<Self> {
+        let mut b = Vec::new();
+        File::open(Self::file(session)).ok()?.take(MAX_METADATA as u64).read_to_end(&mut b).ok()?;
+        Self::decode(&b).ok()
+    }
+    /// Written only when it changed: sessions are saved far more often.
+    fn store(folder: Option<&Self>, session: &Path) -> io::Result<()> {
+        if folder == Self::load(session).as_ref() {
+            return Ok(());
+        }
+        let path = Self::file(session);
+        match folder {
+            Some(folder) => replace_private(&path, &folder.encode()?),
+            None => match fs::remove_file(&path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            },
+        }
+    }
+}
+
+fn validate_folder(folder: Option<&OpenFolder>) -> io::Result<()> {
+    let Some(folder) = folder else { return Ok(()) };
+    if folder.expanded.len() > MAX_FOLDERS {
+        return Err(invalid("open folder limit"));
+    }
+    for path in std::iter::once(&folder.root).chain(&folder.expanded) {
+        validate_path(path)?;
+        if !path.is_absolute() {
+            return Err(invalid("relative folder path"));
+        }
+    }
+    Ok(())
 }
 
 fn validate_recovery_path(tab: &Tab) -> io::Result<()> {
@@ -364,13 +463,14 @@ pub fn load_session(path: &Path) -> io::Result<Session> {
     }
     let mut b = Vec::new();
     (&mut f).take(MAX_METADATA as u64 + 1).read_to_end(&mut b)?;
-    Session::decode(&b)
+    let mut session = Session::decode(&b)?;
+    session.folder = OpenFolder::load(path);
+    Ok(session)
 }
 
 /// Worker-only atomic replacement, serialized across workers/processes by an OS lock.
 pub fn store_session(path: &Path, session: &Session) -> io::Result<()> {
     let bytes = session.encode()?;
-    let parent = path.parent().ok_or_else(|| invalid("metadata parent"))?;
     let mut lock_options = OpenOptions::new();
     lock_options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
@@ -380,6 +480,12 @@ pub fn store_session(path: &Path, session: &Session) -> io::Result<()> {
     }
     let lock = lock_options.open(path.with_extension("session-lock"))?;
     lock.try_lock().map_err(io::Error::other)?;
+    replace_private(path, &bytes)?;
+    OpenFolder::store(session.folder.as_ref(), path)
+}
+/// Under the session lock: write a private file next to `path`, then rename it.
+fn replace_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(|| invalid("metadata parent"))?;
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let temp = parent.join(format!(
         ".kwil-session-{}-{}",
@@ -389,7 +495,7 @@ pub fn store_session(path: &Path, session: &Session) -> io::Result<()> {
     // Never clean up a preexisting name if create_new refused it.
     let mut f = private_new(&temp)?;
     let result = (|| {
-        f.write_all(&bytes)?;
+        f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
         atomic_replace(&temp, path)?;
@@ -418,6 +524,8 @@ impl SessionWorker {
         })?;
         Ok(Self { tx: Some(tx), loaded, join: Some(join) })
     }
+    /// A refused session goes back to the caller whole, for the next attempt.
+    #[allow(clippy::result_large_err)]
     pub fn try_save(&self, session: Session) -> Result<Receiver<io::Result<()>>, TrySendError<Session>> {
         let (reply, result) = mpsc::sync_channel(1);
         if let Err(error) = session.validate() {
@@ -731,6 +839,42 @@ mod horizontal_codec_tests {
             assert_eq!(&current[..4], b"KWS3");
             assert_eq!(Session::decode(&current).unwrap(), migrated);
         }
+    }
+
+    #[test]
+    fn open_folder_has_its_own_file_and_the_session_stays_readable_for_beta_12() {
+        let dir = std::env::temp_dir().join(format!("kwil-open-folder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("session.kws");
+        let root = std::env::temp_dir().join("project-日本");
+        let mut session = Session::default();
+        session.open(Some(root.join("a.txt"))).unwrap();
+        store_session(&path, &session).unwrap();
+        let without = fs::read(&path).unwrap();
+        let folder = OpenFolder { root: root.clone(), expanded: vec![root.join("src"), root.join("src/deep")] };
+        session.set_folder(Some(folder.clone())).unwrap();
+        store_session(&path, &session).unwrap();
+        // Beta 12 accepts versions 1 to 3 and no trailing bytes.
+        assert_eq!(fs::read(&path).unwrap(), without, "an open folder does not change the session file");
+        assert_eq!(&without[..4], b"KWS3");
+        assert_eq!(load_session(&path).unwrap(), session);
+        // Damage costs the folder, never the tabs.
+        fs::write(dir.join("session.folder"), b"KWF1 broken").unwrap();
+        let loaded = load_session(&path).unwrap();
+        assert_eq!((loaded.tabs(), loaded.folder()), (session.tabs(), None));
+        store_session(&path, &session).unwrap();
+        assert_eq!(load_session(&path).unwrap().folder(), Some(&folder), "and the next save repairs it");
+        assert!(session.set_folder(Some(OpenFolder { root: "relative".into(), expanded: vec![] })).is_err());
+        assert_eq!(session.folder(), Some(&folder), "a refused folder changes nothing");
+        let many = (0..MAX_FOLDERS + 9).map(|n| root.join(n.to_string())).collect();
+        session.set_folder(Some(OpenFolder { root, expanded: many })).unwrap();
+        assert_eq!(session.folder().unwrap().expanded.len(), MAX_FOLDERS);
+        session.set_folder(None).unwrap();
+        store_session(&path, &session).unwrap();
+        assert_eq!(load_session(&path).unwrap().folder(), None);
+        assert!(!dir.join("session.folder").exists(), "a closed folder leaves nothing behind");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

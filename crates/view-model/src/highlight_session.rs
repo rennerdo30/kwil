@@ -169,6 +169,17 @@ impl HighlightSession {
         LanguageStatus { choice: self.language_choice(view.active_id()), detection: self.detection(view) }
     }
 
+    /// Typed quotes follow the language of the status bar. `Text` as a result
+    /// of detection means unknown, so the file name decides then.
+    pub fn share_language(&self, view: &mut Workspace) {
+        let status = self.language_status(view);
+        let detected = status.detection.map(|found| found.language).filter(|language| *language != Language::Generic);
+        let language = status.choice.language().or(detected).map(Language::id);
+        if let Some(editor) = view.editor_mut() {
+            editor.set_typing_language(language);
+        }
+    }
+
     pub fn language_picker(&self, view: &Workspace) -> LanguagePicker {
         LanguagePicker::capture(view, self.language_status(view))
     }

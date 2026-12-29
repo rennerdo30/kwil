@@ -303,17 +303,26 @@ pub(super) struct Composition {
 }
 
 impl App {
-    /// Window regions, with the docked search panel taken off the body.
-    pub(super) fn layout(&self) -> chrome::Layout {
+    /// Window regions: the folder list comes off the left of the body, then the
+    /// docked search panel off its bottom.
+    fn regions(&self) -> (chrome::Layout, Option<Rect>, Option<Rect>) {
         let mut layout = chrome::layout(self.size, &self.ui, self.settings.tabs.layout);
-        if let Some(dock) = self.search_dock_area() {
+        let folder = self.folder_split(&mut layout);
+        let height = self.search_view.dock.height;
+        let dock = search_dock::area(&self.search_panel, layout.body, &self.ui, self.ch(), height);
+        if let Some(dock) = dock {
             layout.body.height -= dock.h;
         }
-        layout
+        (layout, folder, dock)
+    }
+    pub(super) fn layout(&self) -> chrome::Layout {
+        self.regions().0
+    }
+    pub(super) fn folder_area(&self) -> Option<Rect> {
+        self.regions().1
     }
     pub(super) fn search_dock_area(&self) -> Option<Rect> {
-        let body = chrome::layout(self.size, &self.ui, self.settings.tabs.layout).body;
-        search_dock::area(&self.search_panel, body, &self.ui, self.ch(), self.search_view.dock.height)
+        self.regions().2
     }
     /// The control under the pointer, unless something lies over it.
     pub(super) fn search_hover(&mut self) {
@@ -339,6 +348,40 @@ impl App {
         }
         false
     }
+    /// The left button over the search surface or the log view. The search goes
+    /// first and gives the keyboard away, so that the log view takes this very
+    /// press. True when one of them took it.
+    pub(super) fn panels_button(&mut self, pressed: bool) -> bool {
+        if pressed && self.search_pressed() {
+            return true;
+        }
+        if !self.logs.owns_body() || self.logs_blocked() {
+            return false;
+        }
+        if pressed {
+            self.pointer_down();
+            self.drag.is_some() || self.logs_mouse()
+        } else {
+            self.drag.take().is_some() || self.logs.owns_point(self.pointer)
+        }
+    }
+    /// `search_covered` for a frame: a control that cannot be pressed under what
+    /// lies over it is not highlighted either.
+    pub(super) fn search_cover(&mut self) -> bool {
+        let covered = self.search_covered();
+        if covered && self.search_view.hover.take().is_some() {
+            self.search_dirty = true;
+        }
+        covered
+    }
+    /// Whether news of the panel may be painted now. Results stream in and files
+    /// are replaced much faster than anyone reads about it; what is held back is
+    /// painted when it is due.
+    pub(super) fn search_paint_admitted(&mut self) -> bool {
+        let running = self.search_panel.is_replacing() || self.search.as_ref().is_some_and(|s| s.is_searching());
+        let streaming = running && self.search_panel.mode() == SearchMode::Files;
+        self.search_view.dock.pace.admit(streaming, std::time::Instant::now())
+    }
     /// A held-back repaint of the streaming result list is due.
     pub(super) fn search_pace_due(&mut self, now: std::time::Instant) {
         if self.search_view.dock.pace.take_due(now) {
@@ -351,6 +394,7 @@ impl App {
     pub(super) fn chrome_font_changed(&mut self) {
         self.chrome_dirty = true;
         self.menu_dirty = true;
+        self.folder.dirty |= self.folder_shown();
         self.search_dirty |= self.search_panel.is_open();
     }
     /// The Find card lies over the text; the docked panel never does.
@@ -383,13 +427,14 @@ impl App {
         }
         self.request_frame();
     }
-    /// Escape in the text closes an open search before it changes the cursors.
+    /// Escape in the text closes the Find card, which covers text, before it
+    /// changes the cursors. The docked search stays.
     pub(super) fn search_escape(&mut self) -> bool {
-        let open = self.search_panel.is_open();
-        if open {
+        let card = self.search_covers_text() && !self.view.hex_active();
+        if card {
             self.search_input(SearchInput::Cancel);
         }
-        open
+        card
     }
     /// Follow the pointer while the top edge of the docked panel is dragged.
     pub(super) fn search_dock_drag(&mut self) -> bool {
@@ -529,6 +574,7 @@ impl App {
             let _ = palette.input(kwil_view_model::palette_session::PaletteInput::Cancel);
         }
         self.menu_set(menu::State::Closed, false);
+        self.folder_focus(false);
         self.search_unfocused = false;
         self.search_origin = Origin::capture(&self.view);
         if self.search.is_none() {
@@ -643,11 +689,13 @@ impl App {
             return;
         };
         // Bounded draining and retry-on-wake are owned by SearchSession/Panel.
-        let outcome = self.search_panel.worker_ready(session, &self.view);
-        // Results stream in much faster than anyone reads them.
-        let streaming = self.search_panel.mode() == SearchMode::Files && session.is_searching();
-        if !self.search_view.dock.pace.admit(streaming, std::time::Instant::now()) && outcome.action.is_none() {
-            return;
+        let mut outcome = self.search_panel.worker_ready(session, &self.view);
+        if !self.search_paint_admitted() {
+            if outcome.action.is_none() {
+                return;
+            }
+            // The action cannot wait, only the painting can.
+            outcome.damage = Default::default();
         }
         // Find Next and Replace Next also run with a closed panel, which shows
         // no error of its own.
@@ -1118,6 +1166,7 @@ impl App {
         }
     }
     fn search_focus(&mut self) {
+        self.folder_focus(false);
         if std::mem::take(&mut self.search_unfocused) {
             self.search_dirty = true;
         }
@@ -1205,6 +1254,7 @@ pub(crate) mod host_dispatch_tests {
                 last_cursor_row: None,
                 last_bracket_rows: None,
                 search_view: Default::default(),
+                folder: folder_ui::Host::new(&HostProxy::Test(tx.clone())),
                 goto: None,
                 goto_epoch: 0,
                 goto_reveal: None,
@@ -1314,50 +1364,63 @@ pub(crate) mod host_dispatch_tests {
             rx,
         )
     }
-    fn press(app: &mut App, key: Key, text: Option<&str>, mods: ModifiersState) {
+    pub(crate) fn press(app: &mut App, key: Key, text: Option<&str>, mods: ModifiersState) {
         app.mods = mods;
         app.key_after_settings(None, &HostKey { logical_key: key, text, repeat: false });
     }
     fn ctrl(app: &mut App, c: &str) {
         press(app, Key::Character(c.into()), None, ModifiersState::CONTROL);
     }
-    fn named(app: &mut App, key: NamedKey, shift: bool) {
+    pub(crate) fn named(app: &mut App, key: NamedKey, shift: bool) {
         press(app, Key::Named(key), None, if shift { ModifiersState::SHIFT } else { ModifiersState::empty() });
     }
     #[test]
-    fn escape_ends_the_search_then_a_begun_command_then_the_extra_cursors() {
+    fn escape_ends_the_find_card_then_a_begun_command_then_the_extra_cursors() {
         use kwil_core_commands::Preset;
-        let begun = [(Preset::VsCode, vec!["ctrl+k"]), (Preset::Vim, vec!["d", "3", "\"", "g"])];
+        let begun = [(Preset::VsCode, vec!["ctrl+k"]), (Preset::Vim, vec!["d", "3", "\"", "g", ":"])];
         for (preset, begun) in begun {
-            for search in ["search.find", "search.findInFiles"] {
-                let (mut app, _rx) = host("one\ntwo\nthree");
-                app.settings.keymap = preset;
-                let cursors = [0, 4, 8].map(kwil_view_model::Cursor::caret).to_vec();
-                app.view.editor_mut().unwrap().set_cursors(cursors, 1).unwrap();
-                let count = |app: &App| app.view.editor().unwrap().cursors().len();
-                // With the keyboard in the search, and after a click into the text.
-                for in_text in [false, true] {
+            let (mut app, _rx) = host("one\ntwo\nthree");
+            app.settings.keymap = preset;
+            let place = |app: &mut App, heads: &[u64]| {
+                let cursors = heads.iter().map(|at| kwil_view_model::Cursor::caret(*at)).collect();
+                app.view.editor_mut().unwrap().set_cursors(cursors, heads.len() / 2).unwrap();
+            };
+            let state = |app: &App| (app.search_panel.is_open(), app.view.editor().unwrap().cursors().len());
+            for heads in [&[4][..], &[0, 4, 8]] {
+                place(&mut app, heads);
+                // With the keyboard in it, Escape closes either search.
+                for search in ["search.find", "search.findInFiles"] {
                     assert!(app.dispatch_search(search));
-                    if in_text {
-                        app.search_unfocus();
-                    }
                     named(&mut app, NamedKey::Escape, false);
-                    let state = (app.search_panel.is_open(), count(&app));
-                    assert_eq!(state, (false, 3), "{preset:?} {search}, keyboard in the text: {in_text}");
+                    assert_eq!(state(&app), (false, heads.len()), "{preset:?} {search}");
                 }
-                for keys in &begun {
-                    let (key, mods) = keys
-                        .strip_prefix("ctrl+")
-                        .map_or((*keys, ModifiersState::empty()), |key| (key, ModifiersState::CONTROL));
-                    press(&mut app, Key::Character(key.into()), mods.is_empty().then_some(key), mods);
-                    named(&mut app, NamedKey::Escape, false);
-                    assert_eq!(count(&app), 3, "{preset:?}: {keys} is cancelled first");
-                }
+                // With the keyboard in the text it closes the card, which covers text.
+                assert!(app.dispatch_search("search.find"));
+                app.search_unfocus();
                 named(&mut app, NamedKey::Escape, false);
-                assert_eq!(count(&app), 1);
-                assert_eq!(app.view.editor().unwrap().primary_cursor().head, 4, "the main cursor stays");
-                assert_eq!(bytes(&app), b"one\ntwo\nthree");
+                assert_eq!(state(&app), (false, heads.len()), "{preset:?}");
+                // The docked search covers nothing and stays.
+                assert!(app.dispatch_search("search.findInFiles"));
+                app.search_unfocus();
+                named(&mut app, NamedKey::Escape, false);
+                assert_eq!(state(&app), (true, 1), "{preset:?}");
+                app.dispatch_search("search.findInFiles");
+                named(&mut app, NamedKey::Escape, false);
+                assert!(!app.search_panel.is_open());
             }
+            place(&mut app, &[0, 4, 8]);
+            for keys in &begun {
+                let (key, mods) = keys
+                    .strip_prefix("ctrl+")
+                    .map_or((*keys, ModifiersState::empty()), |key| (key, ModifiersState::CONTROL));
+                press(&mut app, Key::Character(key.into()), mods.is_empty().then_some(key), mods);
+                named(&mut app, NamedKey::Escape, false);
+                assert_eq!(state(&app), (false, 3), "{preset:?}: {keys} is cancelled first");
+            }
+            named(&mut app, NamedKey::Escape, false);
+            assert_eq!(state(&app), (false, 1));
+            assert_eq!(app.view.editor().unwrap().primary_cursor().head, 4, "the main cursor stays");
+            assert_eq!(bytes(&app), b"one\ntwo\nthree");
         }
     }
 
@@ -1384,10 +1447,14 @@ pub(crate) mod host_dispatch_tests {
                 crate::document_ui::fixtures::publish(app);
             }
             UserEvent::WrapReady => app.wrap_ready(),
+            UserEvent::FolderReady => app.folder_ready(),
+            UserEvent::MarkdownReady(completion) => app.markdown_ready(*completion),
+            UserEvent::LogReady => app.logs_ready(),
+            UserEvent::PaletteRoot(Ok(root)) => app.set_search_root(root),
             _ => panic!("unexpected headless event"),
         }
     }
-    fn until(app: &mut App, rx: &Receiver<UserEvent>, ready: impl Fn(&App) -> bool) {
+    pub(crate) fn until(app: &mut App, rx: &Receiver<UserEvent>, ready: impl Fn(&App) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !ready(app) {
             let event = rx
@@ -1396,7 +1463,7 @@ pub(crate) mod host_dispatch_tests {
             dispatch(app, event);
         }
     }
-    fn worker_host(value: &str) -> (App, Receiver<UserEvent>, std::path::PathBuf) {
+    pub(crate) fn worker_host(value: &str) -> (App, Receiver<UserEvent>, std::path::PathBuf) {
         let (mut app, rx) = host("");
         let root = crate::test_support::directory("kwil-replace-host").unwrap();
         app.start_document_at(Some(root.clone()));
@@ -1410,7 +1477,7 @@ pub(crate) mod host_dispatch_tests {
         app.start_search();
         (app, rx, root)
     }
-    fn worker_stop(mut app: App, rx: Receiver<UserEvent>, root: std::path::PathBuf) {
+    pub(crate) fn worker_stop(mut app: App, rx: Receiver<UserEvent>, root: std::path::PathBuf) {
         until(&mut app, &rx, |app| {
             !app.view.search_replacement_pending()
                 && app.view.editor().is_none_or(|editor| !editor.has_pending_edit_receipt())
@@ -2509,6 +2576,114 @@ pub(crate) mod host_dispatch_tests {
         // The next search shows results again.
         app.search_input(SearchInput::ToggleCase);
         finish(&mut app, &rx);
+        assert!(results(&app).row_count() > 0);
+        worker_stop(app, rx, root);
+    }
+
+    /// Change between text and bytes. The document worker refuses that while
+    /// it still has other work, such as recovery data to write.
+    fn switch_hex(app: &mut App, rx: &Receiver<UserEvent>, bytes: bool) {
+        let busy = |app: &App| app.view.document_busy(app.view.active_id());
+        until(app, rx, |app| {
+            let status = app.document.live.transport.as_ref().unwrap().status();
+            !status.occupied && !status.retry_pending && !busy(app) && app.view.recovery_notice().is_none()
+        });
+        assert!(app.dispatch_hex("view.toggleHex"));
+        assert!(app.view.hex_active() == bytes || busy(app), "refused: {}", app.view.notice());
+        until(app, rx, |app| app.view.hex_active() == bytes && !busy(app));
+    }
+
+    #[test]
+    fn a_replacement_goes_on_while_the_active_tab_shows_bytes() {
+        let files = [("a.txt", "needle\n"), ("b.txt", "needle\n"), ("c.txt", "needle\n"), ("other.txt", "text\n")];
+        let (mut app, rx, root, folder) = previewed(&files);
+        let other = folder.join("other.txt");
+        app.view.open_path(other.clone()).unwrap();
+        until(&mut app, &rx, |app| opened(app, &other));
+        switch_hex(&mut app, &rx, true);
+        assert!(app.search_panel.folder_preview(), "the docked preview stays");
+        app.search_input(SearchInput::ReplaceAll);
+        finish(&mut app, &rx);
+        assert!(app.view.hex_active());
+        assert!(app.search_panel.status().contains("3 files applied"), "{}", app.search_panel.status());
+        assert_eq!(std::fs::read_to_string(folder.join("c.txt")).unwrap(), "DONE\n");
+        switch_hex(&mut app, &rx, false);
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn replacing_many_files_repaints_the_panel_a_few_times_a_second() {
+        let names: Vec<_> = (0..40).map(|n| format!("f{n:02}.txt")).collect();
+        let files: Vec<_> = names.iter().map(|name| (name.as_str(), "needle\n")).collect();
+        let (mut app, rx, root, _) = previewed(&files);
+        app.search_dirty = false;
+        let start = Instant::now();
+        app.search_input(SearchInput::ReplaceAll);
+        let mut paints = 0;
+        while app.search_panel.is_pending() {
+            dispatch(&mut app, rx.recv_timeout(Duration::from_secs(10)).expect("progress"));
+            paints += u32::from(std::mem::take(&mut app.search_dirty));
+        }
+        let quarters = (start.elapsed().as_millis() / 250) as u32;
+        assert!(paints <= quarters + 3, "{paints} repaints in {quarters} quarters of a second");
+        assert!(app.search_panel.status().contains("40 files applied"), "{}", app.search_panel.status());
+        assert!(paints > 0, "the end is painted");
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn results_in_files_with_other_encodings_are_found_again_too() {
+        let text = "needle one\nplain\ncaf\u{e9} needle two\n";
+        let marked = [&b"\xef\xbb\xbf"[..], text.as_bytes()].concat();
+        let latin: Vec<u8> = text.chars().map(|c| u8::try_from(u32::from(c)).unwrap()).collect();
+        for (kind, content) in [("byte order mark", marked), ("Latin-1", latin)] {
+            let (mut app, rx, root) = worker_host("");
+            let folder = folder_tree(&root);
+            let path = folder.join("a.txt");
+            std::fs::write(&path, content).unwrap();
+            app.set_search_root(folder);
+            app.dispatch_search("search.findInFiles");
+            folder_query(&mut app, "needle");
+            finish(&mut app, &rx);
+            named(&mut app, NamedKey::F4, false);
+            until(&mut app, &rx, |app| opened(app, &path));
+            named(&mut app, NamedKey::F4, false);
+            named(&mut app, NamedKey::F4, true);
+            assert_eq!((app.view.notice(), app.view.editor().unwrap().primary_cursor().head), ("", 0), "{kind}");
+            app.search_unfocus();
+            let args = CommandArgs { text: Some("new\nnew\n".into()), ..Default::default() };
+            app.view.execute("edit.insert", &args, 1).unwrap();
+            app.view.sync_all();
+            until(&mut app, &rx, |app| !app.view.editor().unwrap().has_pending_edit_receipt());
+            for (shift, at) in [(false, "new\nnew\nneedle one\nplain\n".len()), (true, "new\nnew\n".len())] {
+                named(&mut app, NamedKey::F4, shift);
+                assert_eq!(app.view.editor().unwrap().primary_cursor().head, at as u64, "{kind}");
+                assert_eq!(app.view.notice(), "", "{kind}");
+            }
+            app.view.file_command("file.save").unwrap();
+            until(&mut app, &rx, |app| !app.view.editor().unwrap().document().is_dirty());
+            worker_stop(app, rx, root);
+        }
+    }
+
+    #[test]
+    fn another_search_folder_during_the_last_file_keeps_what_the_replacement_says() {
+        let files = [("a.txt", "needle\n"), ("b.txt", "needle\n"), ("c.txt", "needle\n")];
+        let (mut app, rx, root, folder) = previewed(&files);
+        std::fs::write(folder.join("a.txt"), "needle changed outside\n").unwrap();
+        app.search_input(SearchInput::ReplaceAll);
+        until(&mut app, &rx, |app| app.search_panel.status().contains("file 3 of 3"));
+        app.set_search_root(root.clone());
+        finish(&mut app, &rx);
+        app.search_ready();
+        assert!(!app.search_panel.is_pending(), "no search of its own starts");
+        let status = app.search_panel.status();
+        assert!(status.contains("Replacement complete: 2 files applied, 1 skipped"), "{status}");
+        assert!(app.search_panel.results()[0].label.starts_with("Skipped a.txt: "));
+        // The next search is one in the new folder.
+        app.search_input(SearchInput::ToggleCase);
+        finish(&mut app, &rx);
+        assert_eq!(app.search_panel.text(SearchField::Root).0, root.to_string_lossy());
         assert!(results(&app).row_count() > 0);
         worker_stop(app, rx, root);
     }

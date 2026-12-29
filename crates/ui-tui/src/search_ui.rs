@@ -1304,7 +1304,7 @@ mod tests {
             terminal
                 .draw(|frame| {
                     tabs::draw(frame, &h.view, h.settings.tabs.layout);
-                    palette_ui::draw(frame, palette.model(), &h.keys);
+                    palette_ui::draw(frame, palette.model(), palette.is_scanning(), &h.keys);
                 })
                 .unwrap();
             let buffer = terminal.backend().buffer();

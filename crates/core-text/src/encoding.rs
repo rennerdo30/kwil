@@ -47,6 +47,8 @@ pub use snapshot_save::{
 const SAMPLE: usize = 64 << 10;
 const STRIDE: usize = 64 << 10;
 const SCRATCH: usize = 16 << 10;
+/// Free space a decoder wants at the end of its output.
+const SCRATCH_MARGIN: usize = 16;
 pub const MAX_VIEWPORT_BYTES: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +98,16 @@ impl Encoding {
             Codec::Utf32Le => "UTF-32LE",
             Codec::Utf32Be => "UTF-32BE",
         }
+    }
+
+    /// One line of a file as text, to compare it with a decoded document. None
+    /// when the bytes are not text in this encoding.
+    pub fn decode_line(self, line: &[u8]) -> Option<String> {
+        // No encoding needs more than three bytes of UTF-8 for one of its own.
+        let mut text = vec![0; 3 * line.len() + SCRATCH_MARGIN];
+        let (result, _, written) = Decoder::new(self).decode_to_utf8_without_replacement(line, &mut text, true);
+        text.truncate(written);
+        matches!(result, encoding_rs::DecoderResult::InputEmpty).then(|| String::from_utf8(text).ok()).flatten()
     }
 
     pub(crate) fn iso2022(self) -> bool {
@@ -152,6 +164,17 @@ impl Encoding {
             2 => u16::from_be_bytes(unit.try_into().unwrap()) as u32,
             _ => unit[0] as u32,
         })
+    }
+
+    /// Whether a file in this encoding can hold `character`.
+    pub fn can_encode(self, character: char) -> bool {
+        if self == Self::UTF8 || self.fixed_width() > 1 {
+            return true;
+        }
+        let (mut text, mut scratch) = ([0; 4], [0; 32]);
+        let text = character.encode_utf8(&mut text);
+        let (result, read, _) = self.encoder().encode_from_utf8_without_replacement(text, &mut scratch, true);
+        matches!(result, encoding_rs::EncoderResult::InputEmpty) && read == text.len()
     }
 
     pub(crate) fn decoder(self) -> Decoder {

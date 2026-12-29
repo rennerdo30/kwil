@@ -1026,6 +1026,7 @@ impl App {
     /// while any overlay asked for a frame through its `Paint`.
     pub(super) fn overlay_paint_pending(&self) -> bool {
         self.search_dirty
+            || self.folder.dirty
             || self.logs.body_paint.pending()
             || self.logs.paint.pending()
             || self.settings_view.paint.pending()

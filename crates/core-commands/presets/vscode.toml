@@ -95,6 +95,9 @@ command = "search.findNext"
 keys = "shift+f3"
 command = "search.findPrevious"
 [[bindings]]
+keys = "ctrl+b"
+command = "view.toggleFolderList"
+[[bindings]]
 keys = "f4"
 command = "search.nextResult"
 [[bindings]]
@@ -135,6 +138,26 @@ keys = "up"
 command = "palette.previous"
 context = "palette"
 
+[[bindings]]
+keys = "ctrl+l"
+command = "edit.selectLine"
+context = "editor"
+[[bindings]]
+keys = "ctrl+shift+l"
+command = "edit.selectAllMatches"
+context = "editor"
+[[bindings]]
+keys = "ctrl+shift+z"
+command = "edit.redo"
+context = "editor"
+[[bindings]]
+keys = "ctrl+enter"
+command = "edit.insertLineBelow"
+context = "editor"
+[[bindings]]
+keys = "ctrl+shift+enter"
+command = "edit.insertLineAbove"
+context = "editor"
 [[bindings]]
 keys = "ctrl+shift+k"
 command = "edit.deleteLine"

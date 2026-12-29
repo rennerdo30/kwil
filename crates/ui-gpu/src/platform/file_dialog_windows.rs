@@ -45,6 +45,7 @@ const IID_SAVE: GUID = GUID::from_u128(0x84bccd23_5fde_4cdb_aea4_af64b83d78ab);
 
 // Flags copied from SDK FILEOPENDIALOGOPTIONS. Never permit multi-select,
 // virtual namespace results, validation bypass or Shell test-file creation.
+const PICK_FOLDERS: u32 = 0x20;
 const FORCE_FILESYSTEM: u32 = 0x40;
 const PATH_MUST_EXIST: u32 = 0x800;
 const FILE_MUST_EXIST: u32 = 0x1000;
@@ -333,18 +334,19 @@ fn show_accepted(hr: HRESULT) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Workspace checks the file name for each prompt kind; a drive root has none.
 fn path_from_native_units(units: &[u16]) -> Result<std::path::PathBuf, String> {
     if units.is_empty() || units.len() >= MAX_PATH_UNITS || units.contains(&0) {
         return Err("dialog returned an empty, invalid or overlong path".into());
     }
     let path = std::path::PathBuf::from(OsString::from_wide(units));
-    if !path.is_absolute() || path.file_name().is_none() {
-        return Err("dialog did not accept an absolute file destination".into());
+    if !path.is_absolute() {
+        return Err("dialog did not accept an absolute path".into());
     }
     Ok(path)
 }
 fn options(kind: FilePromptKind, previous: u32) -> u32 {
-    let unsafe_options = 0x80 | 0x100 | 0x200 | 0x20 | 0x2000; // virtual, no-validation, multi, folders, create prompt
+    let unsafe_options = 0x80 | 0x100 | 0x200 | PICK_FOLDERS | 0x2000; // virtual, no-validation, multi, folders, create prompt
     let base = (previous & !unsafe_options)
         | FORCE_FILESYSTEM
         | PATH_MUST_EXIST
@@ -353,6 +355,7 @@ fn options(kind: FilePromptKind, previous: u32) -> u32 {
         | DONT_ADD_TO_RECENT;
     match kind {
         FilePromptKind::Open => base | FILE_MUST_EXIST,
+        FilePromptKind::Folder => (base & !FILE_MUST_EXIST) | PICK_FOLDERS,
         FilePromptKind::SaveAs | FilePromptKind::SaveUncompressedAs => (base & !FILE_MUST_EXIST) | OVERWRITE_PROMPT,
         _ => base,
     }
@@ -370,7 +373,7 @@ fn choose_inner(request: &Request, pump: &Pump) -> Result<Outcome, String> {
         return Err("native owner window is unavailable".into());
     }
     let (class, iid) = match request.ticket.kind() {
-        FilePromptKind::Open => (&CLSID_OPEN, &IID_OPEN),
+        FilePromptKind::Open | FilePromptKind::Folder => (&CLSID_OPEN, &IID_OPEN),
         FilePromptKind::SaveAs | FilePromptKind::SaveUncompressedAs => (&CLSID_SAVE, &IID_SAVE),
         _ => return Err("this prompt is not a native chooser".into()),
     };
@@ -397,7 +400,7 @@ fn choose_inner(request: &Request, pump: &Pump) -> Result<Outcome, String> {
     let item = ComPtr(item);
     check("SHCreateItemFromParsingName(save folder)", hr)?;
     check("IFileDialog::SetFolder", unsafe { (vtable.set_folder)(dialog.0, item.0) })?;
-    if request.ticket.kind() != FilePromptKind::Open
+    if !matches!(request.ticket.kind(), FilePromptKind::Open | FilePromptKind::Folder)
         && let Some(name) = &request.suggested_name
     {
         let mut wide: Vec<u16> = name.encode_wide().take(MAX_PATH_UNITS).collect();
@@ -576,6 +579,9 @@ mod tests {
         assert!(show_accepted(0).unwrap());
         assert!(show_accepted(0x80070005u32 as i32).unwrap_err().contains("80070005"));
         assert_ne!(options(FilePromptKind::Open, 0) & FILE_MUST_EXIST, 0);
+        assert_eq!(options(FilePromptKind::Open, PICK_FOLDERS) & PICK_FOLDERS, 0);
+        assert_ne!(options(FilePromptKind::Folder, 0) & PICK_FOLDERS, 0);
+        assert_ne!(options(FilePromptKind::Folder, 0) & FORCE_FILESYSTEM, 0);
     }
     #[test]
     fn native_utf16_round_trips_unpaired_surrogate_without_replacement() {

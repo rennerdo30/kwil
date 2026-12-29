@@ -80,7 +80,9 @@ impl Gate {
                 return;
             }
         };
-        let suggested_name = (ticket.kind() != kwil_view_model::FilePromptKind::Open)
+        use kwil_view_model::FilePromptKind;
+        let folder = ticket.kind() == FilePromptKind::Folder;
+        let suggested_name = (ticket.kind() != FilePromptKind::Open && !folder)
             .then(|| {
                 workspace
                     .view(ticket.document())
@@ -100,7 +102,11 @@ impl Gate {
         match port.submit(request) {
             Ok(()) => {
                 self.active = Some(ticket);
-                workspace.set_notice("Choose a destination in the system file dialog".into());
+                workspace.set_notice(if folder {
+                    "Choose a folder in the system dialog".into()
+                } else {
+                    "Choose a destination in the system file dialog".into()
+                });
             }
             Err((request, error)) => {
                 workspace.cancel_native_file_prompt(&request.ticket);
@@ -384,6 +390,30 @@ mod tests {
         assert!(!workspace.close_pending());
         assert!(workspace.editor().unwrap().document().is_dirty());
         assert!(workspace.editor().unwrap().document().path().is_none());
+    }
+    #[test]
+    fn open_folder_goes_through_the_same_native_worker_and_adopts_the_choice() {
+        let mut workspace = Workspace::new(View::new(None)).unwrap();
+        let (mut gate, mut fake) = (Gate::default(), Fake::default());
+        gate.event(&mut workspace, Event::Ready);
+        workspace.file_command("file.openFolder").unwrap();
+        assert!(workspace.native_file_prompt().is_some(), "no typed path where a system dialog exists");
+        gate.sync(&mut workspace, 1, &mut fake);
+        let request = fake.request.take().expect("the folder picker is requested off the UI thread");
+        assert_eq!(request.ticket.kind(), kwil_view_model::FilePromptKind::Folder);
+        assert!(request.suggested_name.is_none());
+        let outcome = Outcome::Cancelled;
+        gate.event(&mut workspace, Event::Completed { ticket: *request.ticket, outcome });
+        assert!(workspace.file_prompt().is_none() && workspace.open_folder_state().is_none());
+        workspace.file_command("file.openFolder").unwrap();
+        gate.sync(&mut workspace, 1, &mut fake);
+        let request = fake.request.take().unwrap();
+        // A drive root has no file name; it is still a folder to open.
+        let root = std::env::temp_dir().ancestors().last().unwrap().to_owned();
+        let outcome = Outcome::Accepted(root);
+        gate.event(&mut workspace, Event::Completed { ticket: *request.ticket, outcome });
+        assert!(workspace.file_prompt().is_none());
+        assert!(!workspace.notice().contains("File dialog"), "{}", workspace.notice());
     }
     #[test]
     fn edit_then_accept_cannot_queue_save_for_newer_revision() {

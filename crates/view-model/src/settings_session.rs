@@ -482,6 +482,11 @@ impl SettingsSession {
     /// Flips an on/off setting from a command, with the same save path as the
     /// settings screen. Returns the new value.
     pub fn toggle(&mut self, id: &'static str) -> Result<bool, String> {
+        self.switch(id, None)
+    }
+    /// Set an on/off setting, or flip it without a value. A setting that already
+    /// has the value is not written again.
+    pub fn switch(&mut self, id: &'static str, value: Option<bool>) -> Result<bool, String> {
         if self.panel_has_draft() || self.editing.is_some() || self.has_conflict() {
             return Err("Finish the current settings edit first".into());
         }
@@ -494,8 +499,11 @@ impl SettingsSession {
         let Ok(SettingValue::Bool(current)) = menu.document().current_value(id) else {
             return Err(format!("{id} is not an on/off setting"));
         };
-        self.edit_document(|doc| doc.edit(id, SettingValue::Bool(!current)))?;
-        Ok(!current)
+        let value = value.unwrap_or(!current);
+        if value != current {
+            self.edit_document(|doc| doc.edit(id, SettingValue::Bool(value)))?;
+        }
+        Ok(value)
     }
     pub fn open_log_highlights(&mut self) -> Result<(), String> {
         self.open();

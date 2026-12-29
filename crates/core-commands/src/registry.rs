@@ -18,7 +18,7 @@ macro_rules! commands {
 commands! {
     "File" => {
         "file.new" => "New File", "file.open" => "Open File",
-        "file.openFolder" => "Open Folder", "file.save" => "Save",
+        "file.openFolder" => "Open Folder", "file.closeFolder" => "Close Folder", "file.save" => "Save",
         "file.saveAs" => "Save As", "file.saveAll" => "Save All",
         "file.saveUncompressedAs" => "Save Uncompressed As…",
         "file.close" => "Close File", "file.closeAll" => "Close All Files",
@@ -51,7 +51,11 @@ commands! {
         "edit.insertLineStart" => "Insert at First Nonblank", "edit.appendLineEnd" => "Append at Line End"
         , "edit.newline" => "Insert Newline", "edit.backspace" => "Delete Previous Character",
         "edit.delete" => "Delete Next Character", "edit.deleteWordBackward" => "Delete Previous Word",
-        "edit.deleteWordForward" => "Delete Next Word", "edit.selectWord" => "Select Word", "edit.selectLine" => "Select Line"
+        "edit.deleteWordForward" => "Delete Next Word", "edit.selectWord" => "Select Word", "edit.selectLine" => "Select Line",
+        "edit.selectAllMatches" => "Select All Matches", "edit.insertLineBelow" => "Insert Line Below",
+        "edit.insertLineAbove" => "Insert Line Above", "edit.sortLinesAscending" => "Sort Lines Ascending",
+        "edit.sortLinesDescending" => "Sort Lines Descending", "edit.upperCase" => "Change to Upper Case",
+        "edit.lowerCase" => "Change to Lower Case", "edit.titleCase" => "Change to Title Case"
     },
     "Navigation" => {
         "navigation.goToLine" => "Go to Line", "navigation.matchBracket" => "Go to Matching Bracket",
@@ -82,7 +86,8 @@ commands! {
         "view.zoomOut" => "Zoom Out", "view.zoomReset" => "Reset Zoom",
         "view.logFilters" => "Filter Log Levels and Time",
         "view.markdownText" => "Markdown: Text", "view.markdownPreview" => "Markdown: Preview", "view.markdownSplit" => "Markdown: Split",
-        "view.toggleMarkdown" => "Toggle Markdown Preview", "view.settings" => "Open Settings",
+        "view.toggleMarkdown" => "Toggle Markdown Preview", "view.toggleFolderList" => "Toggle Folder List",
+        "view.settings" => "Open Settings",
         "view.settingsFile" => "Open Settings File"
     },
     "Keymap" => {

@@ -26,6 +26,7 @@ mod file_prompt;
 mod window_placement;
 // Until ROOT adopts the file-type registration backend; then `mod filetypes_ui;`.
 mod filetypes_ui;
+mod folder_ui;
 mod font;
 #[cfg(all(windows, feature = "gpu"))]
 mod gpu_surface;
@@ -217,6 +218,7 @@ enum UserEvent {
     WrapReady,
     StartupFontReady,
     SearchReady,
+    FolderReady,
     WindowPlacementLoaded(Result<Option<window_placement::Placement>, String>),
     WindowPlacementProgress,
     #[cfg(windows)]
@@ -271,6 +273,7 @@ impl UserEvent {
             | Self::WrapReady
             | Self::StartupFontReady
             | Self::SearchReady
+            | Self::FolderReady
             | Self::PaletteReady
             | Self::ThemeReady
             | Self::SettingsPanelReady
@@ -318,6 +321,7 @@ impl UserEvent {
             Self::WrapReady => "WrapReady",
             Self::StartupFontReady => "StartupFontReady",
             Self::SearchReady => "SearchReady",
+            Self::FolderReady => "FolderReady",
             Self::WindowPlacementLoaded(_) => "WindowPlacementLoaded",
             Self::WindowPlacementProgress => "WindowPlacementProgress",
             #[cfg(windows)]
@@ -928,6 +932,7 @@ struct App {
     last_cursor_row: Option<u64>,
     last_bracket_rows: Option<[u64; 2]>,
     search_view: search_view::View,
+    folder: folder_ui::Host,
     goto: Option<palette_ui::GoToPrompt>,
     goto_epoch: u64,
     goto_reveal: Option<(kwil_view_model::SessionDocumentId, u64)>,
@@ -1156,6 +1161,7 @@ pub fn run_workspace_with_external_open(
                 last_cursor_row: None,
                 last_bracket_rows: None,
                 search_view: Default::default(),
+                folder: folder_ui::Host::new(&proxy),
                 goto: None,
                 goto_epoch: 0,
                 goto_reveal: None,
@@ -1763,7 +1769,7 @@ impl App {
         let title = self.title_state();
         let mut frame = tabs::frame(
             &self.view,
-            self.size,
+            self.layout(),
             &self.ui,
             self.ch(),
             self.settings.tabs.layout,
@@ -1771,7 +1777,6 @@ impl App {
             self.hover,
             title,
         );
-        frame.layout = self.layout();
         frame.drag = self.tab_drag.filter(|drag| drag.drop.is_some());
         let body = self.body_area();
         frame.geometry.body = body;
@@ -1864,6 +1869,9 @@ impl App {
         if self.search_view.dock.drag.is_some() {
             return CursorIcon::NsResize;
         }
+        if self.folder.drag.is_some() {
+            return CursorIcon::EwResize;
+        }
         if self.tab_drag.is_some_and(|drag| drag.drop.is_some()) {
             return CursorIcon::Grabbing;
         }
@@ -1933,6 +1941,13 @@ impl App {
                 CursorIcon::Default
             };
         }
+        if self.surface_at(pointer) == Layer::Folder {
+            return match self.folder.hover {
+                Some(folder_ui::Target::Edge) => CursorIcon::EwResize,
+                Some(folder_ui::Target::Row(_)) => CursorIcon::Pointer,
+                None => CursorIcon::Default,
+            };
+        }
         let modal = self.file_modal() || self.language_owns_input() || self.logs.is_open();
         let over_button = matches!(
             self.hover,
@@ -1961,7 +1976,7 @@ impl App {
     }
     fn update_hover(&mut self) {
         let (x, y) = self.pointer;
-        let lay = chrome::layout(self.size, &self.ui, self.settings.tabs.layout);
+        let lay = self.layout();
         let hover = if let Some(index) = self.menu.titles.iter().position(|title| title.contains(x, y)) {
             chrome::Hover::Title(index)
         } else if lay.strip.contains(x, y) {
@@ -2123,13 +2138,18 @@ impl App {
         self.wrap_lend_source();
         // Addressed events/edits invalidate search by document + revision.
         // This only captures an existing typed Editor snapshot, never decodes.
-        if !self.view.hex_active()
+        // Find in Files does not need the text: a replacement goes on.
+        let files = self.search_panel.mode() == kwil_view_model::search_panel::SearchMode::Files;
+        if (files || !self.view.hex_active())
             && let Some(session) = &mut self.search
         {
             match self.search_panel.sync_document(session, &self.view) {
                 Ok(outcome) => {
-                    self.search_dirty |= outcome.damage.panel || outcome.damage.signal;
-                    d.status |= outcome.damage.status;
+                    let panel = outcome.damage.panel || outcome.damage.signal;
+                    if !panel || self.search_paint_admitted() {
+                        self.search_dirty |= panel;
+                        d.status |= outcome.damage.status;
+                    }
                     // The open card shows its own state (see search_outcome).
                     if outcome.damage.status && !self.search_panel.is_open() {
                         self.view.set_notice(self.search_panel.status().to_owned());
@@ -2332,6 +2352,10 @@ impl App {
             self.update_file_prompt();
             return;
         }
+        // Before everything that is shown in place of the text.
+        if self.folder_key(ev) {
+            return;
+        }
         if self.compare_key(ev) {
             return;
         }
@@ -2453,10 +2477,10 @@ impl App {
                 match keys.feed_with_selection(chord) {
                     VimResult::Pending => return,
                     VimResult::Command(call) => {
-                        if call.id == "mode.normal"
-                            && mode == kwil_core_commands::Mode::Normal
-                            && self.several_cursors()
-                            && self.search_escape()
+                        if !self.folder_admits(call.id, true) {
+                            return;
+                        }
+                        if call.id == "mode.normal" && mode == kwil_core_commands::Mode::Normal && self.search_escape()
                         {
                             return;
                         }
@@ -2467,6 +2491,7 @@ impl App {
                             return;
                         }
                         if self.dispatch_logs(call.id)
+                            || self.dispatch_folder(call.id)
                             || self.dispatch_language(call.id)
                             || self.dispatch_search_call(&call)
                             || self.dispatch_settings(call.id)
@@ -2536,15 +2561,14 @@ impl App {
                     VimResult::Unbound => {
                         let suppressed = keys.suppresses_fallback();
                         let fallback = Self::unbound_key(keys, &ev.logical_key, ev.text, self.mods);
-                        if matches!(ev.logical_key, Key::Named(NamedKey::Escape))
-                            && !suppressed
-                            && !chord_begun
-                            && self.several_cursors()
-                        {
-                            if !self.search_escape() {
-                                self.edit(input::Action::Command("edit.singleCursor"));
+                        if matches!(ev.logical_key, Key::Named(NamedKey::Escape)) && !suppressed && !chord_begun {
+                            if self.search_escape() {
+                                return;
                             }
-                            return;
+                            if self.several_cursors() {
+                                self.edit(input::Action::Command("edit.singleCursor"));
+                                return;
+                            }
                         }
                         if self.view.hex_active() {
                             if suppressed {
@@ -2596,9 +2620,29 @@ impl App {
         input::translate(key, text, mods, false).map_or(UnboundKey::Ignore, UnboundKey::Edit)
     }
 
+    /// Large sorts, case changes and match searches go to the worker.
+    fn dispatch_text_command(&mut self, id: &str) -> bool {
+        let other_body = self.view.hex_active() || self.view.compare.open || self.logs.owns_body();
+        if other_body || kwil_view_model::TextCommand::from_id(id).is_none() {
+            return false;
+        }
+        if self.preview_blocks_command(id) || self.wrap_command(id, 1, false) {
+            return true;
+        }
+        match self.view.start_text_command(id) {
+            Ok(false) => return false,
+            Ok(true) => self.apply(Damage { status: true, ..Default::default() }),
+            Err(error) => {
+                let damage = self.view.set_notice(error.to_string());
+                self.apply(damage);
+            }
+        }
+        true
+    }
+
     fn dispatch_format(&mut self, id: &str) -> bool {
         if !matches!(id, "edit.formatDocument" | "edit.formatSelection") {
-            return false;
+            return self.dispatch_text_command(id);
         }
         if self.preview_blocks_command(id) || self.wrap_command(id, 1, false) {
             return true;
@@ -2625,8 +2669,13 @@ impl App {
         if self.file_modal() || self.language_owns_input() {
             return;
         }
-        if self.hex_edit(&action) {
+        let id = if let input::Action::Command(id) = action { id } else { "edit.insert" };
+        if !self.folder_admits(id, true) || self.hex_edit(&action) {
             return;
+        }
+        let typed = matches!(action, input::Action::Text(_));
+        if typed && let Some(host) = &self.highlighting {
+            host.share_language(&mut self.view);
         }
         let (id, text) = match action {
             input::Action::Command(id) => (id, None),
@@ -2638,6 +2687,7 @@ impl App {
         if self.dispatch_format(id)
             || self.dispatch_language(id)
             || self.dispatch_compare(id)
+            || self.dispatch_folder(id)
             || self.dispatch_logs(id)
             || self.dispatch_markdown(id)
             || self.dispatch_search(id)
@@ -2666,8 +2716,13 @@ impl App {
             input::Action::Text(text) => Some(text),
             input::Action::Command(_) => None,
         };
-        let args =
-            CommandArgs { text, at: self.started.elapsed(), extend: self.mods.shift_key(), ..Default::default() };
+        let args = CommandArgs {
+            text,
+            typed,
+            at: self.started.elapsed(),
+            extend: self.mods.shift_key(),
+            ..Default::default()
+        };
         let result = if matches!(id, "edit.copy" | "edit.cut" | "edit.paste") {
             let hwnd = self.gfx.as_ref().map_or(0, |gfx| gfx.hwnd);
             self.view
@@ -2952,6 +3007,7 @@ impl App {
             self.search_area = None;
             self.pending.full = true;
         }
+        let folder = self.folder_frame();
         let rows = self.text_rows();
         let view_rows = self.content_rows();
         if view_rows != self.view.rows() {
@@ -3004,7 +3060,7 @@ impl App {
         }
         // An edit or undo can enable a button without touching the tabs.
         chrome_changed |= painted_tools != self.menu.toolbar;
-        let search_covered = self.search_covered();
+        let search_covered = self.search_cover();
         self.menu.toolbar_surface = Some((self.size.0, self.size.1, self.ui.scale.to_bits()));
         if let Some(native) = self.gfx.as_mut().and_then(|gfx| gfx.native.as_mut()) {
             let plus = self.chrome_frame.as_ref().and_then(|frame| menu::new_tab_tool(frame.plus));
@@ -3539,7 +3595,14 @@ impl App {
                 winit::dpi::PhysicalSize::new(caret.w as u32, caret.h as u32),
             );
         }
-        // Search surfaces come before the menus, which open above them.
+        // The side and bottom panels come before the menus, which open above.
+        if let (Some(area), Some(ui_font)) = (folder, self.ui_font.as_mut())
+            && (p.full || self.folder.dirty || content_restored)
+        {
+            let below_tabs = self.settings.tabs.layout == kwil_core_commands::settings::TabLayout::Vertical;
+            folder_ui::draw(&mut self.folder, pixels, w, ui_font, theme, &self.ui, area, below_tabs);
+            damage.push(area);
+        }
         if let Some(ui_font) = self.ui_font.as_mut() {
             self.search_view.unfocused = self.search_unfocused;
             let session = self.search.as_ref();
@@ -3588,6 +3651,7 @@ impl App {
         if let (Some(palette), Some(ui_font)) =
             (self.palette.as_ref().filter(|palette| palette.model().is_open()), self.ui_font.as_mut())
         {
+            self.palette_view.scanning = palette.is_scanning();
             self.palette_area = palette_view::draw(
                 palette.model(),
                 pixels,
@@ -3653,6 +3717,7 @@ impl App {
             spawn_ui_fallback(&self.proxy, id, ui_font.needs_symbols());
         }
         if let (Some(prompt), Some(ui_font)) = (self.goto.as_ref(), self.ui_font.as_mut()) {
+            self.palette_view.scanning = false;
             self.palette_area = palette_view::draw(
                 &prompt.model,
                 pixels,
@@ -5033,6 +5098,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.search_ready();
                 Damage::default()
             }
+            UserEvent::FolderReady => {
+                self.folder_ready();
+                return;
+            }
             UserEvent::CloseDialog(reply) => {
                 if !self.consume_close_dialog_notification(reply) {
                     return;
@@ -5094,15 +5163,17 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PaletteReady => {
                 let mut notice = false;
                 if let Some(palette) = &mut self.palette {
-                    let changed = palette.worker_ready();
-                    if let Some(report) = palette.take_discovery_report()
-                        && (report.errors > 0 || report.end != kwil_core_workspace::catalogue::WalkEnd::Complete)
-                    {
-                        notice = true;
-                        self.view.set_notice(format!(
-                            "File catalogue: {} files, {} skipped; {:?}",
-                            report.files, report.errors, report.end
-                        ));
+                    let mut changed = palette.worker_ready();
+                    if let Some(report) = palette.take_discovery_report() {
+                        // An empty list says "No matches" from now on.
+                        changed |= palette.model().is_open();
+                        if report.errors > 0 || report.end != kwil_core_workspace::catalogue::WalkEnd::Complete {
+                            notice = true;
+                            self.view.set_notice(format!(
+                                "File catalogue: {} files, {} skipped; {:?}",
+                                report.files, report.errors, report.end
+                            ));
+                        }
                     }
                     if changed {
                         self.palette_redraw();
@@ -5309,7 +5380,8 @@ impl ApplicationHandler<UserEvent> for App {
                 self.apply_language_mappings(language_mappings);
                 let font_changed = settings.font != self.settings.font;
                 let tabs_changed = settings.editor.tab_size != self.settings.editor.tab_size;
-                let layout_changed = settings.tabs.layout != self.settings.tabs.layout;
+                let layout_changed =
+                    settings.tabs.layout != self.settings.tabs.layout || settings.folder != self.settings.folder;
                 let keymap_changed =
                     settings.keymap != self.settings.keymap || settings.bindings != self.settings.bindings;
                 self.settings = *settings;
@@ -5330,6 +5402,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 self.search_settings_ready();
+                self.folder_sync();
                 self.view.set_editor_settings(&self.settings);
                 self.view.set_session_restore(self.settings.files.restore_session);
                 if layout_changed {
@@ -5635,6 +5708,7 @@ impl ApplicationHandler<UserEvent> for App {
                 {
                     if *state == ElementState::Pressed && *button == MouseButton::Left {
                         self.search_unfocus();
+                        self.folder_focus(false);
                         self.compare_click();
                     }
                     return;
@@ -5693,7 +5767,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = (position.x.max(0.0) as usize, position.y.max(0.0) as usize);
-                if self.search_dock_drag() {
+                if self.search_dock_drag() || self.folder_drag() {
                     self.update_pointer_cursor();
                     return;
                 }
@@ -5708,6 +5782,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if self.menu.state.is_open() {
                     self.menu_track();
                 }
+                self.folder_track();
                 self.search_hover();
                 if self.settings_open() {
                     self.settings_track();
@@ -5762,6 +5837,9 @@ impl ApplicationHandler<UserEvent> for App {
                     self.hex_cancel_input();
                     return;
                 }
+                if self.folder_contains(self.pointer) {
+                    return;
+                }
                 self.open_context();
                 self.update_pointer_cursor();
             }
@@ -5780,23 +5858,10 @@ impl ApplicationHandler<UserEvent> for App {
                 if state == ElementState::Pressed && self.menu.state.is_open() && self.menu_mouse(el) {
                     return;
                 }
-                if state == ElementState::Released && self.search_dock_release() {
+                if state == ElementState::Released && (self.search_dock_release() || self.folder_release()) {
                     return;
                 }
-                if self.logs.owns_body() && !self.logs_blocked() {
-                    if state == ElementState::Pressed {
-                        self.pointer_down();
-                        if self.drag.is_some() {
-                            return;
-                        }
-                        if self.logs_mouse() {
-                            return;
-                        }
-                    } else if self.drag.take().is_some() || self.logs.owns_point(self.pointer) {
-                        return;
-                    }
-                }
-                if state == ElementState::Pressed && self.search_pressed() {
+                if self.panels_button(state == ElementState::Pressed) {
                     return;
                 }
                 if self.settings_open() {
@@ -5821,6 +5886,10 @@ impl ApplicationHandler<UserEvent> for App {
                         return;
                     }
                     if self.menu_mouse(el) {
+                        return;
+                    }
+                    if self.folder_mouse() {
+                        self.click_count.clear();
                         return;
                     }
                     let frame = self.tab_frame();
@@ -5903,7 +5972,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.user_event(el, UserEvent::DroppedFile(path));
             }
-            WindowEvent::Focused(true) => self.user_event(el, UserEvent::SessionChanged(remote::detect())),
+            WindowEvent::Focused(true) => {
+                // Files may have changed while another program was in front.
+                self.folder.list.refresh();
+                self.user_event(el, UserEvent::SessionChanged(remote::detect()));
+            }
             WindowEvent::Occluded(false) => self.apply(Damage { full: true, ..Default::default() }),
             WindowEvent::KeyboardInput { event, .. } => {
                 if !self.language_owns_input() && self.save_path.is_none() && self.menu_alt(&event) {
@@ -6042,6 +6115,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.close_context();
                 self.drag = None;
                 self.search_dock_release();
+                self.folder_release();
                 self.selecting = false;
                 self.click_count.clear();
                 self.composing = false;
@@ -6103,6 +6177,7 @@ impl ApplicationHandler<UserEvent> for App {
                         // Scrolls the list; selection, drafts and reviews stay put.
                         Layer::Settings if steps != 0 => self.settings_wheel(steps < 0),
                         Layer::Search => self.search_wheel(steps),
+                        Layer::Folder => self.folder_wheel(steps),
                         Layer::Palette => {
                             for _ in 0..steps.unsigned_abs().min(8) {
                                 self.palette_input(if steps < 0 {
@@ -6117,6 +6192,7 @@ impl ApplicationHandler<UserEvent> for App {
                     return;
                 }
                 self.menu.alt_tap = false;
+
                 let (x, y) = match delta {
                     MouseScrollDelta::LineDelta(x, y) => (-f64::from(x) * 3.0, -f64::from(y) * 3.0),
                     MouseScrollDelta::PixelDelta(p) => (
@@ -6255,10 +6331,11 @@ impl App {
             }
             WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left, .. } => {
                 let Some(tabs::Drag { document, drop: Some(drop), .. }) = self.tab_drag.take() else { return false };
-                let (title, ch, kind, size) = (self.title_state(), self.ch(), self.settings.tabs.layout, self.size);
+                let (title, ch, kind) = (self.title_state(), self.ch(), self.settings.tabs.layout);
+                let layout = self.layout();
                 let (ui, font) = (&self.ui, &mut self.ui_font);
                 let shown = |view: &Workspace| {
-                    tabs::frame(view, size, ui, ch, kind, font.as_mut(), chrome::Hover::None, title).geometry
+                    tabs::frame(view, layout, ui, ch, kind, font.as_mut(), chrome::Hover::None, title).geometry
                 };
                 if let Err(error) = tabs::drop_tab(&mut self.view, document, drop, shown) {
                     self.view.set_notice(error.to_string());

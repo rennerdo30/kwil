@@ -1257,7 +1257,7 @@ impl App {
         self.logs_repaint();
     }
     pub(super) fn logs_key(&mut self, event: &HostKey<'_>) -> bool {
-        if !self.logs.open || self.logs_blocked() {
+        if !self.logs.open || self.logs_blocked() || self.folder_has_keys() {
             return false;
         }
         self.sync_logs();
@@ -1443,7 +1443,7 @@ impl App {
         true // all remaining keys belong to the card, never the document.
     }
     pub(super) fn capture_logs_composition(&self) -> Option<Composition> {
-        if self.logs_blocked() || Source::capture(&self.view) != self.logs.source {
+        if self.logs_blocked() || self.folder_has_keys() || Source::capture(&self.view) != self.logs.source {
             return None;
         }
         self.logs.destination()
@@ -1474,6 +1474,7 @@ impl App {
         if !self.logs.owns_point(self.pointer) {
             return false;
         }
+        self.folder_focus(false);
         if !self.logs.geometry_matches(self.size, &self.ui) {
             self.logs_repaint();
             return true;
@@ -1922,6 +1923,30 @@ mod tests {
             assert!(app.dispatch_logs(command.id), "{} needs a host", command.id);
             assert_eq!(app.view.notice(), "Open a log file first", "{}", command.id);
         }
+    }
+
+    #[test]
+    fn the_first_click_beside_the_focused_search_reaches_the_log_and_not_the_text_below() {
+        let path = std::env::temp_dir().join(format!("kwil-log-click-{}.log", std::process::id()));
+        std::fs::write(&path, b"INFO first\nERROR second\nWARN third\n").unwrap();
+        let file = kwil_core_text::TextFile::open(&path).unwrap();
+        file.build_index(1).unwrap();
+        let (mut app, _events) = crate::search_ui::host_dispatch_tests::host("");
+        app.view = Workspace::new(View::new(Some((path.clone(), file)))).unwrap();
+        app.logs.admit_projection_disk(1 << 20);
+        assert!(app.dispatch_logs("log.filter"));
+        app.dispatch_search("search.findInFiles");
+        assert!(app.logs.is_open() && app.search_focused() && app.logs_blocked());
+        let body = app.body_area();
+        app.logs.body = Rect { x: body.x, y: body.y, w: body.width, h: body.height };
+        (app.logs.body_top, app.logs.source_width) = (body.y, body.width);
+        app.pointer = (body.x + body.width / 2, body.y + 30);
+        assert!(app.panels_button(true), "one click is enough");
+        assert!(!app.search_focused());
+        assert!(app.panels_button(false), "and the text does not get its release");
+        app.logs.settle_until(std::time::Instant::now() + std::time::Duration::from_secs(5)).unwrap();
+        drop(app);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

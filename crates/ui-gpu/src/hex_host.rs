@@ -217,6 +217,37 @@ mod tests {
         stop(app, rx, root);
     }
     #[test]
+    fn a_prompt_opened_from_the_menu_takes_what_is_typed() {
+        let (mut app, rx, root, _) = host();
+        let original = data(&app);
+        let key = |app: &mut App, logical_key| {
+            app.mods = ModifiersState::empty();
+            app.key_after_settings(None, &HostKey { logical_key, text: None, repeat: false });
+        };
+        // An offset, and two bytes to look for.
+        for (command, typed, found) in [("navigation.goToLine", "0x1f", 0x1f), ("search.find", "ff00", 1)] {
+            assert!(app.dispatch_hex("motion.firstLine"));
+            app.menu_set(menu::State::Open { menu: 0, item: None, keyboard: false }, false);
+            // As after a repaint: the hex view has seen that something covers it.
+            app.apply(Damage::default());
+            assert!(app.hex.blocked);
+            // A click on an item closes the menu and runs the command; the
+            // palette ends in the same place.
+            app.menu_set(menu::State::Closed, false);
+            app.run_menu_command(None, command);
+            for c in typed.chars() {
+                key(&mut app, Key::Character(c.to_string().into()));
+            }
+            let writing = app.view.document_busy(app.view.active_id());
+            assert!(!writing && data(&app) == original, "{command}: typed over the file");
+            key(&mut app, Key::Named(NamedKey::Enter));
+            idle(&mut app, &rx, "prompt/answer");
+            assert_eq!(app.view.hex_session().unwrap().view().selection().start, found, "{command}");
+            assert_eq!(data(&app), original);
+        }
+        stop(app, rx, root);
+    }
+    #[test]
     fn actual_gui_byte_keys_hold_cached_raw_body_during_worker_loan_and_share_undo() {
         let (mut app, rx, root, _) = host();
         let original = data(&app);
@@ -590,6 +621,7 @@ impl App {
             || self.settings_open()
             || self.palette_open()
             || self.search_focused()
+            || self.folder_has_keys()
             || self.menu.state.is_open()
             || self.context.is_open()
             || self.language_owns_input()
@@ -710,6 +742,10 @@ impl App {
         if chrome_command(id) {
             return false;
         }
+        // The menu or the palette this command came from has just closed, which
+        // cancels hex input. Settle that first: later it would close the prompt
+        // the command opens, and what is typed would overwrite bytes.
+        self.apply(Damage::default());
         let rows = self.view.hex_session().map_or(0, |session| session.view().rows());
         let extend = self.mods.shift_key();
         if let Some(input) = kwil_view_model::hex_session::command_input(id, rows, extend) {

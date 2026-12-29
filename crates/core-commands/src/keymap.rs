@@ -361,6 +361,10 @@ impl KeymapEngine {
     pub fn is_pending(&self) -> bool {
         !self.pending.is_empty() || self.vim.as_ref().is_some_and(crate::vim::Vim::is_begun)
     }
+    /// The first keys of a sequence such as Ctrl+K S were pressed.
+    pub fn in_sequence(&self) -> bool {
+        !self.pending.is_empty()
+    }
     pub fn cancel_pending(&mut self) {
         self.pending.clear();
         if let Some(vim) = &mut self.vim {
@@ -390,15 +394,10 @@ impl KeymapEngine {
         use crate::vim::{Argument, Invocation, VimResult};
         self.fallback_suppressed = false;
         if key.key == crate::Key::Named(crate::NamedKey::Escape) {
-            let begun = self.is_pending();
+            let chord = !self.pending.is_empty();
             self.pending.clear();
-            // In Vim's Normal mode it ends only the begun command, and the
-            // next Escape does more. Elsewhere it also leaves the mode.
-            if begun
-                && self.context == Context::Editor
-                && let Some(vim) = self.vim.as_mut().filter(|vim| vim.mode() == Mode::Normal)
-            {
-                vim.cancel_pending();
+            // The next Escape does more.
+            if self.context == Context::Editor && self.vim.as_mut().is_some_and(|vim| vim.end_begun(chord)) {
                 return VimResult::Pending;
             }
         }

@@ -249,6 +249,11 @@ fn reviewed_presets_match_windows_shortcuts() {
         ("f1", "view.commandPalette"),
         ("ctrl+alt+up", "edit.addCursorAbove"),
         ("ctrl+alt+down", "edit.addCursorBelow"),
+        ("ctrl+l", "edit.selectLine"),
+        ("ctrl+shift+l", "edit.selectAllMatches"),
+        ("ctrl+shift+z", "edit.redo"),
+        ("ctrl+enter", "edit.insertLineBelow"),
+        ("ctrl+shift+enter", "edit.insertLineAbove"),
         ("ctrl+pageUp", "file.previousTab"),
         ("ctrl+pageDown", "file.nextTab"),
         ("ctrl+shift+pageUp", "file.moveTabLeft"),
@@ -275,6 +280,8 @@ fn reviewed_presets_match_windows_shortcuts() {
         ("shift+tab", "edit.outdent"),
         ("ctrl+shift+up", "edit.moveLineUp"),
         ("ctrl+shift+down", "edit.moveLineDown"),
+        ("ctrl+u", "edit.lowerCase"),
+        ("ctrl+shift+u", "edit.upperCase"),
     ];
     for (preset, extra) in [(Preset::VsCode, vscode.as_slice()), (Preset::NotepadPlusPlus, notepad.as_slice())] {
         let map = Keymap::preset(preset).unwrap();
@@ -393,16 +400,15 @@ fn overrides_add_rebind_unbind_and_validate_atomically() {
 #[test]
 fn escape_ends_a_begun_vim_command_before_anything_else() {
     let mut engine = KeymapEngine::new(Preset::Vim, &[binding("z z", "edit.copy", None, None)]).unwrap();
-    for begun in ["d", "3", "\"", "g", "2d3", "\"a", "z"] {
+    for begun in ["d", "3", "\"", "g", "2d3", "\"a", "z", ":", ":w", "/x"] {
         for key in begun.chars() {
             assert_eq!(engine.feed(chord(&key.to_string())), VimResult::Pending, "{begun}");
         }
-        assert!(engine.is_pending(), "{begun}");
         assert_eq!(engine.feed(chord("escape")), VimResult::Pending, "{begun}: only the command ends");
-        assert!(!engine.is_pending(), "{begun}");
+        assert_eq!((engine.is_pending(), engine.mode()), (false, Mode::Normal), "{begun}");
         assert!(matches!(engine.feed(chord("escape")), VimResult::Command(c) if c.id == "mode.normal"), "{begun}");
     }
-    for mode in ["i", "v", "v3"] {
+    for mode in ["i", "v", "v3", "v:"] {
         for key in mode.chars() {
             engine.feed(chord(&key.to_string()));
         }

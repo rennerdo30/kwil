@@ -657,6 +657,22 @@ mod tests {
     }
 
     #[test]
+    fn typed_quotes_follow_the_language_chosen_for_an_untitled_tab() {
+        use kwil_view_model::highlighting::{Language, LanguageChoice};
+        let (mut app, _receiver) = crate::search_ui::host_dispatch_tests::host("");
+        app.highlighting = Some(HighlightSession::new(|| {}).unwrap());
+        app.edit(input::Action::Text("'".into()));
+        assert_eq!(bytes(&app), b"'", "plain text keeps the apostrophe");
+        app.edit(input::Action::Command("edit.backspace"));
+        let id = app.view.active_id();
+        let choice = LanguageChoice::Explicit(Language::from_id("javascript").unwrap());
+        assert!(app.highlighting.as_mut().unwrap().set_language_choice(&app.view, id, choice));
+        app.edit(input::Action::Text("'".into()));
+        assert_eq!(bytes(&app), b"''");
+        shutdown_highlights(app.highlighting.take().unwrap());
+    }
+
+    #[test]
     fn host_rejects_stale_tab_click_and_keeps_overlay_input_until_restore() {
         use kwil_view_model::highlighting::LanguageChoice;
         let (mut app, _) = crate::search_ui::host_dispatch_tests::host("original tab");

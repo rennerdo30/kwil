@@ -296,9 +296,16 @@ fn run_app(console_launcher: bool) -> ExitCode {
         return if command_line_failed { ExitCode::FAILURE } else { file_types };
     }
 
+    // The view and how many leading arguments it already covers.
     let make_view = || match args.files.first() {
-        Some(file) => initial_argument_view(file),
-        None => Ok(View::new(None)),
+        Some(file) => match initial_argument_view(file) {
+            // `kwil <folder>` travels with the later arguments; the document
+            // worker opens it. Asked only after a failure, so that a file
+            // costs no extra disk access before the first frame.
+            Err(_) if file.path.is_dir() => Ok((View::new(None), 0)),
+            view => view.map(|view| (view, 1)),
+        },
+        None => Ok((View::new(None), 0)),
     };
     let requests = kwil_core_workspace::instance::OpenFiles {
         files: args
@@ -457,23 +464,23 @@ fn run_app(console_launcher: bool) -> ExitCode {
         None => None,
     };
     speed_mark("instance claimed");
-    let remaining = remaining_initial_files(&requests);
+    if !use_gui && !in_terminal {
+        eprintln!("kwil: the terminal UI needs an interactive terminal");
+        return ExitCode::FAILURE;
+    }
+    let (view, covered) = match make_view() {
+        Ok(view) => view,
+        Err(error) => {
+            eprintln!("kwil: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let remaining = remaining_initial_files(&requests, covered);
     let external_ready = || {
         if let Some(owner) = &instance_owner {
             owner.ready(remaining.clone())
         } else {
             initial_delivery(remaining.clone())
-        }
-    };
-    if !use_gui && !in_terminal {
-        eprintln!("kwil: the terminal UI needs an interactive terminal");
-        return ExitCode::FAILURE;
-    }
-    let view = match make_view() {
-        Ok(view) => view,
-        Err(error) => {
-            eprintln!("kwil: {error}");
-            return ExitCode::FAILURE;
         }
     };
     let mut workspace = match Workspace::try_new(view) {
@@ -692,11 +699,14 @@ fn initial_argument_view(file: &FileArgument) -> Result<View, String> {
 
 fn remaining_initial_files(
     requests: &kwil_core_workspace::instance::OpenFiles,
+    covered: usize,
 ) -> kwil_core_workspace::instance::OpenFiles {
     // The first request already owns initial_argument_view, including its
-    // deferred position. Only later CLI files belong to the delivery callback.
-    // Forwarding to an existing instance continues to use the complete batch.
-    kwil_core_workspace::instance::OpenFiles { files: requests.files.iter().skip(1).cloned().collect(), wait: None }
+    // deferred position, unless it names a folder. Only the other arguments
+    // belong to the delivery callback. Forwarding to an existing instance
+    // continues to use the complete batch.
+    let files = requests.files.iter().skip(covered).cloned().collect();
+    kwil_core_workspace::instance::OpenFiles { files, wait: None }
 }
 
 fn initial_delivery(requests: kwil_core_workspace::instance::OpenFiles) -> Box<dyn FnOnce(kwil_ui_gpu::ExternalOpen)> {
@@ -861,8 +871,13 @@ mod isolation_tests {
             if !binary {
                 assert_eq!(workspace.editor().unwrap().primary_cursor().head, 8, "first CLI position is applied once");
             }
-            let remaining = remaining_initial_files(&requests);
+            let remaining = remaining_initial_files(&requests, 1);
             assert_eq!(remaining.files, requests.files[1..]);
+            // A folder has no view of its own on any system, so it stays with
+            // the arguments that the document worker opens.
+            let folder = FileArgument { path: root.clone(), line: None, column: None };
+            assert!(initial_argument_view(&folder).is_err() && root.is_dir());
+            assert_eq!(remaining_initial_files(&requests, 0).files, requests.files);
             let (open, inbox) = kwil_view_model::document_worker::external_open_channel(|| Ok(()));
             initial_delivery(remaining)(open);
             if binary {

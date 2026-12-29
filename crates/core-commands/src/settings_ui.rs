@@ -231,6 +231,14 @@ pub const SCHEMA: &[SettingSpec] = &[
         |s| SettingValue::Bool(s.editor.highlight_occurrences)
     ),
     spec!(
+        "editor.auto_close_brackets",
+        "Close brackets and quotes",
+        Editor,
+        "Typing an opening bracket or quote adds the closing one.",
+        SettingKind::Bool,
+        |s| SettingValue::Bool(s.editor.auto_close_brackets)
+    ),
+    spec!(
         "editor.trim_trailing_whitespace_on_save",
         "Trim spaces on save",
         Editor,
@@ -320,6 +328,14 @@ pub const SCHEMA: &[SettingSpec] = &[
         "Seconds between safety copies of unsaved text (1 to 300). Used from the next start.",
         SettingKind::Integer,
         |s| SettingValue::Integer(s.files.journal_interval_seconds.into())
+    ),
+    spec!(
+        "folder.show_list",
+        "Folder list",
+        Files,
+        "Show the files of the open folder beside the text.",
+        SettingKind::Bool,
+        |s| SettingValue::Bool(s.folder.show_list)
     ),
     spec!(
         "search.regex",

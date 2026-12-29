@@ -580,6 +580,10 @@ impl Editor {
                         .saturating_add(entry.after.cursors.capacity())
                         .saturating_mul(std::mem::size_of::<Cursor>()),
                 )
+                .saturating_add(
+                    (entry.before.fresh_pairs.capacity() + entry.after.fresh_pairs.capacity())
+                        .saturating_mul(std::mem::size_of::<FreshPair>()),
+                )
                 .saturating_add(entry.transition.recipe.cost())
                 .saturating_add(entry.lines.capacity().saturating_mul(std::mem::size_of::<LineRun>()));
             self.document.buffer.charge_latest_model_history(cost);

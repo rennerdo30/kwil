@@ -627,6 +627,7 @@ impl Workspace {
                 let id = DocumentId(key.document_id);
                 let action = self.files.loans.get(&id).and_then(|loan| loan.file_action);
                 let formatting = self.files.loans.get(&id).is_some_and(|loan| loan.formatting);
+                let text = self.files.loans.get(&id).and_then(|loan| loan.text_notice(result));
                 // The destination exists and is admitted before either swap.
                 let shell = commit.shell.as_mut().unwrap();
                 std::mem::swap(&mut **editor, shell.editor.as_mut().unwrap());
@@ -640,7 +641,7 @@ impl Workspace {
                 // Only search owns an acknowledgement in the frontend search
                 // host. Formatting restores the same editor through this lane
                 // but must not manufacture a search loan receipt.
-                if action.is_none() && !formatting {
+                if action.is_none() && !formatting && text.is_none() {
                     commit.replacement =
                         Some(ExactReplacementReceipt { key: *key, operation: *operation, succeeded: result.is_ok() });
                 }
@@ -657,6 +658,7 @@ impl Workspace {
                 }
                 super::super::prepare_view_publication(installed, intended, false);
                 installed.set_notice(match result {
+                    _ if text.is_some() => text.unwrap(),
                     Ok(_) if formatting => "Formatting complete".into(),
                     Err(error) if formatting => format!("Format: {error}"),
                     Ok(_) => action.map_or("Replacement complete", |action| action.notice()).into(),

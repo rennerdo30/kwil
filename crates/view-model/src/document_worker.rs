@@ -376,6 +376,13 @@ pub enum DocumentRequest {
         selection: bool,
         language: Option<String>,
     },
+    /// Sort, change case or select matches in more text than fits a frame.
+    Text {
+        key: kwil_core_search::worker::SearchKey,
+        operation: u64,
+        editor: Box<crate::Editor>,
+        command: crate::TextCommand,
+    },
     Prepare {
         root: Option<PathBuf>,
     },
@@ -1196,6 +1203,7 @@ impl DocumentWorker {
                             complete(DocumentResult::CapacityAvailable);
                         }
                         DocumentRequest::OpenChecked { ticket, path, file } => {
+                            let opened = path.clone();
                             let detected = if storage.is_some() {
                                 {
                                     binary.threshold = preferences.threshold;
@@ -1209,6 +1217,12 @@ impl DocumentWorker {
                             match detected {
                                 Ok(binary_offer::Detection::Offer(offer)) => {
                                     complete(DocumentResult::BinaryOffer(offer))
+                                }
+                                // `kwil <folder>` and a dropped folder arrive as
+                                // paths to open; only this worker can tell.
+                                Err(_) if opened.is_dir() => {
+                                    complete(DocumentResult::FolderReady(Ok(opened)));
+                                    complete(DocumentResult::CheckedOpened { ticket, result: Ok(None) });
                                 }
                                 other => {
                                     let result = other.and_then(|detected| {
@@ -1535,6 +1549,10 @@ impl DocumentWorker {
                         }
                         DocumentRequest::Format { key, operation, mut editor, selection, language } => {
                             let result = editor.apply_formatting(selection, language);
+                            complete(DocumentResult::Replaced { key, operation, editor, result });
+                        }
+                        DocumentRequest::Text { key, operation, mut editor, command } => {
+                            let result = editor.run_text_command(command);
                             complete(DocumentResult::Replaced { key, operation, editor, result });
                         }
                         DocumentRequest::Prepare { root } => {
