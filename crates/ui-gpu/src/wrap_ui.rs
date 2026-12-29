@@ -53,6 +53,9 @@ pub(super) struct Host {
     slow: bool,
     /// Since when frames wait for the next page.
     held: Option<std::time::Instant>,
+    /// The document that is shown without word wrap, as no page of it can be
+    /// built in this window.
+    unwrapped: Option<u64>,
     /// The document, window size and font whose rows are in the body pixels.
     painted: Option<LayoutKey>,
     #[cfg(test)]
@@ -123,6 +126,7 @@ impl Host {
             waiting_for: (0, 0),
             slow: false,
             held: None,
+            unwrapped: None,
             painted: None,
             #[cfg(test)]
             manual_injection: false,
@@ -348,6 +352,9 @@ impl App {
         if self.wrap.manual_injection {
             return;
         }
+        if !self.settings.editor.word_wrap {
+            self.wrap.unwrapped = None;
+        }
         let policy = if self.wrap_owns_text() || self.view.wrap_input_blocked() {
             kwil_view_model::ViewBodyPolicy::Prepared
         } else {
@@ -376,44 +383,70 @@ impl App {
                 let _ = proxy.send_event(UserEvent::WrapReady);
             }) {
                 Ok(host) => self.wrap.shared = Some(host),
-                Err(error) => {
-                    self.wrap_notice(format!("Couldn't wrap the text: {error}"));
-                    return;
-                }
+                Err(error) => return self.wrap_failed(&error),
             }
         }
         if self.wrap.workspace.is_none() {
             if self.wrap.result_cell.is_none() {
                 match WorkspaceWrapResultCell::new(self.wrap.shared.as_ref().expect("created host")) {
                     Ok(cell) => self.wrap.result_cell = Some(cell),
-                    Err(error) => {
-                        self.wrap_notice(format!("Couldn't wrap the text: {error}"));
-                        return;
-                    }
+                    Err(error) => return self.wrap_failed(&error),
                 }
             }
             match WorkspaceWrap::new(&mut self.view, self.wrap.shared.as_ref().expect("created host")) {
                 Ok(owner) => self.wrap.workspace = Some(owner),
-                Err(error) => {
-                    self.wrap_notice(format!("Couldn't wrap the text: {error}"));
-                    return;
-                }
+                Err(error) => return self.wrap_failed(&error),
             }
         }
         let geometry = match self.wrap_geometry(LayoutGeometry::default()) {
             Ok(geometry) => geometry,
-            Err(error) => {
-                self.wrap_notice(format!("Couldn't wrap the text: {error}"));
-                return;
-            }
+            Err(error) => return self.wrap_failed(&error),
         };
         let body = self.wrap_body_owner();
         let context =
             self.wrap.workspace.as_mut().expect("registered owner").prepare_context(&self.view, geometry, body);
         match context.and_then(|context| self.wrap_sync(context)) {
-            Ok(_) => {}
+            Ok(_) => self.wrap_again(),
             Err(WrapError::Busy) => {} // fixed worker capacity wake owns retry
-            Err(error) => self.wrap_notice(format!("Couldn't wrap the text: {error}")),
+            Err(error) => self.wrap_failed(&error),
+        }
+    }
+
+    /// Without a page there is nothing to show in wrapped rows.
+    fn wrap_failed(&mut self, error: &WrapError) {
+        if matches!(error, WrapError::Stale | WrapError::Cancelled) || self.wrap_page().is_some() {
+            self.wrap_notice(format!("Couldn't wrap the text: {error}"));
+        } else {
+            self.wrap_show_unwrapped(error);
+        }
+    }
+    /// The text stays readable and editable: it appears without word wrap until
+    /// a page of it can be built.
+    fn wrap_show_unwrapped(&mut self, error: &WrapError) {
+        let wrapped = self.wrap_owns_text() && self.view.editor().is_some();
+        if wrapped {
+            let rows = self.wrap.shared.as_ref().and_then(WrapHost::on_screen);
+            let line = rows.and_then(|shown| shown.page.rows().first()).map(|row| row.logical_line);
+            self.wrap.unwrapped = Some(self.view.active_id().0);
+            (self.wrap.slow, self.wrap.held) = (false, None);
+            // It waited behind a click or a step on rows that do not come.
+            self.wrap.waiting.clear();
+            let damage = self.view.show_unwrapped(line);
+            self.wrap_queue_damage(damage);
+        }
+        if wrapped || self.view.notice() == WRAPPING {
+            self.wrap_notice(format!("Shown without word wrap: {error}"));
+        }
+    }
+    fn wrap_unwrapped(&self) -> bool {
+        self.wrap.unwrapped == Some(self.view.active_id().0)
+    }
+    /// Back to wrapped rows as soon as there is a page.
+    fn wrap_again(&mut self) {
+        if self.wrap_unwrapped() && self.wrap_page().is_some() {
+            self.wrap.unwrapped = None;
+            let damage = self.view.set_body_policy(kwil_view_model::ViewBodyPolicy::Prepared);
+            self.wrap_queue_damage(damage);
         }
     }
 
@@ -431,7 +464,7 @@ impl App {
         }
         match owner.lend_source(&self.view, context, host) {
             Ok(()) | Err(WrapError::Busy) => {}
-            Err(error) => self.wrap_notice(format!("Couldn't wrap the text: {error}")),
+            Err(error) => self.wrap_failed(&error),
         }
     }
 
@@ -676,6 +709,7 @@ impl App {
 
     pub(super) fn wrap_owns_text(&self) -> bool {
         self.settings.editor.word_wrap
+            && !self.wrap_unwrapped()
             && matches!(self.wrap_body_owner(), BodyOwner::Text | BodyOwner::EditorLoan)
             && (self.view.editor().is_some() || self.view.body_policy() == kwil_view_model::ViewBodyPolicy::Prepared)
     }
@@ -722,13 +756,7 @@ impl App {
             match owner.drain_host(host, if live { self.view.editor_mut() } else { None }) {
                 Ok(update) => Flow::Continue(update),
                 Err(error) => {
-                    self.wrap_notice(format!("Word wrap stopped: {error}"));
-                    self.wrap_queue_damage(Damage {
-                        rows: (0..self.text_rows()).collect(),
-                        status: true,
-                        ..Default::default()
-                    });
-                    return;
+                    return self.wrap_show_unwrapped(&error);
                 }
             }
         } else {
@@ -737,7 +765,7 @@ impl App {
         let update = match result {
             Flow::Continue(update) => update,
             Flow::Break(failure) => {
-                self.wrap_notice(format!("Word wrap stopped: {:?}", failure.error));
+                self.wrap_show_unwrapped(&failure.error);
                 let failure = match self.wrap.workspace.as_mut() {
                     Some(owner) => match owner.retain_drain_failure(failure) {
                         Flow::Continue(()) => None,
@@ -774,7 +802,11 @@ impl App {
             self.wrap_queue_damage(damage);
         }
         if let Some(error) = update.failure {
-            self.wrap_notice(format!("The cursor couldn't move there: {error}"));
+            if self.wrap.shared.as_mut().is_some_and(WrapHost::page_refused) {
+                self.wrap_show_unwrapped(&error);
+            } else {
+                self.wrap_notice(format!("The cursor couldn't move there: {error}"));
+            }
         } else if let Some(progress) = update.progress {
             if progress.scanned >= SLOW_WRAP_BYTES && self.view.notice() != WRAPPING {
                 self.wrap_notice(WRAPPING.into());
@@ -782,6 +814,7 @@ impl App {
         } else if self.view.notice() == WRAPPING {
             self.wrap_notice(String::new());
         }
+        self.wrap_again();
         if live
             && let (Some(host), Some(editor)) = (&mut self.wrap.shared, self.view.editor_mut())
             && host.answer_steps(editor)
@@ -968,7 +1001,7 @@ impl App {
             self.wrap_notice("Still wrapping the text; try again in a moment".into());
             return false;
         }
-        let Some(host) = self.wrap.shared.as_ref().filter(|_| self.wrap_live()) else {
+        let Some(host) = self.wrap.shared.as_ref().filter(|_| self.wrap_live() && !self.wrap_unwrapped()) else {
             return true;
         };
         match host.mutation_gate() {
@@ -1140,7 +1173,8 @@ impl App {
     }
 
     pub(super) fn wrap_cancel(&mut self) -> bool {
-        let Some(host) = self.wrap.shared.as_mut() else {
+        let unwrapped = self.wrap_unwrapped();
+        let Some(host) = self.wrap.shared.as_mut().filter(|_| !unwrapped) else {
             return false;
         };
         let pending = host.mutation_gate() != MutationGate::Allowed || !self.wrap.waiting.is_empty();

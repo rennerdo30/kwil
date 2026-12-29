@@ -66,8 +66,11 @@ struct Parked {
 }
 const MAX_PARKED: usize = 256;
 impl Parked {
-    fn next(&mut self, wrap: Option<&wrap_ui::Runtime>) -> Option<Msg> {
-        let waits = |msg: &Msg| matches!(msg, Msg::Input(event) if wrap.is_some_and(|host| host.waits(event)));
+    fn next(&mut self, mut wrap: Option<&mut wrap_ui::Runtime>) -> Option<Msg> {
+        if wrap.as_mut().is_some_and(|host| host.take_refused()) {
+            self.input.clear();
+        }
+        let waits = |msg: &Msg| matches!(msg, Msg::Input(event) if wrap.as_ref().is_some_and(|host| host.waits(event)));
         self.released = self.input.front().is_some_and(|msg| !waits(msg));
         if self.released { self.input.pop_front() } else { None }
     }
@@ -313,7 +316,7 @@ fn run_workspace_with_terminal_init(
         let mut parked = Parked::default();
         let mut hold_draw = false;
         'events: loop {
-            let Ok(mut msg) = parked.next(wrap.as_ref()).map_or_else(|| rx.recv(), Ok) else {
+            let Ok(mut msg) = parked.next(wrap.as_mut()).map_or_else(|| rx.recv(), Ok) else {
                 document.begin_shutdown(Duration::from_secs(35)).map_err(std::io::Error::other)?;
                 break;
             };
@@ -1093,7 +1096,7 @@ fn run_workspace_with_terminal_init(
                 if exiting || batch >= 64 {
                     break;
                 }
-                match parked.next(wrap.as_ref()).map_or_else(|| rx.try_recv(), Ok) {
+                match parked.next(wrap.as_mut()).map_or_else(|| rx.try_recv(), Ok) {
                     Ok(next) => msg = next,
                     Err(_) => break,
                 }
@@ -2066,10 +2069,7 @@ impl TuiTarget for Workspace {
 }
 
 fn prepare_highlighting_for_draw(host: &mut kwil_view_model::highlight_session::HighlightSession, view: &Workspace) {
-    if prepared_body(view)
-        || view.body_policy() == kwil_view_model::ViewBodyPolicy::Prepared
-        || view.wrap_input_blocked()
-    {
+    if view.body_policy() == kwil_view_model::ViewBodyPolicy::Prepared || view.wrap_input_blocked() {
         return;
     }
     if host.update(view) {

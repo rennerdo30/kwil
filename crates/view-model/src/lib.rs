@@ -255,6 +255,20 @@ impl View {
         Damage { full: true, status: true, ..Damage::default() }
     }
 
+    /// The text cannot be wrapped: show it as it is, from `line` on or else
+    /// from the line of the main cursor.
+    pub fn show_unwrapped(&mut self, line: Option<u64>) -> Damage {
+        let damage = self.set_body_policy(ViewBodyPolicy::LogicalLines);
+        let cursor = || {
+            let editor = self.editor.as_ref()?;
+            editor.byte_position(editor.primary_cursor().head).ok().map(|position| position.0)
+        };
+        if let Some(line) = line.or_else(cursor) {
+            self.scroll(i64::try_from(line).unwrap_or(i64::MAX / 2) - self.top as i64);
+        }
+        damage
+    }
+
     /// Lines of the file, once the background index is ready.
     pub fn line_count(&self) -> Option<u64> {
         if let Some(editor) = &self.editor {

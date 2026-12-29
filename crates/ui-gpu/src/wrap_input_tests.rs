@@ -2,6 +2,7 @@
 //! the same clicks and keys as in the view without word wrap.
 use super::tests::{geometry, stop_live, until};
 use super::*;
+use kwil_view_model::visual_rows::{MAX_COLUMNS, MAX_SESSION_BYTES};
 use std::sync::mpsc::Receiver;
 use winit::keyboard::ModifiersState;
 
@@ -205,6 +206,118 @@ fn input_before_the_page_is_ready_is_carried_out_in_its_order() {
     window.settle();
     assert_eq!(window.text(), "cone two dethree\nfabour five six\nseven");
     assert!(window.app.wrap_page().is_some());
+    stop_live(&mut window.app);
+}
+
+/// Lines of 27 to 29 bytes.
+fn numbered(lines: usize) -> String {
+    (0..lines).map(|line| format!("line {line} with words that wrap\n")).collect()
+}
+
+/// Leaves this much of the memory that all parts of the application share.
+fn lend(window: &Window, left: usize) -> kwil_view_model::visual_rows::MetadataReservation {
+    let budget = window.app.wrap.budget();
+    budget.reserve_metadata(MAX_SESSION_BYTES - budget.retained_bytes() - left).unwrap()
+}
+
+#[test]
+fn text_whose_page_cannot_be_built_is_shown_and_edited_without_word_wrap() {
+    let none = ModifiersState::empty();
+    let text = numbered(60);
+    let mut window = Window::new(&text, true, 12, 6);
+    let lent = lend(&window, 2048);
+    geometry(&mut window.app, 14, 8);
+    window.app.apply(Damage::default());
+    // Aimed at rows that never come: not carried out somewhere else.
+    window.click(3, 4, none);
+    window.letter("z");
+    window.settle();
+    assert_eq!((window.text(), window.cursors()), (text.clone(), vec![(0, 0)]));
+    assert!(!window.app.wrap_owns_text());
+    assert_eq!(window.app.view.line(0), Some(&b"line 0 with words that wrap"[..]));
+    assert_eq!(window.app.view.notice(), "Shown without word wrap: there is too much text for one screen");
+    assert!(window.painted().full);
+    // The text behaves as it does without word wrap.
+    window.key(&Key::Named(NamedKey::ArrowDown), none);
+    window.letter("x");
+    window.click(3, 5, none);
+    window.letter("y");
+    window.settle();
+    let edited = text.replacen("line 1", "xline 1", 1).replacen("line 3", "line y3", 1);
+    assert_eq!(window.text(), edited);
+    assert!(!window.app.wrap_owns_text() && window.app.view.line(0).is_some());
+    // With the memory back, the next letter brings the wrapped rows.
+    drop(lent);
+    window.painted();
+    window.letter("w");
+    until(&mut window.app, &window.wakes, |app| app.wrap_page().is_some());
+    assert!(window.app.wrap_owns_text() && window.app.view.line(0).is_none());
+    assert!(window.painted().full);
+    window.settle();
+    assert_eq!(window.text(), edited.replacen("line y3", "line yw3", 1));
+    assert!(window.app.wrap_page().unwrap().rows().len() == 8);
+    stop_live(&mut window.app);
+}
+
+#[test]
+fn a_letter_after_which_no_page_fits_leaves_the_same_lines_on_screen() {
+    let mut window = Window::new(&numbered(60), true, 14, 6);
+    let at = window.text().find("line 30").unwrap() as u64;
+    window.app.view.editor_mut().unwrap().set_cursors(vec![kwil_view_model::Cursor::caret(at)], 0).unwrap();
+    window.app.keep_caret_visible();
+    window.app.apply(Damage::default());
+    let first = |app: &App| app.wrap_page().map_or(0, |page| page.rows()[0].logical_line);
+    until(&mut window.app, &window.wakes, |app| first(app) > 20);
+    let first = first(&window.app);
+    let _lent = lend(&window, 2048);
+    window.letter("x");
+    until(&mut window.app, &window.wakes, |app| !app.wrap_owns_text());
+    assert_eq!(window.app.view.top(), first);
+    assert!(window.text().contains("\nxline 30"));
+    let row = (30 - first) as usize;
+    assert_eq!(window.app.view.line(row), Some(&b"xline 30 with words that wrap"[..]));
+    stop_live(&mut window.app);
+}
+
+#[test]
+fn some_text_is_on_screen_whatever_memory_is_left() {
+    let text = numbered(60);
+    let mut shown = [0; 2];
+    for left in (1..=321).step_by(16) {
+        let mut window = Window::new(&text, true, 12, 6);
+        let _lent = lend(&window, left * 1024);
+        geometry(&mut window.app, 30, 9);
+        window.app.apply(Damage::default());
+        window.settle();
+        let wrapped = window.app.wrap_owns_text();
+        if wrapped {
+            assert_eq!(window.app.wrap_page().unwrap().rows().len(), 9, "{left} KB");
+        } else {
+            assert!(window.app.view.line(8).is_some_and(|line| !line.is_empty()), "{left} KB");
+        }
+        shown[usize::from(wrapped)] += 1;
+        stop_live(&mut window.app);
+    }
+    assert!(shown.iter().all(|count| *count > 2), "both happen: {shown:?}");
+}
+
+#[test]
+fn a_window_too_wide_to_wrap_shows_the_text_and_wraps_it_when_it_is_smaller() {
+    let mut window = Window::new(&numbered(20), true, MAX_COLUMNS + 10, 6);
+    assert!(!window.app.wrap_owns_text());
+    assert_eq!(window.app.view.line(1), Some(&b"line 1 with words that wrap"[..]));
+    assert!(window.app.view.notice().starts_with("Shown without word wrap: "));
+    window.letter("x");
+    assert!(window.text().starts_with("xline 0"));
+    geometry(&mut window.app, 20, 6);
+    window.app.apply(Damage::default());
+    until(&mut window.app, &window.wakes, |app| app.wrap_page().is_some());
+    assert!(window.app.wrap_owns_text());
+    // Without word wrap there is nothing to come back from.
+    window.app.settings.editor.word_wrap = false;
+    window.app.view.set_editor_settings(&window.app.settings);
+    window.app.apply(Damage::default());
+    assert!(window.app.view.line(0).is_some());
     stop_live(&mut window.app);
 }
 

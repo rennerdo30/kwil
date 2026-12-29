@@ -267,6 +267,9 @@ pub struct LayoutProgress {
     pub scanned: u64,
     pub target: u64,
 }
+// A page moves into its retirement slot as it is: a box would be an allocation
+// on the way out.
+#[allow(clippy::large_enum_variant)]
 pub enum RetiredOwner {
     Request(WrapRequest),
     Update(LayoutUpdate),
