@@ -2501,23 +2501,34 @@ pub(crate) mod host_dispatch_tests {
         worker_stop(app, rx, root);
     }
 
+    /// Change between text and bytes. The document worker refuses that while
+    /// it still has other work, such as recovery data to write.
+    fn switch_hex(app: &mut App, rx: &Receiver<UserEvent>, bytes: bool) {
+        let busy = |app: &App| app.view.document_busy(app.view.active_id());
+        until(app, rx, |app| {
+            let status = app.document.live.transport.as_ref().unwrap().status();
+            !status.occupied && !status.retry_pending && !busy(app) && app.view.recovery_notice().is_none()
+        });
+        assert!(app.dispatch_hex("view.toggleHex"));
+        assert!(app.view.hex_active() == bytes || busy(app), "refused: {}", app.view.notice());
+        until(app, rx, |app| app.view.hex_active() == bytes && !busy(app));
+    }
+
     #[test]
     fn a_replacement_goes_on_while_the_active_tab_shows_bytes() {
         let files = [("a.txt", "needle\n"), ("b.txt", "needle\n"), ("c.txt", "needle\n"), ("other.txt", "text\n")];
         let (mut app, rx, root, folder) = previewed(&files);
         let other = folder.join("other.txt");
         app.view.open_path(other.clone()).unwrap();
-        until(&mut app, &rx, |app| opened(app, &other) && !app.view.document_busy(app.view.active_id()));
-        assert!(app.dispatch_hex("view.toggleHex"));
-        until(&mut app, &rx, |app| app.view.hex_active() && !app.view.document_busy(app.view.active_id()));
+        until(&mut app, &rx, |app| opened(app, &other));
+        switch_hex(&mut app, &rx, true);
         assert!(app.search_panel.folder_preview(), "the docked preview stays");
         app.search_input(SearchInput::ReplaceAll);
         finish(&mut app, &rx);
         assert!(app.view.hex_active());
         assert!(app.search_panel.status().contains("3 files applied"), "{}", app.search_panel.status());
         assert_eq!(std::fs::read_to_string(folder.join("c.txt")).unwrap(), "DONE\n");
-        assert!(app.dispatch_hex("view.toggleHex"));
-        until(&mut app, &rx, |app| !app.view.hex_active() && !app.view.document_busy(app.view.active_id()));
+        switch_hex(&mut app, &rx, false);
         worker_stop(app, rx, root);
     }
 
