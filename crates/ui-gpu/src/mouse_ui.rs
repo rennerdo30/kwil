@@ -429,21 +429,19 @@ impl App {
     fn edge_right(&self, step: usize) -> Option<u64> {
         let last = self.view.rows().saturating_sub(1);
         let row = (self.pointer.1.saturating_sub(self.body_area().y) / self.grid().1).min(last);
-        let line = self.view.top() + row as u64;
-        let first = self.box_drag.map_or(line, |drag| drag.anchor.0);
+        // A rectangle covers the rows from its start, as far as they are on screen.
+        let from = self.box_drag.map_or(row, |drag| {
+            usize::try_from(drag.anchor.0.saturating_sub(self.view.top())).unwrap_or(last).min(last)
+        });
         // The last column is for the caret behind the text.
         let columns = (self.columns() as usize).saturating_sub(1);
         let tab = usize::from(self.settings.editor.tab_size);
-        (first.min(line)..=first.max(line))
-            .filter_map(|line| line.checked_sub(self.view.top()))
-            .take(last + 1)
-            .find_map(|row| {
-                let row = usize::try_from(row).ok()?;
-                let cells = text::cells(self.view.line(row)?, columns + step, tab);
-                let hidden = cells.last().map_or(0, |cell| cell.column + cell.width).checked_sub(columns)?;
-                let start = cells.iter().find(|cell| cell.column >= step.min(hidden).max(1))?;
-                (hidden > 0).then(|| self.view.line_offset(row) + start.bytes.start as u64)
-            })
+        (from.min(row)..=from.max(row)).find_map(|row| {
+            let cells = text::cells(self.view.line(row)?, columns + step, tab);
+            let hidden = cells.last().map_or(0, |cell| cell.column + cell.width).checked_sub(columns)?;
+            let start = cells.iter().find(|cell| cell.column >= step.min(hidden).max(1))?;
+            (hidden > 0).then(|| self.view.line_offset(row) + start.bytes.start as u64)
+        })
     }
 
     /// One step per wake while the pointer stays outside, then no timer.
