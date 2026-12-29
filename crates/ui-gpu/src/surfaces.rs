@@ -124,9 +124,16 @@ mod tests {
         let shown = |app: &App| app.search_panel.visible_fields().contains(&SearchField::Replacement);
         for (surface, open, close) in COVERS {
             let before = shown(&app);
+            assert!(!app.search_cover() && app.accessibility_admits_search(search_view::Target::ToggleReplace));
+            app.search_view.hover = Some(search_view::Target::ToggleReplace);
             open(&mut app);
             assert_eq!(app.surface_at(app.pointer), surface);
-            assert!(app.search_covered(), "{surface:?} also hides the tooltips");
+            assert!(app.search_cover(), "{surface:?} also hides the tooltips");
+            assert_eq!(app.search_view.hover, None, "{surface:?} hides the hover without a move of the pointer");
+            assert!(
+                !app.accessibility_admits_search(search_view::Target::ToggleReplace),
+                "{surface:?} is also in the way of a screen reader"
+            );
             app.search_hover();
             assert_eq!(app.search_view.hover, None, "{surface:?} hides the hover");
             assert!(!app.search_mouse() && !app.search_pressed(), "{surface:?} keeps the click");

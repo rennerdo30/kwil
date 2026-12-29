@@ -45,7 +45,7 @@ impl ResultLine {
         }
     }
     /// What the line said when it was found.
-    pub(crate) fn found(&self) -> Option<ResultText> {
+    pub(crate) fn found(&self) -> ResultText {
         ResultText::new(&self.text, self.whole)
     }
 
@@ -340,7 +340,7 @@ impl ResultTree {
     }
     pub(crate) fn found(&self, row: ResultRow) -> Option<ResultText> {
         let ResultRow::Line { file, line } = row else { return None };
-        self.files.get(file)?.lines.get(line)?.found()
+        Some(self.files.get(file)?.lines.get(line)?.found())
     }
 }
 

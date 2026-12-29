@@ -1019,7 +1019,10 @@ fn run_workspace_with_terminal_init(
                     // Search source owners remain retained for its explicit input
                     // release phase; accepted exit must not start a fresh snapshot.
                 } else if view.hex_active() {
-                    if !search.files_mode() {
+                    // Find in Files does not need the text; a replacement goes on.
+                    if search.files_mode() {
+                        changed |= search.sync(view, &mut keys);
+                    } else {
                         search.close(view, &mut keys);
                     }
                     if language_menu.take().is_some() {

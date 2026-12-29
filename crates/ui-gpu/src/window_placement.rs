@@ -205,6 +205,19 @@ fn load(path: &Path) -> io::Result<Option<Placement>> {
 fn store(path: &Path, p: Placement) -> io::Result<()> {
     replace(path, &encode(p))
 }
+/// Save the window state, and the panel sizes if they changed. One file that
+/// cannot be written does not keep the other from being saved.
+fn save(path: &Path, value: Placement, panels: Panels, stored: &mut Panels) -> Result<(), String> {
+    let window = store(path, value).map_err(|e| format!("Window placement could not be saved: {e}"));
+    if panels != *stored {
+        replace(&path.with_file_name(PANELS_FILE), &panels.encode())
+            .map(|()| *stored = panels)
+            .map_err(|e| format!("Panel sizes could not be saved: {e}"))
+            .and(window)
+    } else {
+        window
+    }
+}
 fn replace(path: &Path, text: &str) -> io::Result<()> {
     let parent = path.parent().ok_or_else(|| io::Error::other("Window state has no parent"))?;
     std::fs::create_dir_all(parent)?;
@@ -256,14 +269,10 @@ impl Service {
             let valid = loaded.is_ok();
             let mut stored = path.as_ref().map_or_else(|_| Panels::default(), |path| Panels::load(path));
             *shared.lock().unwrap_or_else(PoisonError::into_inner) = stored;
-            // Each file is written only when it changed.
-            let mut store = |path: &Path, value: Placement| {
+            let mut save = |path: &Path, value: Placement| {
+                // The lock is free again before anything is written.
                 let panels = *shared.lock().unwrap_or_else(PoisonError::into_inner);
-                if panels != stored {
-                    replace(&path.with_file_name(PANELS_FILE), &panels.encode())?;
-                    stored = panels;
-                }
-                store(path, value)
+                save(path, value, panels, &mut stored)
             };
             let _ = proxy.send_event(UserEvent::WindowPlacementLoaded(loaded));
             let mut pending = None;
@@ -285,7 +294,7 @@ impl Service {
                             && valid
                             && let Ok(path) = &path
                         {
-                            store(path, value).map_err(|e| e.to_string())?;
+                            save(path, value)?;
                         }
                         break;
                     }
@@ -293,11 +302,12 @@ impl Service {
                         if let Some(value) = pending.take()
                             && valid
                             && let Ok(path) = &path
-                            && let Err(e) = store(path, value)
                         {
-                            error = Some(e.to_string());
-                            let _ = proxy
-                                .send_event(UserEvent::Notice(format!("Window placement could not be saved: {e}")));
+                            // Said once, not after every move of the window.
+                            let last = std::mem::replace(&mut error, save(path, value).err());
+                            if let Some(message) = error.clone().filter(|_| error != last) {
+                                let _ = proxy.send_event(UserEvent::Notice(message));
+                            }
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -454,6 +464,25 @@ mod tests {
         for text in ["", "kwil-panels-v1", "kwil-panels-v1 -4", "kwil-panels-v1 9999999", "other 310"] {
             assert_eq!(Panels::decode(text), Panels::default(), "{text:?}");
         }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn a_panel_file_that_cannot_be_written_does_not_cost_the_window_position() {
+        let root = std::env::temp_dir().join(format!("kwil-panel-locked-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // A folder has the name of the file.
+        std::fs::create_dir_all(root.join(PANELS_FILE)).unwrap();
+        let state = root.join("window-state-v1");
+        let p = Placement { x: 1, y: 2, width: 1200, height: 800, scale: 1.0, maximized: false };
+        let (sizes, mut stored) = (Panels::decode("kwil-panels-v1 310\n"), Panels::default());
+        let error = save(&state, p, sizes, &mut stored).unwrap_err();
+        assert!(error.starts_with("Panel sizes could not be saved: "), "{error}");
+        assert_eq!((load(&state).unwrap(), stored), (Some(p), Panels::default()));
+        // It is tried again, and then both are there.
+        std::fs::remove_dir(root.join(PANELS_FILE)).unwrap();
+        let moved = Placement { x: 50, ..p };
+        save(&state, moved, sizes, &mut stored).unwrap();
+        assert_eq!((load(&state).unwrap(), Panels::load(&state), stored), (Some(moved), sizes, sizes));
         std::fs::remove_dir_all(&root).unwrap();
     }
     #[test]
