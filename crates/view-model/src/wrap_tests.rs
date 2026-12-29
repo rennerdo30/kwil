@@ -847,6 +847,24 @@ fn wrap_page_aggregate_refuses_before_allocator_and_counts_transient_replacement
     assert!(page.aggregate_peak_bytes() <= MAX_PAGE_BYTES);
 }
 
+#[test]
+fn wrap_page_fits_beside_a_budget_that_is_lent_out_for_a_moment() {
+    let budget = AllocationBudget::default();
+    let mut engine = LayoutEngine::new(budget.clone()).unwrap();
+    let key = key(20, 10);
+    let text = "some words in a row\n".repeat(20);
+    let source = Bytes::new(key, text.as_bytes(), SOURCE_WINDOW);
+    // Less than the 8 MB a page may have at most, and much more than it needs.
+    let lent = budget.reserve(MAX_SESSION_BYTES - budget.retained_bytes() - 2 * 1024 * 1024).unwrap();
+    let page = engine.fill(key, &source, TopAnchor::default(), &NoCancellation).unwrap();
+    assert_eq!(page.rows().len(), 10);
+    assert!(budget.peak_bytes() <= MAX_SESSION_BYTES);
+    drop(lent);
+    let _lent = budget.reserve(MAX_SESSION_BYTES - budget.retained_bytes() - 4096).unwrap();
+    let refused = engine.fill(key, &source, TopAnchor::default(), &NoCancellation);
+    assert!(matches!(refused, Err(WrapError::Admission(_))), "the limit itself stands");
+}
+
 struct DroppingSource {
     bytes: Bytes,
     gate: Arc<Gate>,

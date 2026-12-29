@@ -149,10 +149,11 @@ pub(super) fn step(app: &mut App, el: &ActiveEventLoop, dir: Option<&Path>, wrap
             let pixels: u64 = presents.iter().map(|(.., pixels)| pixels).sum();
             let shown: Vec<_> = ms.iter().map(|ms| format!("{ms:.1}")).collect();
             let (after, notice) = (top(app), app.view.notice().to_owned());
+            let kept = app.wrap.budget().retained_bytes() / 1024;
             log(
                 dir,
                 &format!(
-                    "{action:?}: presents at [{}] ms, {full} full, {pixels} px, top {before:?} -> {after:?}, notice {notice:?}",
+                    "{action:?}: presents at [{}] ms, {full} full, {pixels} px, top {before:?} -> {after:?}, {kept} KB kept, notice {notice:?}",
                     shown.join(" ")
                 ),
             );

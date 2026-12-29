@@ -254,7 +254,13 @@ impl<T> AccountedVec<T> {
         }
         let wanted = length.max(self.data.capacity().saturating_mul(2).max(4)).min(cap).min(self.max_count);
         let mut aggregate_charge = self.aggregate.as_ref().map(|budget| budget.reserve(admitted_bytes)).transpose()?;
-        let mut replacement_charge = self.charge.budget.reserve(admitted_bytes)?;
+        // The whole allowance first, for an allocator that rounds up. The rest of
+        // the budget may be lent out for a moment (saving, recovery); then the
+        // size that is really needed is enough.
+        let (admitted_bytes, mut replacement_charge) = match self.charge.budget.reserve(admitted_bytes) {
+            Ok(charge) => (admitted_bytes, charge),
+            Err(_) => (wanted * size, self.charge.budget.reserve(wanted * size)?),
+        };
         let mut replacement = Vec::new();
         #[cfg(test)]
         {
