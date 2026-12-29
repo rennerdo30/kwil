@@ -15,7 +15,9 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-const LIMIT: Duration = Duration::from_secs(2);
+// Bounds real saves and journal writes, which busy hosted runners stretch to
+// seconds. The program itself allows 35 s; nothing here waits for all of it.
+const LIMIT: Duration = Duration::from_secs(10);
 
 struct Scratch(PathBuf);
 impl Scratch {
