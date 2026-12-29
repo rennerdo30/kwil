@@ -22,6 +22,7 @@ pub use file::{FileKind, FileState, IndexProgress, OpenError, READ_CHUNK, ReadEr
 pub use file::{OriginalSavePin, cleanup_stale_save_backups};
 pub use index_memory::INDEX_MEMORY_BYTES;
 pub use line_index::LineIndex;
+pub use newlines::line_ends;
 pub use piece_tree::Chunks;
 pub use piece_tree::worker_layout;
 pub use piece_tree::{SourceChunk, SourceChunks, StorageResources};

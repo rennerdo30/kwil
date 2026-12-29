@@ -1304,6 +1304,18 @@ impl App {
         children.push(SEARCH_STATUS);
         tree.children(SEARCH, children);
     }
+    /// Whether a control of the main window can be used. What keeps the pointer
+    /// away from it also keeps assistive technology away.
+    fn accessibility_admits(&self, target: &Target) -> bool {
+        self.desktop_window.is_none()
+            && (self.view.file_prompt().is_none() || matches!(target, Target::Prompt(_) | Target::Query))
+            && (!self.palette_open() && self.goto.is_none() || matches!(target, Target::Palette(_) | Target::Query))
+            && !(matches!(target, Target::Search(_)) && self.search_covered())
+    }
+    #[cfg(test)]
+    pub(super) fn accessibility_admits_search(&self, target: search_view::Target) -> bool {
+        self.accessibility_admits(&Target::Search(target))
+    }
     pub(super) fn accessibility_event(&mut self, el: &ActiveEventLoop, event: accesskit_winit::Event) {
         let dialog = self.desktop_window.as_ref().is_some_and(|d| d.gfx.window.id() == event.window_id);
         let host = if dialog {
@@ -1333,12 +1345,7 @@ impl App {
                 let expected_identity = snapshot.identity;
                 let expected_text = snapshot.text.clone();
                 let current = self.accessibility_snapshot(dialog);
-                if !dialog
-                    && (self.desktop_window.is_some()
-                        || (self.view.file_prompt().is_some() && !matches!(target, Target::Prompt(_) | Target::Query))
-                        || ((self.palette_open() || self.goto.is_some())
-                            && !matches!(target, Target::Palette(_) | Target::Query)))
-                {
+                if !dialog && !self.accessibility_admits(&target) {
                     return;
                 }
                 if expected_identity != current.identity
