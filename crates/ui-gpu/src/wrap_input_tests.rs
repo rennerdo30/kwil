@@ -295,8 +295,13 @@ fn letters_stay_with_their_document_when_another_one_comes_to_the_front() {
     window.letter("Q");
     window.key(&Key::Named(NamedKey::Enter), NONE);
     window.compose("\u{65e5}");
-    window.key(&DOWN, NONE);
+    window.key(&Key::Named(NamedKey::Shift), SHIFT);
     window.letter("R");
+    window.key(&Key::Named(NamedKey::ArrowLeft), NONE);
+    window.key(&Key::Named(NamedKey::Backspace), NONE);
+    window.key(&DOWN, NONE);
+    window.key(&Key::Named(NamedKey::Backspace), NONE);
+    window.letter("T");
     // As when another program opens a file in this window.
     window.app.view.file_command("file.new").unwrap();
     window.app.apply(Damage::default());
@@ -304,10 +309,116 @@ fn letters_stay_with_their_document_when_another_one_comes_to_the_front() {
     window.settle();
     assert_eq!(window.text(), "S");
     window.app.view.activate(first);
-    assert!(window.text().starts_with("Q\n\u{65e5}Rline number 00"), "{:?}", window.text().get(..40));
+    // The step to another row is lost, and nothing behind it touches this one.
+    assert!(window.text().starts_with("Q\nRline number 00"), "{:?}", window.text().get(..40));
     window.app.apply(Damage::default());
     window.settle();
     stop_live(&mut window.app);
+}
+
+#[test]
+fn a_comparison_that_opens_by_itself_leaves_the_letters_in_their_text() {
+    let mut window = Window::new(&numbered(60), true, 20, 8);
+    window.key(&PAGE_DOWN, NONE);
+    window.letter("Q");
+    window.app.view.compare.open = true;
+    window.app.apply(Damage::default());
+    window.settle();
+    assert_eq!(window.text().matches('Q').count(), 1);
+    assert!(window.app.view.notice().starts_with("Your last keys went to "), "{}", window.app.view.notice());
+    window.app.view.compare.open = false;
+    window.app.apply(Damage::default());
+    window.settle();
+    stop_live(&mut window.app);
+}
+
+#[test]
+fn waiting_keys_survive_the_start_of_a_composition() {
+    for escape in [false, true] {
+        let mut window = Window::new(&numbered(60), true, 20, 8);
+        window.key(&PAGE_DOWN, NONE);
+        window.letter("Q");
+        window.key(&Key::Named(NamedKey::Enter), NONE);
+        if escape {
+            window.key(&ESCAPE, NONE);
+        }
+        window.app.ime_preedit("n");
+        window.settle();
+        assert!(window.app.composing, "the composition goes on");
+        assert!(window.text().contains("\nQ\nline number"), "{}", window.text());
+        window.app.ime_preedit("ni");
+        window.app.ime_preedit("");
+        window.app.composed("\u{65e5}".into());
+        window.settle();
+        assert!(window.text().contains("\nQ\n\u{65e5}line number"), "{}", window.app.view.notice());
+        stop_live(&mut window.app);
+    }
+}
+
+#[test]
+fn a_full_queue_still_takes_escape_and_closing() {
+    for close in [false, true] {
+        let mut window = Window::new(&numbered(60), true, 20, 8);
+        window.key(&PAGE_DOWN, NONE);
+        for _ in 0..260 {
+            window.letter("q");
+        }
+        assert!(window.app.view.notice().starts_with("Still wrapping"), "more letters are refused with a message");
+        for _ in 0..2 {
+            assert!(!window.text().contains('q'));
+            if close {
+                window.app.request_close(None, false);
+            } else {
+                window.key(&ESCAPE, NONE);
+            }
+        }
+        assert_eq!(window.text().matches('q').count(), 256);
+        assert_eq!(window.app.view.close_pending(), close);
+        stop_live(&mut window.app);
+    }
+}
+
+#[test]
+fn a_drag_that_begins_before_the_page_follows_the_pointer() {
+    for released_early in [true, false] {
+        let mut window = Window::new(&numbered(60), true, 20, 8);
+        window.letter("x");
+        window.at(2, 3);
+        window.button(ElementState::Pressed);
+        window.at(4, 6);
+        if released_early {
+            window.button(ElementState::Released);
+        }
+        window.settle();
+        if !released_early {
+            window.button(ElementState::Released);
+        }
+        // Rows of 15 bytes, and the letter in the first one.
+        assert_eq!(window.cursors(), [(1 + 2 * 15 + 3, 1 + 4 * 15 + 6)], "released early: {released_early}");
+        assert!(!window.app.selecting);
+        stop_live(&mut window.app);
+    }
+}
+
+#[test]
+fn a_letter_behind_the_command_for_the_settings_goes_to_the_settings() {
+    use kwil_view_model::settings_session::SettingsSession;
+    let folder = std::env::temp_dir().join(format!("kwil-waiting-settings-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut window = Window::new(&numbered(60), true, 20, 8);
+    window.key(&PAGE_DOWN, NONE);
+    window.letter("Q");
+    // What a waiting Ctrl+Comma does before the letter has its turn.
+    let mut panel = SettingsSession::start(folder.join("settings.toml"), std::sync::Arc::new(|| {})).unwrap();
+    panel.open();
+    window.app.settings_panel = Some(panel);
+    window.settle();
+    assert!(!window.text().contains('Q'));
+    stop_live(&mut window.app);
+    let panel = window.app.settings_panel.take().unwrap();
+    assert_eq!(panel.field_text(), Some("Q"));
+    drop(panel);
+    let _ = std::fs::remove_dir_all(folder);
 }
 
 #[test]

@@ -65,8 +65,12 @@ struct Parked {
     released: bool,
     /// The document that the parked input is for.
     document: Option<kwil_view_model::SessionDocumentId>,
+    /// Letters are text, not commands of Vim.
+    inserts: bool,
 }
 const MAX_PARKED: usize = 256;
+/// Places among the parked input that are kept for shortcuts.
+const KEPT_FOR_SHORTCUTS: usize = 16;
 impl Parked {
     fn next(&mut self, view: &mut Workspace, wrap: Option<&wrap_ui::Runtime>) -> Option<Msg> {
         if std::mem::take(&mut self.released) {
@@ -83,6 +87,11 @@ impl Parked {
     /// was typed before it.
     fn takes(&self, msg: &Msg, wrap: Option<&wrap_ui::Runtime>, leaves_mode: bool) -> bool {
         let (Msg::Input(event), false) = (msg, self.released) else { return false };
+        // Some terminals report these too; they do nothing.
+        let silent = |key: &KeyEvent| key.kind == KeyEventKind::Release || matches!(key.code, KeyCode::Modifier(_));
+        if matches!(event, Event::Key(key) if silent(key)) {
+            return false;
+        }
         let escape = |msg: &Msg| matches!(msg, Msg::Input(Event::Key(key)) if key.code == KeyCode::Esc);
         if escape(msg) && (self.input.iter().any(escape) || self.input.is_empty() && !leaves_mode) {
             return false;
@@ -94,11 +103,15 @@ impl Parked {
                 Event::Mouse(mouse) => matches!(mouse.kind, MouseEventKind::Down(_) | MouseEventKind::Drag(_)),
                 _ => false,
             };
-        self.input.len() < MAX_PARKED && (behind || wrap.is_some_and(|host| host.waits(event)))
+        let shortcut = |key: &KeyEvent| {
+            key.code == KeyCode::Esc || key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+        };
+        let kept = if matches!(event, Event::Key(key) if shortcut(key)) { KEPT_FOR_SHORTCUTS } else { 0 };
+        self.input.len() < MAX_PARKED + kept && (behind || wrap.is_some_and(|host| host.waits(event)))
     }
-    fn park(&mut self, msg: Msg, view: &Workspace) {
+    fn park(&mut self, msg: Msg, view: &Workspace, inserts: bool) {
         if self.input.is_empty() {
-            self.document = Some(view.active_id());
+            (self.document, self.inserts) = (Some(view.active_id()), inserts);
         }
         self.input.push_back(msg);
     }
@@ -107,27 +120,29 @@ impl Parked {
     fn leave_document(&mut self, view: &mut Workspace) {
         let Some(document) = self.document.filter(|document| *document != view.active_id()) else { return };
         self.document = None;
-        let mut typed = false;
-        for msg in std::mem::take(&mut self.input) {
+        let inserts = self.inserts;
+        let keys = std::mem::take(&mut self.input).into_iter().map(|msg| {
             let command = KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER;
-            let (id, text) = match msg {
-                Msg::Input(Event::Paste(text)) => ("edit.insert", Some(text)),
-                Msg::Input(Event::Key(key)) if !key.modifiers.intersects(command) => match key.code {
-                    KeyCode::Char(letter) => ("edit.insert", Some(letter.to_string())),
-                    KeyCode::Enter => ("edit.newline", None),
-                    KeyCode::Backspace => ("edit.backspace", None),
-                    KeyCode::Delete => ("edit.delete", None),
-                    _ => continue,
-                },
-                _ => continue,
+            let (id, text, extend) = match msg {
+                Msg::Input(Event::Paste(text)) => ("edit.insert", Some(text), false),
+                Msg::Input(Event::Key(key)) if inserts && !key.modifiers.intersects(command) => {
+                    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+                    match key.code {
+                        KeyCode::Char(letter) => ("edit.insert", Some(letter.to_string()), false),
+                        KeyCode::Enter => ("edit.newline", None, false),
+                        KeyCode::Backspace => ("edit.backspace", None, false),
+                        KeyCode::Delete => ("edit.delete", None, false),
+                        KeyCode::Left => ("motion.left", None, shift),
+                        KeyCode::Right => ("motion.right", None, shift),
+                        _ => return None,
+                    }
+                }
+                _ => return None,
             };
-            let args = CommandArgs { text, typed: true, ..Default::default() };
-            let own = view.view_mut(document).filter(|own| own.editor().is_some());
-            typed |= own.is_some_and(|own| own.execute(id, &args, 1).is_ok());
-        }
-        if typed {
-            let title = view.tab_title(document);
-            view.set_notice(format!("Your last keys went to {title}"));
+            Some((id, CommandArgs { text, typed: true, extend, ..Default::default() }))
+        });
+        if let Some(notice) = view.type_late(document, keys) {
+            view.set_notice(notice);
         }
     }
 }
@@ -401,7 +416,9 @@ fn run_workspace_with_terminal_init(
                 changed |= wrap_changed
                     | match msg {
                         msg if !blocked && parked.takes(&msg, wrap.as_ref(), leaves_mode) => {
-                            parked.park(msg, view);
+                            let inserts =
+                                settings.keymap != Preset::Vim || keys.mode() == kwil_core_commands::Mode::Insert;
+                            parked.park(msg, view, inserts);
                             false
                         }
                         Msg::DocumentReady => {

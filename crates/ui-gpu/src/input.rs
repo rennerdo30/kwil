@@ -102,6 +102,26 @@ pub fn commit(text: String, path: &mut Option<String>, insert_mode: bool) -> Opt
     }
 }
 
+/// A key that does nothing without another one.
+pub(super) fn modifier(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Named(
+            NamedKey::Shift
+                | NamedKey::Control
+                | NamedKey::Alt
+                | NamedKey::AltGraph
+                | NamedKey::Super
+                | NamedKey::Meta
+                | NamedKey::CapsLock
+                | NamedKey::NumLock
+                | NamedKey::ScrollLock
+                | NamedKey::Fn
+                | NamedKey::FnLock
+        )
+    )
+}
+
 pub fn translate(key: &Key, text: Option<&str>, mods: ModifiersState, composing: bool) -> Option<Action> {
     if composing {
         return None;

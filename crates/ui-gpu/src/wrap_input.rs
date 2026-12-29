@@ -11,6 +11,8 @@ use kwil_view_model::{SessionDocumentId, wrap_host::WrapHost, wrap_session::Canc
 use std::time::Instant;
 
 const MAX_WAITING: usize = 256;
+/// Places in a full queue that are kept for shortcuts and commands.
+const KEPT_FOR_COMMANDS: usize = 16;
 
 pub(super) enum Input {
     Key {
@@ -41,8 +43,9 @@ struct Waiting {
 #[derive(Default)]
 pub(super) struct Queue {
     waiting: std::collections::VecDeque<Waiting>,
-    /// The document that the waiting input is for.
-    document: Option<SessionDocumentId>,
+    /// What the waiting input is for: the document in front, and whether a
+    /// comparison covers it.
+    front: Option<(SessionDocumentId, bool)>,
     /// When the input came that is carried out now.
     at: Option<Instant>,
     /// Nothing waits any more: a second Escape, or a second request to close.
@@ -58,19 +61,6 @@ impl Queue {
     pub(super) fn has_press(&self, button: MouseButton) -> bool {
         self.has(|input| matches!(input, Input::Button(ElementState::Pressed, pressed) if *pressed == button))
     }
-}
-/// These change the text at the caret without looking at the rows around it.
-fn edits_at_caret(id: &str) -> bool {
-    matches!(
-        id,
-        "edit.newline"
-            | "edit.backspace"
-            | "edit.delete"
-            | "edit.deleteWordBackward"
-            | "edit.deleteWordForward"
-            | "edit.indent"
-            | "edit.outdent"
-    )
 }
 
 impl App {
@@ -100,21 +90,32 @@ impl App {
         self.wrap_leave_document();
         !self.wrap.queue.is_empty() || self.wrap_step_pending()
     }
+    fn wrap_front(&self) -> (SessionDocumentId, bool) {
+        (self.view.active_id(), self.view.compare.open)
+    }
     pub(super) fn wrap_wait(&mut self, input: Input) {
+        let front = self.wrap_front();
+        let room = match &input {
+            // The second one ends the wait, so there is at most one of each.
+            Input::Close { .. } | Input::Key { key: Key::Named(NamedKey::Escape), .. } => usize::MAX,
+            Input::Command(_) | Input::Action(input::Action::Command(_)) => MAX_WAITING + KEPT_FOR_COMMANDS,
+            Input::Key { .. } if self.mods.control_key() || self.mods.super_key() => MAX_WAITING + KEPT_FOR_COMMANDS,
+            _ => MAX_WAITING,
+        };
         let queue = &mut self.wrap.queue;
-        if queue.waiting.len() == MAX_WAITING {
+        if queue.waiting.len() >= room {
             let damage = self.view.set_notice("Still wrapping the text; try again in a moment".into());
             self.apply(damage);
             return;
         }
         if queue.is_empty() {
-            queue.document = Some(self.view.active_id());
+            queue.front = Some(front);
         }
         queue.waiting.push_back(Waiting { input, mods: self.mods, pointer: self.pointer, at: Instant::now() });
     }
     /// True if the key waits or was one that ends the wait.
     pub(super) fn wrap_takes_key(&mut self, el: Option<&ActiveEventLoop>, ev: &HostKey<'_>) -> bool {
-        if !self.wrap_input_waits() {
+        if input::modifier(&ev.logical_key) || !self.wrap_input_waits() {
             return false;
         }
         if matches!(ev.logical_key, Key::Named(NamedKey::Escape)) {
@@ -225,9 +226,14 @@ impl App {
         let Some(next) = rest.pop_front() else { return };
         let (mods, pointer) = (self.mods, self.pointer);
         (self.mods, self.wrap.queue.at) = (next.mods, Some(next.at));
+        // A composition that began since then has nothing to do with this input.
+        let composition = (std::mem::take(&mut self.composing), self.ime_destination.take(), self.search_ime.take());
         match next.input {
             Input::Key { key, text, repeat, .. } => {
-                self.key_after_settings(el, &HostKey { logical_key: key, text: text.as_deref(), repeat });
+                let key = HostKey { logical_key: key, text: text.as_deref(), repeat };
+                if self.save_path.is_some() || !self.settings_key(&key) {
+                    self.key_after_settings(el, &key);
+                }
             }
             Input::Composed(text) => self.composed(text),
             Input::Button(state, button) => {
@@ -237,6 +243,15 @@ impl App {
                 }
                 self.mouse_button(el, state, button);
                 self.pointer = pointer;
+                let released = |waiting: &Waiting| matches!(waiting.input, Input::Button(ElementState::Released, up) if up == button);
+                if state == ElementState::Pressed
+                    && self.selecting
+                    && pointer != next.pointer
+                    && !rest.iter().any(released)
+                {
+                    // The button is still down and the pointer has moved since.
+                    self.text_drag_to();
+                }
             }
             Input::Action(action) => self.edit(action),
             Input::Command(command) => self.run_menu_command(el, command),
@@ -251,44 +266,38 @@ impl App {
             }
         }
         (self.mods, self.wrap.queue.at) = (mods, None);
+        (self.composing, self.ime_destination, self.search_ime) = composition;
         self.wrap.queue.waiting.append(&mut rest);
         // A command may have opened another tab for what was typed after it.
-        self.wrap.queue.document = Some(self.view.active_id());
+        self.wrap.queue.front = Some(self.wrap_front());
     }
-    /// Another tab came to the front by itself, as with a file from another
-    /// program. What was typed before that goes into its own document.
+    /// Another tab, or a comparison, came to the front by itself, as with a file
+    /// from another program. What was typed before that goes into its document.
     fn wrap_leave_document(&mut self) {
+        let (active, compared) = self.wrap_front();
         let queue = &mut self.wrap.queue;
-        let Some(document) = queue.document.filter(|document| *document != self.view.active_id()) else { return };
-        queue.document = None;
-        let (mut typed, mut lost) = (false, String::new());
-        for waiting in std::mem::take(&mut queue.waiting) {
+        let left = queue.front.filter(|(document, before)| *document != active || compared && !before);
+        let Some((document, _)) = left else { return };
+        queue.front = None;
+        let at = self.started.elapsed();
+        let keys = std::mem::take(&mut queue.waiting).into_iter().map(|waiting| {
             let action = match waiting.input {
-                Input::Key { edit: Some(action), .. } | Input::Action(action) => action,
+                Input::Key { edit, .. } => edit?,
+                Input::Action(action) => action,
                 Input::Composed(text) => input::Action::Text(text),
-                _ => continue,
+                _ => return None,
             };
             let (id, text) = match action {
                 input::Action::Text(text) => ("edit.insert", Some(text)),
-                input::Action::Command(id) if edits_at_caret(id) => (id, None),
-                input::Action::Command(_) => continue,
+                input::Action::Command(id) => (id, None),
             };
-            let args = CommandArgs { text, typed: true, at: self.started.elapsed(), ..Default::default() };
-            let view = self.view.view_mut(document).filter(|view| view.editor().is_some());
-            match view.map(|view| view.execute(id, &args, 1)) {
-                Some(Ok(_)) => typed = true,
-                _ => lost.push_str(args.text.as_deref().unwrap_or_default()),
-            }
+            let extend = waiting.mods.shift_key() && text.is_none();
+            Some((id, CommandArgs { text, typed: true, at, extend, ..Default::default() }))
+        });
+        if let Some(notice) = self.view.type_late(document, keys) {
+            self.view.set_notice(notice);
+            self.apply(Damage { full: true, status: true, ..Default::default() });
+            self.view.checkpoint_session();
         }
-        let notice = if !lost.is_empty() {
-            format!("Its tab is gone, so this was not added: {lost}")
-        } else if typed {
-            format!("Your last keys went to {}", self.view.tab_title(document))
-        } else {
-            return;
-        };
-        let damage = self.view.set_notice(notice);
-        self.apply(damage);
-        self.view.checkpoint_session();
     }
 }
