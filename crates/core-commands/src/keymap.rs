@@ -357,6 +357,10 @@ impl KeymapEngine {
             self.cancel_pending();
         }
     }
+    /// A shortcut or a Vim command has begun and waits for the next key.
+    pub fn is_pending(&self) -> bool {
+        !self.pending.is_empty() || self.vim.as_ref().is_some_and(crate::vim::Vim::is_begun)
+    }
     pub fn cancel_pending(&mut self) {
         self.pending.clear();
         if let Some(vim) = &mut self.vim {
@@ -386,7 +390,17 @@ impl KeymapEngine {
         use crate::vim::{Argument, Invocation, VimResult};
         self.fallback_suppressed = false;
         if key.key == crate::Key::Named(crate::NamedKey::Escape) {
+            let begun = self.is_pending();
             self.pending.clear();
+            // In Vim's Normal mode it ends only the begun command, and the
+            // next Escape does more. Elsewhere it also leaves the mode.
+            if begun
+                && self.context == Context::Editor
+                && let Some(vim) = self.vim.as_mut().filter(|vim| vim.mode() == Mode::Normal)
+            {
+                vim.cancel_pending();
+                return VimResult::Pending;
+            }
         }
         self.pending.push(key);
         let mode = self.mode();

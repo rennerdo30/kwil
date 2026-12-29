@@ -166,6 +166,10 @@ impl Vim {
     pub fn operator_pending(&self) -> bool {
         self.operator.is_some()
     }
+    /// A count, register or operator waits for the rest of its command.
+    pub fn is_begun(&self) -> bool {
+        self.count.is_some() || self.operator.is_some() || self.prefix.is_some() || self.register.is_some()
+    }
     pub fn command_line(&self) -> Option<&str> {
         (self.mode == Mode::Command).then_some(self.command_line.as_str())
     }

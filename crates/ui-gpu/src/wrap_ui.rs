@@ -721,6 +721,8 @@ impl App {
         }
         self.wrap_lend_source();
         self.document_after_wrap_wake();
+        self.box_follow();
+        self.text_follow();
     }
 
     /// Return true to service ONE deferred wake after the current paint. This
@@ -826,11 +828,12 @@ impl App {
         if self.markdown_pointer() {
             return false;
         }
-        self.wrap_scroll_rows(vertical, horizontal)
+        // Shift turns the wheel sideways, where there is nothing to scroll.
+        self.wrap_scroll_rows(if horizontal == 0 && !self.mods.shift_key() { vertical } else { 0 })
     }
     // Markdown Split shares the editor's scroll owner even when the pointer
     // is over its preview. Keep prepared navigation on the existing worker.
-    pub(super) fn wrap_scroll_rows(&mut self, vertical: i64, horizontal: i64) -> bool {
+    pub(super) fn wrap_scroll_rows(&mut self, vertical: i64) -> bool {
         if !self.wrap_owns_text() {
             return false;
         }
@@ -839,14 +842,27 @@ impl App {
             return true;
         }
         if vertical != 0
-            && horizontal == 0
-            && !self.mods.shift_key()
             && let Err(error) = self.wrap.shared.as_mut().expect("live host").scroll(vertical)
         {
             self.wrap_notice(format!("Couldn't scroll there: {error:?}"));
         }
         self.wrap_lend_source();
         true
+    }
+
+    /// One step of a drag at the edge. False if the view can't scroll now.
+    pub(super) fn wrap_drag_scroll(&mut self, rows: i64) -> bool {
+        let accepted = self.wrap_live()
+            && !self.wrap_waiting()
+            && self.wrap.shared.as_mut().is_some_and(|host| host.scroll(rows).is_ok());
+        self.wrap_lend_source();
+        accepted
+    }
+    /// Take back a step whose page has not arrived.
+    pub(super) fn wrap_drag_cancel(&mut self) {
+        if let Some(host) = &mut self.wrap.shared {
+            host.cancel(CancelReason::Escape);
+        }
     }
 
     pub(super) fn wrap_fill(&mut self, anchor: TopAnchor) -> WrapResult<()> {
@@ -903,6 +919,12 @@ impl App {
         }
         self.wrap_lend_source();
         true
+    }
+
+    /// The page on screen is about to be replaced.
+    pub(super) fn wrap_waiting(&self) -> bool {
+        self.wrap_owns_text()
+            && self.wrap.shared.as_ref().is_some_and(|host| host.mutation_gate() != MutationGate::Allowed)
     }
 
     pub(super) fn wrap_cancel(&mut self) -> bool {
@@ -1418,6 +1440,8 @@ mod tests {
         geometry(&mut app, columns, rows);
         app.view.editor_mut().unwrap().set_cursors(vec![kwil_view_model::Cursor::caret(0)], 0).unwrap();
         app.wrap_sync(context(&app)).unwrap();
+        // The first repaint would otherwise find a new tab and end a drag.
+        app.sync_hex_host();
         (app, receiver)
     }
 
@@ -1911,10 +1935,141 @@ mod tests {
         stop(&mut app);
     }
 
+    /// Let the worker answer everything that was asked of it.
+    fn settle(app: &mut App, rx: &mpsc::Receiver<UserEvent>) {
+        let asked = |app: &App| app.wrap.shared.as_ref().unwrap().pending_inputs();
+        while app.wrap_waiting() || asked(app) != 0 {
+            let before = asked(app);
+            let source = Source::capture(app, None);
+            drop(app.wrap_drive(source));
+            until(app, rx, |app| !app.wrap_waiting() && asked(app) == 0 || asked(app) < before);
+        }
+        if !app.wrap_live() {
+            let current = context(app);
+            sync(app, rx, current);
+            fill(app, rx);
+        }
+    }
+    /// 40 lines, and a drag from the first one to below the text.
+    fn dragged_below(shift: bool) -> (App, mpsc::Receiver<UserEvent>) {
+        let text = (0..40).map(|n| format!("line {n:02} is long")).collect::<Vec<_>>().join("\n");
+        let (mut app, rx) = host(&text, 8, 4);
+        fill(&mut app, &rx);
+        let body = app.body_area();
+        app.pointer = (body.x + app.text_start_px(8) + 1, body.y + 1);
+        app.text_drag = crate::mouse_ui::TextDrag::at(app.pointer);
+        app.selecting = true;
+        app.mods = if shift { ModifiersState::SHIFT } else { ModifiersState::empty() };
+        app.pointer.1 = body.y + body.height + 1;
+        app.text_extend();
+        settle(&mut app, &rx);
+        (app, rx)
+    }
+    fn cursor(app: &App) -> kwil_view_model::Cursor {
+        app.view.editor().unwrap().primary_cursor().clone()
+    }
+
     #[test]
-    fn the_aids_work_on_wrapped_rows() {
+    fn a_drag_scrolls_wrapped_rows_with_and_without_shift() {
+        for shift in [false, true] {
+            let (mut app, rx) = dragged_below(shift);
+            let mut now = Instant::now();
+            for _ in 0..3 {
+                let before = cursor(&app);
+                app.edge_scroll(now);
+                now += Duration::from_secs(1);
+                app.edge_scroll(now);
+                settle(&mut app, &rx);
+                assert!(cursor(&app).anchor == 0 && cursor(&app).head > before.head, "Shift {shift}: {before:?}");
+            }
+            app.selecting = false;
+            app.mods = ModifiersState::empty();
+            app.edge_scroll(now);
+            assert!(app.edge_scroll_at.is_none(), "no timer without a drag");
+            assert!(app.wrap_navigate("motion.up", 1, false));
+            settle(&mut app, &rx);
+            assert!(cursor(&app).is_caret(), "Shift {shift}: the drag is over, {:?}", cursor(&app));
+            stop(&mut app);
+        }
+    }
+
+    #[test]
+    fn a_wrapped_drag_takes_one_step_at_a_time_and_ends_with_the_release() {
+        let (mut app, rx) = dragged_below(false);
+        let selected = cursor(&app);
+        let shown = |app: &App| app.wrap_page().unwrap().anchor.source_byte;
+        let top = shown(&app);
+        let mut now = Instant::now();
+        for _ in 0..6 {
+            app.edge_scroll(now);
+            now += Duration::from_secs(1);
+        }
+        let asked = |app: &App| app.wrap.shared.as_ref().unwrap().pending_inputs();
+        assert_eq!((asked(&app), app.edge_scroll_at), (1, None), "the next step waits for this page, without a timer");
+        app.pointer.1 += 1;
+        app.text_extend();
+        assert_eq!(app.view.notice(), "");
+        app.text_release();
+        app.edge_scroll(now);
+        settle(&mut app, &rx);
+        assert_eq!((cursor(&app), app.view.notice()), (selected, ""), "nothing is selected after the release");
+        assert_eq!(shown(&app), top, "and the page stays");
+        assert!(app.wrap_wheel(1, 0));
+        settle(&mut app, &rx);
+        assert!(shown(&app) > top, "the wheel still scrolls");
+        stop(&mut app);
+    }
+
+    #[test]
+    fn a_quick_rectangle_is_there_when_its_page_arrives() {
+        let (mut app, rx) = host(&"0123456\n".repeat(20), 10, 6);
+        fill(&mut app, &rx);
+        let body = app.body_area();
+        let at =
+            |app: &App, row: usize, cell: usize| (body.x + app.text_start_px(8) + cell * 8 + 1, body.y + row * 16 + 1);
+        app.pointer = at(&app, 1, 1);
+        app.box_press();
+        // The added cursor needs a new page. The button is up before it arrives.
+        app.wrap_sync(context(&app)).unwrap();
+        app.pointer = at(&app, 4, 3);
+        app.text_drag_to();
+        app.text_release();
+        app.pointer = (0, 0);
+        let source = Source::capture(&app, None);
+        drop(app.wrap_drive(source));
+        until(&mut app, &rx, |app| app.view.editor().unwrap().cursors().len() == 4);
+        let cursors = app.view.editor().unwrap().cursors().to_vec();
+        assert_eq!((cursors[0].anchor, cursors[3].head), (9, 35), "the last place of the drag counts");
+        let current = context(&app);
+        sync(&mut app, &rx, current);
+        fill(&mut app, &rx);
+        stop(&mut app);
+    }
+
+    #[test]
+    fn alt_drag_and_the_aids_work_on_wrapped_rows() {
         let (mut app, rx) = host("a {\n    word bb word\n}\nxy", 10, 6);
         fill(&mut app, &rx);
+        app.box_drag = None;
+        let at = |app: &mut App, row: usize, cell: usize| {
+            let body = app.body_area();
+            app.pointer = (body.x + app.text_start_px(8) + cell * 8 + 1, body.y + row * 16 + 1);
+        };
+        let word = app.wrap_page().unwrap().atoms(2).iter().find(|atom| atom.source.start == 16).unwrap().cells.start;
+        at(&mut app, 2, usize::from(word));
+        app.box_press();
+        let heads = |app: &App| app.view.editor().unwrap().cursors().iter().map(|c| c.head).collect::<Vec<_>>();
+        assert_eq!(heads(&app), [0, 16], "Alt+click on a continuation row");
+        let current = context(&app);
+        sync(&mut app, &rx, current);
+        fill(&mut app, &rx);
+        at(&mut app, 4, 1);
+        // The rectangle follows once the page is ready.
+        app.box_drag.as_mut().unwrap().pointer = Some(app.pointer);
+        app.box_follow();
+        let second = app.view.editor().unwrap().primary_index();
+        assert_eq!((heads(&app).len(), heads(&app)[1..].to_vec(), second), (3, vec![22, 24], 2));
+        assert!((14..17).contains(&heads(&app)[0]), "the rectangle starts on the continuation row");
         let cursor = kwil_view_model::Cursor { anchor: 8, head: 12, desired_column: None };
         app.view.editor_mut().unwrap().set_cursors(vec![cursor], 0).unwrap();
         let current = context(&app);

@@ -184,7 +184,7 @@ PROBES = {
     "desktop": ({"KWIL_DESKTOP_WINDOW_PROBE": "1"}, sample_code, SETTINGS_DEFAULT, "welcome, file types, settings dark/light, editor"),
     "welcome": ({"KWIL_WELCOME_PROBE": "dismiss"}, sample_code, SETTINGS_DEFAULT, "welcome page and dismissal"),
     "daily": ({"KWIL_DAILY_USE_PROBE": "1"}, sample_wide, SETTINGS_NO_WRAP, "typing, undo/redo, save, zoom"),
-    "editing": ({"KWIL_EDITING_PROBE": "1"}, sample_editing, SETTINGS_NO_WRAP, "guides, word highlight, change marks, wrapped, dark and light"),
+    "editing": ({"KWIL_EDITING_PROBE": "1"}, sample_editing, SETTINGS_NO_WRAP, "guides, word highlight, change marks, column selection, wrapped, dark and light"),
     "markdown": ({"KWIL_MARKDOWN_PROBE": "1"}, sample_smoke, SETTINGS_DEFAULT, "markdown split, menu, preview, sections (later gzip/folder/presenter checks fail on CPU)"),
     "title": ({"KWIL_TITLE_PROBE": "1"}, sample_tabs, SETTINGS_DEFAULT, "title row: 1/4/20 tabs, window buttons, narrow, maximised, vertical, both themes, hit codes"),
     "settings-categories": ({"KWIL_SETTINGS_CATEGORIES_CAPTURE": "1"}, sample_code, SETTINGS_DEFAULT, "every settings category"),

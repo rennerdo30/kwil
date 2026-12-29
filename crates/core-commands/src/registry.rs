@@ -36,6 +36,7 @@ commands! {
         "edit.copy" => "Copy", "edit.paste" => "Paste", "edit.selectAll" => "Select All",
         "edit.selectNextMatch" => "Select Next Match", "edit.addCursor" => "Add Cursor",
         "edit.addCursorAbove" => "Add Cursor Above", "edit.addCursorBelow" => "Add Cursor Below",
+        "edit.singleCursor" => "Back to One Cursor",
         "edit.columnSelection" => "Column Selection", "edit.moveLineUp" => "Move Line Up",
         "edit.moveLineDown" => "Move Line Down", "edit.duplicateLine" => "Duplicate Line",
         "edit.deleteLine" => "Delete Line", "edit.cutLine" => "Cut Line", "edit.indent" => "Indent",
