@@ -22,7 +22,10 @@ mod compound;
 mod formatting;
 mod hex;
 mod replacement;
+mod saved_lines;
 use compound::CompoundEdit;
+use saved_lines::{EditLines, SavedLines};
+pub use saved_lines::{LineChange, LineRun};
 #[cfg(test)]
 mod receipt_delivery_tests;
 pub(crate) mod receipts;
@@ -415,6 +418,8 @@ struct HistoryEntry {
     edited: Range<u64>,
     structural: bool,
     transition: Transition,
+    /// The lines this step replaced, for the changes-since-save marks.
+    lines: Vec<LineRun>,
 }
 
 #[derive(Clone)]
@@ -429,6 +434,15 @@ impl Insert {
             Self::Bytes(b) => b.len() as u64,
             Self::Pieces(_, r) => r.end - r.start,
             Self::Padded(p, b) => p + b.len() as u64,
+        }
+    }
+    /// The first or last inserted byte.
+    fn edge(&self, last: bool) -> io::Result<Option<u8>> {
+        match self {
+            Self::Bytes(bytes) => Ok(if last { bytes.last() } else { bytes.first() }.copied()),
+            Self::Pieces(_, range) if range.is_empty() => Ok(None),
+            Self::Pieces(source, range) => text::byte(source, if last { range.end - 1 } else { range.start }),
+            Self::Padded(_, bytes) => Ok(bytes.last().copied().filter(|_| last).or(Some(b' '))),
         }
     }
     fn apply(&self, buffer: &mut Buffer, at: u64) -> io::Result<()> {
@@ -497,10 +511,14 @@ pub struct Editor {
     box_column: Option<u64>,
     receipts: ReceiptState,
     compound: Option<CompoundEdit>,
+    saved_lines: SavedLines,
+    // Edits made while a save is in flight, for the text that save writes.
+    lines_after_request: Option<SavedLines>,
 }
 
 impl Editor {
     pub fn new(document: Document) -> Self {
+        let saved_lines = if document.is_dirty() { SavedLines::unknown() } else { SavedLines::default() };
         Self {
             document,
             cursors: vec![Cursor::caret(0)],
@@ -526,6 +544,8 @@ impl Editor {
             box_column: None,
             receipts: ReceiptState::default(),
             compound: None,
+            saved_lines,
+            lines_after_request: None,
         }
     }
     pub fn document(&self) -> &Document {
@@ -567,6 +587,9 @@ impl Editor {
             metadata_add(&mut bytes, compound.document_metadata_bytes()?)?;
         }
         metadata_add(&mut bytes, self.receipts.document_metadata_bytes()?)?;
+        for lines in std::iter::once(&self.saved_lines).chain(&self.lines_after_request) {
+            metadata_add(&mut bytes, metadata_capacity::<LineRun>(lines.capacity())?)?;
+        }
         Ok(bytes)
     }
 
@@ -644,6 +667,8 @@ impl Editor {
         self.cursors = vec![Cursor::caret(0)];
         self.primary = 0;
         self.top = 0;
+        self.saved_lines = SavedLines::default();
+        self.lines_after_request = None;
         self.document = document;
     }
     pub fn cursors(&self) -> &[Cursor] {
@@ -854,10 +879,18 @@ impl Editor {
         if !compound {
             self.document.buffer.begin();
         }
-        for edit in plan.iter().rev() {
+        let mut lines = EditLines::default();
+        for (index, edit) in plan.iter().enumerate().rev() {
+            let count = self.document.buffer.line_count() as i64;
             let result = (|| {
                 self.document.buffer.delete(edit.range.clone())?;
-                edit.insert.apply(&mut self.document.buffer, edit.range.start)
+                edit.insert.apply(&mut self.document.buffer, edit.range.start)?;
+                if compound {
+                    return Ok(());
+                }
+                let start = if index == 0 { first_row } else { text::row(&snapshot, edit.range.start)? };
+                let end = if edit.range.is_empty() { start } else { text::row(&snapshot, edit.range.end)? };
+                lines.prepend(&snapshot, edit, (start, end), self.document.buffer.line_count() as i64 - count)
             })();
             if let Err(error) = result {
                 if !compound {
@@ -905,6 +938,8 @@ impl Editor {
         let after = self.state();
         let transition = Transition { before: snapshot.clone(), after: self.document.snapshot(), recipe };
         let structural = snapshot.line_count() != self.document.buffer.line_count();
+        let lines = lines.finish();
+        self.track_edit(&lines, coalesce);
         self.redo.clear();
         if coalesce {
             let entry = self.undo.back_mut().unwrap();
@@ -914,6 +949,7 @@ impl Editor {
             entry.structural |= structural;
             entry.transition.after = transition.after.clone();
             entry.transition.recipe = merged_recipe.unwrap();
+            EditLines::append(&mut entry.lines, &lines);
         } else {
             self.undo.push_back(HistoryEntry {
                 before: before.clone(),
@@ -921,6 +957,7 @@ impl Editor {
                 edited: first_row..last_row + 1,
                 structural,
                 transition: transition.clone(),
+                lines,
             });
         }
         self.charge_model_history();
@@ -933,6 +970,33 @@ impl Editor {
         let line_delta = after_snapshot.line_count() as i128 - snapshot.line_count() as i128;
         let end = if line_delta != 0 { self.top + self.rows as u64 } else { last_row + 1 };
         self.finish_damage(old_rows, Some(first_row..end))
+    }
+
+    /// Apply one undo step and put the cursors at places in the new text,
+    /// without scrolling to where the edit itself would have put them.
+    fn apply_and_place(&mut self, edits: Vec<Edit>, cursors: Vec<Cursor>) -> io::Result<Damage> {
+        if edits.is_empty() {
+            return Ok(Damage::default());
+        }
+        let top = self.top;
+        let old_rows = self.cursor_rows()?;
+        let s = self.document.snapshot();
+        let first = edits.iter().map(|edit| edit.range.start).min().expect("an edit");
+        let last = edits.iter().map(|edit| edit.range.end).max().expect("an edit");
+        let mut rows = text::row(&s, first)?..text::row(&s, last)? + 1;
+        self.end_burst();
+        self.apply(edits, None, false)?;
+        if s.line_count() != self.document.buffer.line_count() {
+            rows.end = u64::MAX;
+        }
+        self.cursors = cursors;
+        self.top = top;
+        self.normalize();
+        if let Some(entry) = self.undo.back_mut().filter(|entry| entry.after.revision == self.document.revision) {
+            entry.after.cursors.clone_from(&self.cursors);
+            entry.after.primary = self.primary;
+        }
+        self.finish_damage(old_rows, Some(rows))
     }
 
     fn trim_history(&mut self) {
@@ -987,13 +1051,16 @@ impl Editor {
         let mut first_row = u64::MAX;
         let mut last_row = 0;
         let mut began = false;
+        let mut lines = EditLines::default();
         for edit in edits {
             let result = (|| {
                 let Some(edit) = edit? else {
                     return Ok(());
                 };
-                first_row = first_row.min(text::row(&s, edit.range.start)?);
-                last_row = last_row.max(text::row(&s, edit.range.end)?);
+                let rows = (text::row(&s, edit.range.start)?, text::row(&s, edit.range.end)?);
+                first_row = first_row.min(rows.0);
+                last_row = last_row.max(rows.1);
+                let count = self.document.buffer.line_count() as i64;
                 if !began {
                     self.end_burst();
                     self.document.buffer.begin();
@@ -1001,6 +1068,7 @@ impl Editor {
                 }
                 self.document.buffer.delete(edit.range.clone())?;
                 edit.insert.apply(&mut self.document.buffer, edit.range.start)?;
+                lines.prepend(&s, &edit, rows, self.document.buffer.line_count() as i64 - count)?;
                 for c in &mut cursors {
                     c.anchor = transform(c.anchor, std::slice::from_ref(&edit), false);
                     c.head = transform(c.head, std::slice::from_ref(&edit), false);
@@ -1025,6 +1093,8 @@ impl Editor {
         self.normalize();
         self.document.changed();
         self.box_column = None;
+        let lines = lines.finish();
+        self.track_edit(&lines, false);
         self.redo.clear();
         let transition = Transition {
             before: s.clone(),
@@ -1037,6 +1107,7 @@ impl Editor {
             edited: first_row..last_row + 1,
             structural: s.line_count() != self.document.buffer.line_count(),
             transition: transition.clone(),
+            lines,
         });
         self.charge_model_history();
         self.publish(transition, before.revision, self.document.revision, EditKind::Edit);
@@ -1190,6 +1261,10 @@ impl Editor {
             }
             self.box_column = None;
             self.normalize();
+            // The journal does not say which lines this step replaced.
+            self.saved_lines = SavedLines::unknown();
+            self.lines_after_request = None;
+            self.settle_saved_lines();
             self.publish(Transition { before, after, recipe }, before_revision, self.document.revision, EditKind::Edit);
         } else if redo {
             if let Some(entry) = self.redo.pop_back() {
@@ -1197,6 +1272,7 @@ impl Editor {
                     edited = entry.edited.clone();
                 }
                 self.restore(entry.after.clone());
+                self.track_history(&entry.lines, true);
                 self.publish(entry.transition.clone(), before_revision, self.document.revision, EditKind::Redo);
                 self.undo.push_back(entry);
             }
@@ -1205,6 +1281,7 @@ impl Editor {
                 edited = entry.edited.clone();
             }
             self.restore(entry.before.clone());
+            self.track_history(&entry.lines, false);
             self.publish(entry.transition.clone(), before_revision, self.document.revision, EditKind::Undo);
             self.redo.push_back(entry);
         }

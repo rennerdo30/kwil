@@ -41,8 +41,10 @@ fn default_formatter(language: &str) -> Option<Formatter> {
     })
 }
 
+mod changes;
 #[cfg(test)]
 mod tests;
+use changes::{changed_lines, follow};
 
 fn selected_lines(text: &str, selection: Range<u64>) -> io::Result<Range<usize>> {
     let start = usize::try_from(selection.start).map_err(|_| error("Selection offset exceeds address space"))?;
@@ -199,6 +201,20 @@ impl Editor {
         if replacement.is_empty() && output.is_empty() || input.get(replacement.clone()) == Some(output) {
             return Ok(Damage::default());
         }
-        self.replace_byte_range(replacement.start as u64..replacement.end as u64, output)
+        // Untouched lines stay untouched, for the cursors and the change marks.
+        let output = [&input[..replacement.start], output, &input[replacement.end..]].concat();
+        let parts = changed_lines(&input, &output);
+        let edits = parts
+            .iter()
+            .map(|(old, new)| Edit::bytes(old.start as u64..old.end as u64, &output[new.clone()]))
+            .collect();
+        let mut places: Vec<_> = self.cursors.iter().flat_map(|c| [c.anchor as usize, c.head as usize]).collect();
+        places.sort_unstable();
+        places.dedup();
+        let moved = follow(&input, &output, &parts, &places);
+        let moved = |at: u64| moved[places.partition_point(|place| *place < at as usize)] as u64;
+        let cursor = |c: &Cursor| Cursor { anchor: moved(c.anchor), head: moved(c.head), desired_column: None };
+        let cursors = self.cursors.iter().map(cursor).collect();
+        self.apply_and_place(edits, cursors)
     }
 }

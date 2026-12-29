@@ -5152,31 +5152,11 @@ mod tests {
     }
 
     fn restart_with_edits(kind: &str, count: usize, persist_undo: bool) {
-        use crate::{CommandArgs, Cursor, View, Workspace};
+        use crate::{CommandArgs, Cursor, Workspace};
         let scratch = Scratch::new();
         let path = scratch.0.join("notes.txt");
         std::fs::write(&path, "a line of text\n".repeat(count + 1)).unwrap();
-        let start = || {
-            let (sender, receiver) = mpsc::channel();
-            let mut settings = kwil_core_commands::settings::Settings::default();
-            settings.undo.persist = persist_undo;
-            let mut workspace = Workspace::new(View::new(None)).unwrap();
-            workspace.set_editor_settings(&settings);
-            workspace.set_session_restore(true);
-            workspace
-                .start_document_worker_at(Some(scratch.0.clone()), move |result| {
-                    let _ = sender.send(result);
-                })
-                .unwrap();
-            drive(&mut workspace, &receiver, Workspace::recovery_ready);
-            (workspace, receiver)
-        };
-        let bytes = |workspace: &Workspace| {
-            let mut bytes = Vec::new();
-            workspace.editor().unwrap().document().snapshot().write_to(&mut bytes).unwrap();
-            bytes
-        };
-        let (mut workspace, receiver) = start();
+        let (mut workspace, receiver) = restorable(&scratch.0, persist_undo);
         let id = workspace.open_path(path.clone()).unwrap();
         drive(&mut workspace, &receiver, |workspace| workspace.view(id).is_some_and(|view| view.editor().is_some()));
         let line = "a line of text\n".len() as u64;
@@ -5200,7 +5180,7 @@ mod tests {
                 workspace.test_document_result(result);
             }
         }
-        let expected = bytes(&workspace);
+        let expected = active_bytes(&workspace);
         assert_eq!(expected.len(), (count + 1) * line as usize + count, "{kind}: every edit arrived");
         workspace.request_window_close(false).unwrap();
         drive(&mut workspace, &receiver, Workspace::wants_exit);
@@ -5208,17 +5188,102 @@ mod tests {
         wait_stopped(&receiver);
 
         let begin = std::time::Instant::now();
-        let (mut restarted, receiver) = start();
+        let (mut restarted, receiver) = restorable(&scratch.0, persist_undo);
         restarted.activate(id);
         drive(&mut restarted, &receiver, |workspace| {
             workspace.editor().is_some() || workspace.notice().contains("failed")
         });
         println!("{kind}, {count} edits, undo kept {persist_undo}: back after {:?}", begin.elapsed());
         assert!(restarted.editor().is_some(), "{kind}, {count} edits: {}", restarted.notice());
-        assert!(bytes(&restarted) == expected, "{kind}, {count} edits: the text differs");
+        assert!(active_bytes(&restarted) == expected, "{kind}, {count} edits: the text differs");
         assert!(restarted.editor().unwrap().document().is_dirty());
         drop(restarted);
         wait_stopped(&receiver);
+    }
+
+    /// A window that restores its session from `root`.
+    fn restorable(root: &std::path::Path, persist_undo: bool) -> (crate::Workspace, mpsc::Receiver<DocumentResult>) {
+        let (sender, receiver) = mpsc::channel();
+        let mut settings = kwil_core_commands::settings::Settings::default();
+        settings.undo.persist = persist_undo;
+        let mut workspace = crate::Workspace::new(crate::View::new(None)).unwrap();
+        workspace.set_editor_settings(&settings);
+        workspace.set_session_restore(true);
+        workspace
+            .start_document_worker_at(Some(root.to_owned()), move |result| {
+                let _ = sender.send(result);
+            })
+            .unwrap();
+        drive(&mut workspace, &receiver, crate::Workspace::recovery_ready);
+        (workspace, receiver)
+    }
+    fn active_bytes(workspace: &crate::Workspace) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        workspace.editor().unwrap().document().snapshot().write_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_formatted_document_with_a_thousand_changed_places_comes_back_after_a_restart() {
+        use crate::{CommandArgs, Workspace};
+        const PLACES: usize = 1_000;
+        for persist_undo in [false, true] {
+            let scratch = Scratch::new();
+            let path = scratch.0.join("data.json");
+            // Every third line has the wrong indentation.
+            let line = |n: usize| format!("{}\"key{n}\": {n},\n", if n % 3 == 1 { "  " } else { "    " });
+            let original = format!("{{\n{}    \"end\": 0\n}}\n", (0..3 * PLACES).map(line).collect::<String>());
+            let formatted = original.replace("\n  \"", "\n    \"").into_bytes();
+            std::fs::write(&path, &original).unwrap();
+            let marks = |workspace: &Workspace| workspace.editor().unwrap().changed_lines().len();
+            let run = |workspace: &mut Workspace, command: &str| {
+                workspace.execute(command, &CommandArgs::default(), 1).unwrap();
+            };
+
+            let (mut workspace, receiver) = restorable(&scratch.0, persist_undo);
+            let id = workspace.open_path(path.clone()).unwrap();
+            drive(&mut workspace, &receiver, |w| w.editor().is_some() && !w.document_busy(id));
+            workspace.format_command(false, Some("json".into())).unwrap();
+            drive(&mut workspace, &receiver, |w| !w.document_busy(id));
+            assert!(active_bytes(&workspace) == formatted, "{}", workspace.notice());
+            assert_eq!(marks(&workspace), PLACES);
+            workspace.request_window_close(false).unwrap();
+            drive(&mut workspace, &receiver, Workspace::wants_exit);
+            drop(workspace);
+            wait_stopped(&receiver);
+            assert!(std::fs::read(&path).unwrap() == original.as_bytes(), "nothing was saved");
+
+            let (mut workspace, receiver) = restorable(&scratch.0, persist_undo);
+            workspace.activate(id);
+            let arrived = |w: &Workspace| w.editor().is_some() && !w.document_busy(id) || w.notice().contains("failed");
+            drive(&mut workspace, &receiver, arrived);
+            assert!(workspace.editor().is_some(), "undo kept {persist_undo}: {}", workspace.notice());
+            assert!(active_bytes(&workspace) == formatted, "undo kept {persist_undo}: the text differs");
+            assert!(workspace.editor().unwrap().document().is_dirty());
+            // The saved text is not at hand any more, so nothing is marked.
+            assert_eq!(marks(&workspace), 0);
+
+            run(&mut workspace, "edit.undo");
+            let undone = if persist_undo { original.as_bytes() } else { &formatted };
+            assert!(active_bytes(&workspace) == undone, "undo kept {persist_undo}: the formatting is one step");
+            run(&mut workspace, "edit.undo");
+            assert!(active_bytes(&workspace) == undone, "and the only one");
+            run(&mut workspace, "edit.redo");
+            assert!(active_bytes(&workspace) == formatted);
+
+            // Restored text has no file to overwrite, so it needs a name. From
+            // this save on the marks are right again.
+            let saved = scratch.0.join("saved.json");
+            workspace.save_document(id, Some(saved.clone())).unwrap();
+            drive(&mut workspace, &receiver, |w| !w.file_saves_pending());
+            assert!(std::fs::read(&saved).unwrap() == formatted, "{}", workspace.notice());
+            assert!(std::fs::read(&path).unwrap() == original.as_bytes());
+            let insert = CommandArgs { text: Some(" ".into()), ..Default::default() };
+            workspace.execute("edit.insert", &insert, 1).unwrap();
+            assert_eq!(marks(&workspace), 1);
+            drop(workspace);
+            wait_stopped(&receiver);
+        }
     }
 
     fn hot_exit_roundtrip(check_history: bool) {

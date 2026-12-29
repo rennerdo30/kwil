@@ -471,7 +471,15 @@ impl Editor {
                     Some(&rows),
                 )?;
             }
-            history = Some(HistoryEntry { before, after, edited: rows, structural: saved.normalized, transition });
+            // The single trimmed lines stay in the spool; undoing below this save
+            // marks everything from the first to the last of them.
+            let lines = if saved.normalized {
+                EditLines::whole(0..transition.before.line_count(), 0..saved.snapshot.line_count())
+            } else {
+                EditLines::whole(rows.clone(), rows.clone())
+            };
+            history =
+                Some(HistoryEntry { before, after, edited: rows, structural: saved.normalized, transition, lines });
         }
         let history_cost = history.as_ref().map_or(0, |entry| {
             std::mem::size_of::<HistoryEntry>()
@@ -609,6 +617,9 @@ impl Editor {
         self.document.revision = prepared.revision;
         self.document.next_revision = prepared.next_revision;
         self.document.saved_revision = prepared.saved_revision;
+        // Edits made while the file was written are the only changes left.
+        self.saved_lines = self.lines_after_request.take().unwrap_or_else(SavedLines::unknown);
+        self.settle_saved_lines();
         self.receipts.syntax_sequence = prepared.syntax_sequence;
         self.receipts.sequence = prepared.sequence;
         self.top = prepared.top;
@@ -671,6 +682,7 @@ impl Editor {
             .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown" | "mdown" | "mkd"));
         self.end_burst();
         self.saving = true;
+        self.lines_after_request = Some(SavedLines::default());
         Ok(SaveRequest {
             backup: self.settings.files.backup,
             compression: self.document.compression,
