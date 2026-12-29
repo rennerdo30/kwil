@@ -1,7 +1,7 @@
-# Kwil 0.1.0-beta.12
+# Kwil 0.1.0-beta.13
 
 An early beta for evaluation and feedback. This is not an RC or a claim that the
-full [v1 specification](https://github.com/rennerdo30/kwil/blob/v0.1.0-beta.12/docs/SPEC.md)
+full [v1 specification](https://github.com/rennerdo30/kwil/blob/v0.1.0-beta.13/docs/SPEC.md)
 is complete. Test with copies of important files.
 
 ## Downloads and installation
@@ -28,7 +28,54 @@ without independent signature verification. beta.2 copies update to
 this release by themselves; frozen beta.1 copies must be replaced manually. Stable download installers do not
 select betas.
 
-## Changes since beta.11
+## Changes since beta.12
+
+The editor window is reworked so that everyday features are easy to find while
+the window stays calm.
+
+- **Unsaved text comes back:** after about 100 unsaved edits, beta.12 and older
+  could show an empty tab with "Recovery failed" at the next start. Now unsaved
+  text is restored after tens of thousands of edits. If this happened to you,
+  start this version before you open the file again: a tab that is still open
+  comes back by itself, a discarded one with Reopen Closed Tab.
+- **Crash fixed:** Kwil could close when the caret was at a closing bracket with
+  an empty line, or a line scrolled out to the left, above it. Beta.12 has this
+  problem while Word Wrap is off.
+- **Hex view fixed:** Go to Line and Find from the menu opened no prompt, and
+  the number typed next overwrote bytes of the file.
+- **Tabs in the title bar:** tabs share the top row with the window buttons, and
+  the menus sit in one row below. The active tab is clear in both themes. Drag
+  tabs to reorder them, also in the vertical list; the order survives a restart.
+  A + button opens a new file. Linux keeps its own title bar above the tabs.
+- **Menus you can find things in:** File, Edit, Search, View, Format, Tools and
+  Help list the real commands with their shortcuts, and options show a check
+  mark. Right-click menus show shortcuts and are grouped.
+- **Status bar:** shows the line and column, how much is selected, indentation,
+  encoding, line endings and language. Click one to change it.
+- **Find in the current file** takes one row at the top right and shows where
+  you are, such as "2 of 3,481". Find Next no longer skips matches that touch.
+- **Find in Files** opens below the text instead of over it, with results
+  grouped by file. The text stays editable, and F4 / Shift+F4 go through the
+  results from anywhere. Drag its top edge to change the height.
+- **Folder list:** open a folder and its files appear in a list beside the text.
+  Click a file and type. The list stays hidden until a folder is open, and
+  Ctrl+B shows or hides it (VS Code keys).
+- **Editing help:** indent guides, other places of the selected word, and marks
+  for lines you changed since the last save. Guides and the word highlight can
+  be turned off in Settings.
+- **Several cursors with the mouse:** Alt+click adds a cursor, Alt+drag selects
+  a block, and Escape goes back to one cursor.
+- **Closing brackets and quotes** are added as you type and removed together.
+  This can be turned off.
+- **Sort lines and change case** are in the Format menu and the command palette.
+- **Format Document** changes only the lines that differ, and the cursor stays
+  where it was.
+- **Compare** shows the saved version on the left and your text on the right.
+- **Wrapped code** keeps its colours in long files.
+- **Clearer wording** in menus, settings and messages.
+- **Screen readers** hear the position of a tab when it is moved or switched.
+
+## Changes in beta.12
 
 - **Main editor window overhaul:** selection and search highlights now paint
   behind glyphs so text keeps full contrast; cold start applies
@@ -332,10 +379,14 @@ implemented" any more (a contract test for GUI and TUI enforces it).
 
 This list identifies areas to evaluate, not blanket platform or performance
 acceptance. Exact candidate checks and remaining release gates are recorded in
-[BETA.md](https://github.com/rennerdo30/kwil/blob/v0.1.0-beta.8/docs/BETA.md).
+[BETA.md](https://github.com/rennerdo30/kwil/blob/v0.1.0-beta.13/docs/BETA.md).
 
 ## Known limitations
 
+- With Word Wrap on, selecting with the mouse is unreliable and typing is slow,
+  as in earlier betas. A fix is being worked on. Word Wrap is off by default.
+- After a restart with tens of thousands of unsaved edits, opening files waits a
+  few seconds until the text is restored. Saving the file ends this.
 - Large originals use bounded positioned reads without requiring memory mapping.
   Real low-RAM machines and multi-GB files have not been measured.
 - Complete metadata pre-growth admission is unfinished. Large or demanding

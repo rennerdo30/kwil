@@ -6,6 +6,10 @@ changes and its known limitations.
 
 ## Published
 
+- **0.1.0-beta.12**, published 2026-12-20 from `33e1bfd`: main editor window
+  overhaul (highlights behind text, joined active tab, hairlines, dynamic
+  gutter, bracket match), dialog, hex view, accessibility and terminal Compare
+  fixes, faster start and drawing, and safer updates and packages.
 - **0.1.0-beta.11**, published 2026-12-20 from `f6169a3`: single-instance
   foreground activation, SDF icons and multi-size app icon, smooth HiDPI logo,
   core UX/input/menu and dialog polish, horizontal-scroll and cache perf fixes,
@@ -38,14 +42,13 @@ changes and its known limitations.
   files match the published checksums.
 - **0.1.0-beta.1** was never published; its tag stays as history.
 
-## Next candidate: 0.1.0-beta.12
+## Next candidate: 0.1.0-beta.13
 
-Main editor window visual overhaul (joined dark tab, hairlines, AA contrast,
-highlights behind glyphs, cold-start line height and ligatures, dynamic gutter,
-DPI caret, active-line band, whitespace glyphs, bracket match, quiet empty
-scrollbars), non-Windows dialog safety, hex header fixes, AccessKit and TUI
-Compare fixes, faster font startup and rendering, and updater/installer/KW-57
-safety hardening.
+Editor window rework: tabs in the title bar with dragging, complete menus,
+status bar with live fields, compact Find with position, Find in Files below
+the text, folder list, indent guides, word highlight, change marks, mouse
+cursors, automatic closing brackets, sort lines and change case, and a fix for
+a crash at closing brackets.
 
 ## In beta.3
 
