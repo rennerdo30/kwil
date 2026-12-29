@@ -284,7 +284,12 @@ impl HighlightSession {
             // for their status and mappings, even though there are no spans.
             self.pending.push_back(0..0);
         }
-        if self.identity.as_ref().is_none_or(|old| old.document != next.document || old.prepared != next.prepared) {
+        // Rows on screen keep their colours through an edit or a scroll step;
+        // `scroll_prepared` and `painted_without_result` keep this map in step.
+        let window = |identity: &Identity| {
+            identity.prepared.map(|prepared| (prepared.key.geometry, prepared.key.source.incarnation))
+        };
+        if self.identity.as_ref().is_none_or(|old| old.document != next.document || window(old) != window(&next)) {
             self.painted.clear();
         }
         if next.prepared.is_none() {
@@ -362,6 +367,28 @@ impl HighlightSession {
         self.in_flight = false;
         self.results.clear();
         self.painted.clear();
+    }
+
+    /// The rows on screen moved, or were all replaced, with a new page.
+    pub fn scroll_prepared(&mut self, damage: &crate::wrap_host::WrapHostDamage) {
+        if damage.full {
+            self.painted.clear();
+        } else if damage.scroll != 0 {
+            let moved = |row: u64| row.checked_add_signed(damage.scroll.checked_neg()?);
+            self.painted = std::mem::take(&mut self.painted)
+                .into_iter()
+                .filter_map(|(row, styles)| Some((moved(row)?, styles)))
+                .collect();
+        }
+    }
+    /// These rows were painted. Without the complete result of this page they
+    /// have no colours yet and are painted again when it arrives.
+    pub fn painted_without_result(&mut self, rows: &[usize]) {
+        if self.in_flight || self.rejected.is_some() || !self.pending.is_empty() {
+            for row in rows {
+                self.painted.remove(&(*row as u64));
+            }
+        }
     }
 
     /// Admission refusal is explicit; it never becomes a partial syntax page.

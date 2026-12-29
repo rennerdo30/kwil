@@ -1,7 +1,7 @@
 //! Logical input translation. IME commits bypass shortcut interpretation.
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     Command(&'static str),
     Text(String),

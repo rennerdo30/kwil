@@ -10,7 +10,7 @@ use super::{Cursor, Damage, Editor};
 use crate::{
     visual_rows::{
         AccountedVec, AllocationBudget, AllocationCharge, BodyOwner, CaretAffinity, CursorSet, LayoutPage, MAX_CURSORS,
-        MAX_ROWS, NavigationFence, ResolvedNavigation, VisualCursor, WrapError, WrapResult,
+        MAX_ROWS, NavigationFence, PageView, ResolvedNavigation, SourcePoint, VisualCursor, WrapError, WrapResult,
     },
     wrap_session::{RetiredOwner, RetirementPermit},
 };
@@ -20,12 +20,25 @@ pub struct VisualEditorState {
     pub fence: NavigationFence,
     pub cursors: CursorSet,
     /// Prepared rows only. Replaced pages retire through a reserved worker slot.
+    /// After an edit this is the page still on screen, with the key of the text
+    /// before it, until its successor arrives. Only a page whose key is the
+    /// fence's may answer a question about the text.
     pub page: Option<LayoutPage>,
+    /// The cursors drawn on that page, if they are not `cursors` any more.
+    pub(crate) drawn: Option<CursorSet>,
     _header: AllocationCharge,
 }
 impl VisualEditorState {
     pub fn capture(editor: &Editor, fence: NavigationFence, budget: &AllocationBudget) -> WrapResult<Self> {
         let header = budget.reserve(size_of::<Self>())?;
+        let cursors = Self::capture_cursors(editor, budget)?;
+        let state = Self { fence, cursors, page: None, drawn: None, _header: header };
+        if !editor.visual_identity_matches(&state, fence) {
+            return Err(WrapError::Stale);
+        }
+        Ok(state)
+    }
+    pub(crate) fn capture_cursors(editor: &Editor, budget: &AllocationBudget) -> WrapResult<CursorSet> {
         let mut cursors = AccountedVec::new(budget, MAX_CURSORS, MAX_CURSORS * size_of::<VisualCursor>())?;
         cursors.reserve_len(editor.cursors.len())?;
         for cursor in &editor.cursors {
@@ -39,12 +52,22 @@ impl VisualEditorState {
                 desired_cell: None,
             });
         }
-        let cursors = CursorSet { cursors, primary: editor.primary };
-        let state = Self { fence, cursors, page: None, _header: header };
-        if !editor.visual_identity_matches(&state, fence) {
-            return Err(WrapError::Stale);
-        }
-        Ok(state)
+        Ok(CursorSet { cursors, primary: editor.primary })
+    }
+    /// What the frontend painted last.
+    pub(crate) fn on_screen(&self) -> Option<PageView<'_>> {
+        Some(self.drawn.as_ref().unwrap_or(&self.cursors).on(self.page.as_ref()?))
+    }
+    /// The cursors change while the page stays. Returns the ones it still shows.
+    pub(crate) fn replace_cursors(&mut self, cursors: CursorSet) -> CursorSet {
+        std::mem::replace(&mut self.cursors, cursors)
+    }
+    /// The main cursor is on the page the user looks at.
+    pub(crate) fn main_cursor_on_screen(&self) -> bool {
+        self.on_screen().is_some_and(|view| {
+            let cursor = view.cursors[view.primary];
+            view.page.row_of(SourcePoint { byte: cursor.head, affinity: cursor.head_affinity }).is_some()
+        })
     }
 }
 
@@ -174,6 +197,20 @@ impl Editor {
                 .zip(&self.cursors)
                 .all(|(display, actual)| display.anchor == actual.anchor && display.head == actual.head)
     }
+    /// Cursors the page on screen has already resolved, in document order. Like
+    /// `set_cursors`, but without looking anything up in the text.
+    pub(crate) fn place_visual_cursors(&mut self, targets: &CursorSet) {
+        self.end_burst();
+        self.cursors.clear();
+        self.cursors.extend(targets.cursors().iter().map(|cursor| Cursor {
+            anchor: cursor.anchor,
+            head: cursor.head,
+            desired_column: None,
+        }));
+        self.primary = targets.primary;
+        self.box_column = None;
+        self.note_external_cursor_change();
+    }
     fn visual_end_burst_preflight(&self) -> WrapResult<()> {
         if self.compound.is_some()
             || self.saving
@@ -242,8 +279,7 @@ impl Editor {
                 return Err(WrapError::Invalid("primary target has no exact reveal mapping"));
             }
             fail_at(fault, PrepareFault::Damage)?;
-            let damage =
-                prepare_damage(state.page.as_ref(), &navigation.reveal, &self.cursors, &editor_cursors, budget)?;
+            let damage = prepare_damage(state.on_screen(), display_cursors.on(&navigation.reveal), budget)?;
             fail_at(fault, PrepareFault::Retirement)?;
             if !permit.is_current() {
                 return Err(WrapError::Busy);
@@ -337,6 +373,7 @@ impl Editor {
             self.top = navigation.reveal.rows().first().map_or(self.top, |row| row.logical_line);
             self.rows = usize::from(current.key.geometry.rows);
             state.cursors = display;
+            state.drawn = None;
             state.fence = prepared.next_fence;
             let old_page = state.page.replace(navigation.reveal);
             let mut retired = prepared.retirement.take().expect("prepared retirement owner");
@@ -380,38 +417,21 @@ fn normalize_targets(
     Ok((actual, display, primary))
 }
 
-fn mark_cursor_damage(page: &LayoutPage, cursors: &[Cursor], rows: &mut [bool], scroll: i64) {
-    for cursor in cursors {
-        let range = cursor.selection();
-        let first = page.rows().partition_point(|row| row.source_coverage.end < range.start);
-        let last = page.rows().partition_point(|row| row.source_coverage.start <= range.end);
-        let length = rows.len() as i64;
-        let first = (first as i64 - scroll).clamp(0, length) as usize;
-        let last = (last as i64 - scroll).clamp(0, length) as usize;
-        rows[first..last].fill(true);
-    }
-}
 fn prepare_damage(
-    old: Option<&LayoutPage>,
-    new: &LayoutPage,
-    old_cursors: &[Cursor],
-    new_cursors: &[Cursor],
+    old: Option<PageView<'_>>,
+    new: PageView<'_>,
     budget: &AllocationBudget,
 ) -> WrapResult<ChargedDamage> {
-    let length = usize::from(new.key.geometry.rows);
-    let mut changed = [false; MAX_ROWS];
-    let delta = new.delta_from(old);
-    let mut damage = Damage { full: delta.full, scroll: delta.scroll, status: true, ..Damage::default() };
-    for row in delta.changed_rows() {
-        changed[row] = true;
-    }
-    if let Some(old) = old {
-        mark_cursor_damage(old, old_cursors, &mut changed[..length], damage.scroll);
-    }
-    mark_cursor_damage(new, new_cursors, &mut changed[..length], 0);
+    let length = usize::from(new.page.key.geometry.rows);
+    let copy = old.and_then(|old| Some((old, new.scroll_from(&old)?)));
+    let scroll = copy.map_or(0, |(_, scroll)| scroll);
+    let mut damage = Damage { full: copy.is_none(), scroll, status: true, ..Damage::default() };
     let mut rows = AccountedVec::new(budget, MAX_ROWS, MAX_ROWS * size_of::<usize>())?;
     rows.reserve_len(length)?;
-    rows.data.extend(changed[..length].iter().enumerate().filter_map(|(row, changed)| changed.then_some(row)));
+    match copy {
+        Some((old, scroll)) => rows.data.extend(new.rows_to_paint(&old, scroll)),
+        None => rows.data.extend(0..length),
+    }
     let (rows, charge) = rows.into_parts();
     damage.rows = rows;
     Ok(ChargedDamage { damage, _charge: charge })

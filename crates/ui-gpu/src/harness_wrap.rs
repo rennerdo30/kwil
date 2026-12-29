@@ -6,7 +6,7 @@ use crate::HostKey;
 use std::{collections::BTreeMap, io::Write as _, time::Instant};
 use winit::{
     event::{DeviceId, ElementState, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent},
-    keyboard::NamedKey,
+    keyboard::{Key, NamedKey},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -33,10 +33,10 @@ pub(crate) enum Wrap {
     Summary,
 }
 
-const ROUNDS: usize = 8;
+const ROUNDS: usize = 6;
 const DRAG_ROW: usize = 2;
 const DRAG_ROWS: usize = 18;
-const QUIET_MS: u64 = 450;
+const QUIET_MS: u64 = 270;
 
 #[derive(Default)]
 pub(super) struct Probe {

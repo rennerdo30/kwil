@@ -25,6 +25,10 @@ use std::{
 pub const RELATIVE_CAPACITY: usize = 128;
 const RETIREMENT_SLOTS: usize = 2;
 const WORKER_STACK_BYTES: usize = 2 * 1024 * 1024;
+/// A page is one read of the file: whether the file is still the same is
+/// checked once, not for every line of the page, which costs milliseconds
+/// each where a scanner looks at every open. Longer work checks again.
+const SOURCE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 #[cfg(test)]
 pub(crate) use tests::settle_final;
@@ -138,6 +142,11 @@ impl RelativeQueue {
             MutationGate::Allowed
         }
     }
+    /// Cursor motions that are still waiting. Text must not change before them;
+    /// a scroll step touches nothing but the view.
+    pub fn moves(&self) -> usize {
+        self.records.iter().flatten().filter(|record| matches!(record.input.kind, RelativeKind::Move { .. })).count()
+    }
     pub fn mark_failed(&mut self, id: u64) -> Result<(), QueueError> {
         if self.head().is_none_or(|head| head.id != id) {
             return Err(QueueError::WrongHead);
@@ -147,6 +156,14 @@ impl RelativeQueue {
     }
     pub fn retry(&mut self) {
         self.failed = false;
+    }
+    /// The head was carried out without the worker.
+    pub(crate) fn answered(&mut self, id: u64) {
+        if !self.active && !self.failed && self.head().is_some_and(|head| head.id == id) {
+            self.records[self.start] = None;
+            self.start = (self.start + 1) % RELATIVE_CAPACITY;
+            self.length -= 1;
+        }
     }
     pub(crate) fn published(&mut self, id: u64) -> Result<(), QueueError> {
         if !self.active || self.failed || self.head().is_none_or(|head| head.id != id) {
@@ -171,9 +188,18 @@ impl RelativeQueue {
 
 pub enum LayoutIntent {
     Fill,
-    Reveal(SourcePoint),
+    /// The page from `top` on, moved by as little as needed to show `reveal`.
+    Show {
+        top: PageTop,
+        reveal: Option<SourcePoint>,
+    },
     ScrollRows(i64),
-    MoveCursors { cursors: CursorSet, motion: VisualMotion, count: u32, extend: bool },
+    MoveCursors {
+        cursors: CursorSet,
+        motion: VisualMotion,
+        count: u32,
+        extend: bool,
+    },
 }
 impl LayoutIntent {
     fn relative(&self) -> bool {
@@ -336,11 +362,22 @@ impl LayoutControl for WorkerControl<'_> {
 }
 impl TaskDriver for WorkerControl<'_> {
     fn drive(&mut self, task: &mut dyn TaskStepper) -> TaskEnd {
-        let cancel = AtomicBool::new(false);
         loop {
+            if let Some(end) = kwil_core_text::with_checked_read_batch(|| self.drive_batch(task)) {
+                return end;
+            }
+        }
+    }
+}
+impl WorkerControl<'_> {
+    /// `None` once the file has to be checked again.
+    fn drive_batch(&self, task: &mut dyn TaskStepper) -> Option<TaskEnd> {
+        let cancel = AtomicBool::new(false);
+        let checked = Instant::now();
+        while checked.elapsed() < SOURCE_CHECK_INTERVAL {
             cancel.store(self.cancelled(), Ordering::Release);
             if cancel.load(Ordering::Acquire) {
-                return TaskEnd::Cancelled;
+                return Some(TaskEnd::Cancelled);
             }
             // A finite active-computation quantum, using the existing source
             // window bound for bytes and operations. No idle readiness retry.
@@ -350,16 +387,17 @@ impl TaskDriver for WorkerControl<'_> {
             let quantum = *self.shared.work_quantum.lock().unwrap();
             let step = task.step(quantum, &cancel);
             if self.cancelled() {
-                return TaskEnd::Cancelled;
+                return Some(TaskEnd::Cancelled);
             }
             self.progress(task.read_bytes(), self.target);
             match step {
                 TaskStep::Pending => {}
-                TaskStep::Ready => return TaskEnd::Ready,
-                TaskStep::Cancelled => return TaskEnd::Cancelled,
-                TaskStep::Failed(error) => return TaskEnd::Failed(error),
+                TaskStep::Ready => return Some(TaskEnd::Ready),
+                TaskStep::Cancelled => return Some(TaskEnd::Cancelled),
+                TaskStep::Failed(error) => return Some(TaskEnd::Failed(error)),
             }
         }
+        None
     }
 }
 
@@ -541,7 +579,7 @@ impl WrapSession {
         }
         Some(self.shared.native_exit.registration_error().map_or(WrapError::WorkerPanicked, WrapError::NativeExit))
     }
-    /// Only Fill/absolute Reveal replace the latest desired request. A relative
+    /// Only Fill/Show replace the latest desired request. A relative
     /// request must match the already-begun FIFO head, and never supersedes it.
     pub fn submit(&self, request: WrapRequest) -> ControlFlow<LayoutSubmitError, ()> {
         let fail = |request, error| ControlFlow::Break(LayoutSubmitError { request, error });
@@ -792,6 +830,24 @@ impl WrapSession {
             ControlFlow::Break(_) => unreachable!(),
         }
     }
+    /// Drops the waiting motions and scroll steps. A page that was asked for is
+    /// still wanted and arrives.
+    pub fn cancel_relative(&mut self, reason: CancelReason) -> CancelledInputs {
+        let relative =
+            self.shared.relative_generation.try_update(Ordering::AcqRel, Ordering::Acquire, |g| g.checked_add(1));
+        {
+            let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.relative_accepted = None;
+            state.relative_admission_waiting = false;
+            if relative.is_err() {
+                state.admission_closed = true;
+                state.terminal_failure = true;
+                self.shared.stop.store(true, Ordering::Release);
+            }
+        }
+        self.shared.changed.notify_one();
+        self.relative.cancel(reason)
+    }
     pub fn cancel(&mut self, reason: CancelReason) -> CancelledInputs {
         let relative =
             self.shared.relative_generation.try_update(Ordering::AcqRel, Ordering::Acquire, |g| g.checked_add(1));
@@ -953,13 +1009,11 @@ fn worker_loop(shared: &Arc<Shared>, budget: AllocationBudget) -> WrapResult<()>
         let navigation = matches!(&intent, LayoutIntent::MoveCursors { .. });
         let request = match intent {
             LayoutIntent::Fill => TaskRequest::Fill { key: fence.key, anchor },
-            LayoutIntent::Reveal(point) => TaskRequest::Fill {
-                key: fence.key,
-                anchor: TopAnchor { source_byte: point.byte, affinity: point.affinity, intra_row_offset: 0 },
-            },
+            LayoutIntent::Show { top, reveal } => TaskRequest::Show { key: fence.key, top, reveal },
             LayoutIntent::ScrollRows(delta) => TaskRequest::Scroll { key: fence.key, anchor, delta },
             LayoutIntent::MoveCursors { cursors, motion, count, extend } => {
-                TaskRequest::Navigate { fence, expected: cursors, command: NavigationCommand { motion, count, extend } }
+                let command = NavigationCommand { motion, count, extend };
+                TaskRequest::Navigate { fence, expected: cursors, command, top: Some(anchor) }
             }
         };
         let WorkerExit { engine: recovered, source, request, output, end } =
@@ -1764,7 +1818,10 @@ mod tests {
             let fence = NavigationFence { key, cursor_set_generation: 1, intent_generation: 1 };
             let intent = match lane {
                 0 => LayoutIntent::Fill,
-                1 => LayoutIntent::Reveal(SourcePoint { byte: 4, affinity: CaretAffinity::Downstream }),
+                1 => LayoutIntent::Show {
+                    top: PageTop::Anchor(TopAnchor::default()),
+                    reveal: Some(SourcePoint { byte: 4, affinity: CaretAffinity::Downstream }),
+                },
                 2 => {
                     session.relative.enqueue(RelativeInput { key, kind: RelativeKind::Scroll(1) }).unwrap();
                     session.relative.begin(key).unwrap();

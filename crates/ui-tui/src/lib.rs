@@ -57,6 +57,34 @@ enum Msg {
 
 use document_ui::DocumentLane;
 
+/// Input that needs the next wrapped page, in its order, so that no key is lost
+/// or lands on the wrong place while that page is laid out.
+#[derive(Default)]
+struct Parked {
+    input: std::collections::VecDeque<Msg>,
+    released: bool,
+}
+const MAX_PARKED: usize = 256;
+impl Parked {
+    fn next(&mut self, wrap: Option<&wrap_ui::Runtime>) -> Option<Msg> {
+        let waits = |msg: &Msg| matches!(msg, Msg::Input(event) if wrap.is_some_and(|host| host.waits(event)));
+        self.released = self.input.front().is_some_and(|msg| !waits(msg));
+        if self.released { self.input.pop_front() } else { None }
+    }
+    fn takes(&mut self, msg: &Msg, wrap: Option<&wrap_ui::Runtime>) -> bool {
+        let (Msg::Input(event), false) = (msg, std::mem::take(&mut self.released)) else { return false };
+        // What comes later stays behind what waits already. Escape ends the wait.
+        let behind = !self.input.is_empty()
+            && match event {
+                Event::Key(key) => key.code != KeyCode::Esc,
+                Event::Paste(_) => true,
+                Event::Mouse(mouse) => matches!(mouse.kind, MouseEventKind::Down(_) | MouseEventKind::Drag(_)),
+                _ => false,
+            };
+        self.input.len() < MAX_PARKED && (behind || wrap.is_some_and(|host| host.waits(event)))
+    }
+}
+
 /// Leave accepted IPC requests in their existing 16-slot inbox while a modal
 /// owns input. One scalar schedules a replay through the ordinary event queue.
 #[derive(Default)]
@@ -282,8 +310,10 @@ fn run_workspace_with_terminal_init(
         let mut raw_body = view.hex_active();
         let mut exiting = false;
         binary_offer.sync(view, &mut keys);
+        let mut parked = Parked::default();
+        let mut hold_draw = false;
         'events: loop {
-            let Ok(mut msg) = rx.recv() else {
+            let Ok(mut msg) = parked.next(wrap.as_ref()).map_or_else(|| rx.recv(), Ok) else {
                 document.begin_shutdown(Duration::from_secs(35)).map_err(std::io::Error::other)?;
                 break;
             };
@@ -320,6 +350,10 @@ fn run_workspace_with_terminal_init(
                 }
                 changed |= wrap_changed
                     | match msg {
+                        msg if !blocked && parked.takes(&msg, wrap.as_ref()) => {
+                            parked.input.push_back(msg);
+                            false
+                        }
                         Msg::DocumentReady => {
                             let update =
                                 document.receive(view, search, &mut keys, true).map_err(std::io::Error::other)?;
@@ -575,6 +609,7 @@ fn run_workspace_with_terminal_init(
                                 if let Some(host) = wrap {
                                     host.cancel();
                                 }
+                                parked.input.clear();
                                 keys.cancel_pending();
                                 view.set_notice("Wrapped movement cancelled".into());
                             }
@@ -958,7 +993,7 @@ fn run_workspace_with_terminal_init(
                             _ if view.hex_active() => {
                                 hex_ui::host_mouse(view, m, size.width, size.height, settings.tabs.layout)
                             }
-                            _ if wrap.as_mut().is_some_and(|host| match host.mouse(m) {
+                            _ if wrap.as_mut().is_some_and(|host| match host.mouse(view, m) {
                                 wrap_ui::Input::Pass => host.owns_body(view),
                                 input => {
                                     if let Some(message) = input.notice() {
@@ -1051,7 +1086,7 @@ fn run_workspace_with_terminal_init(
                 if exiting || batch >= 64 {
                     break;
                 }
-                match rx.try_recv() {
+                match parked.next(wrap.as_ref()).map_or_else(|| rx.try_recv(), Ok) {
                     Ok(next) => msg = next,
                     Err(_) => break,
                 }
@@ -1059,7 +1094,7 @@ fn run_workspace_with_terminal_init(
             if exit_ready {
                 break 'events;
             }
-            if changed {
+            if changed || hold_draw {
                 if user_input {
                     view.checkpoint_session();
                 }
@@ -1094,6 +1129,11 @@ fn run_workspace_with_terminal_init(
                 );
                 if let Some(host) = wrap {
                     host.sync(view, body, blocked);
+                    hold_draw = host.holds_frame();
+                    if hold_draw {
+                        // Its page wakes this loop again.
+                        continue 'events;
+                    }
                 }
                 if !view.hex_active()
                     && let Some(host) = highlighting
@@ -1177,6 +1217,10 @@ fn run_workspace_with_terminal_init(
                 })?;
                 if let Some(host) = wrap {
                     host.painted();
+                }
+                if let Some(host) = highlighting.as_mut().filter(|_| prepared) {
+                    // Every frame paints all rows.
+                    host.painted_without_result(&(0..body.height as usize).collect::<Vec<_>>());
                 }
             }
         }

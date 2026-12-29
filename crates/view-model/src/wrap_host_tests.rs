@@ -313,7 +313,8 @@ fn wrap_host_reflow_cancels_page_motion_and_keeps_source_anchor_not_old_height()
 
 #[test]
 fn wrap_host_tab_path_input_revision_and_body_fences_hide_old_results() {
-    for change in 0..7 {
+    // Not 5: another cursor generation on the same text keeps its page.
+    for change in [0, 1, 2, 3, 4, 6] {
         let mut fixture = Fixture::new("abcdefgh", 4, 2, 0);
         let (gate, entered) = fixture.source.block_next();
         fixture.drive();
@@ -325,7 +326,6 @@ fn wrap_host_tab_path_input_revision_and_body_fences_hide_old_results() {
             2 => fixture.context.key.input_epoch += 1,
             3 => fixture.context.key.source.incarnation += 1,
             4 => fixture.context.key.source.revision += 1,
-            5 => fixture.context.cursor_generation += 1,
             _ => fixture.context.key.body = BodyOwner::MarkdownPreview,
         }
         let result = fixture.host.sync(Some(&fixture.editor), fixture.context);
@@ -392,7 +392,6 @@ fn wrap_host_mutation_busy_escape_and_failed_prepare_keep_actual_editor() {
     let history = fixture.editor.document().buffer.history_depth();
     fixture.host.navigate(VisualMotion::Down, 1, true).unwrap();
     assert_eq!(fixture.host.mutation_gate(), MutationGate::RefusedPending);
-    assert!(matches!(fixture.host.hit(0, 0, false), Err(WrapError::Busy)));
     let failed = fixture.update(PrepareFault::Damage);
     assert!(matches!(failed.failure, Some(WrapError::Admission(_))));
     assert_eq!(fixture.host.pending_inputs(), 1);
@@ -426,9 +425,11 @@ fn wrap_host_known_scalar_interior_hit_affinity_and_zero_margin_syntax() {
         fixture.host.check_syntax_request(range.clone(), 0).unwrap();
         assert!(matches!(fixture.host.check_syntax_request(range, 1), Err(WrapError::Admission(_))));
     }
-    fixture.host.hit(0, 4, false).unwrap();
-    assert_eq!(fixture.host.mutation_gate(), MutationGate::RefusedPending);
-    fixture.publish();
+    let anchor = fixture.host.page().unwrap().anchor;
+    fixture.host.hit(&mut fixture.editor, 0, 4, false).unwrap();
+    assert_eq!(fixture.host.mutation_gate(), MutationGate::Allowed);
+    assert!(!fixture.host.needs_source(), "the page on screen answers a click");
+    assert_eq!(fixture.host.page().unwrap().anchor, anchor);
     let cursor = fixture.host.visual_cursors().unwrap()[fixture.host.primary_index().unwrap()];
     assert_eq!(cursor.head_affinity, CaretAffinity::Upstream);
     assert_eq!(fixture.host.caret(cursor.head, cursor.head_affinity).unwrap().row, 0);
@@ -456,7 +457,7 @@ fn wrap_host_latest_desired_replaces_fill_but_relative_lane_is_independent() {
         assert!(update.failure.is_none());
         if let Some(publication) = update.publication {
             assert!(publication.relative_id.is_none());
-            assert_eq!(fixture.host.page().unwrap().anchor.source_byte, 12);
+            assert_eq!(fixture.host.page().unwrap().anchor.source_byte, 8, "byte 12 is on the last row");
             published = true;
             break;
         }
@@ -559,10 +560,12 @@ fn wrap_host_source_refusal_is_exact_and_all_source_reads_share_fixed_worker() {
 #[test]
 fn wrap_host_escape_inflight_fill_wakes_busy_new_head_and_publishes_by_events_only() {
     let mut fixture = Fixture::new("abcdefghijklmnop", 4, 2, 0);
+    fixture.publish();
+    fixture.host.request_fill(TopAnchor { source_byte: 8, ..TopAnchor::default() }).unwrap();
     let (gate, entered) = fixture.source.block_next();
     fixture.drive();
     entered.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert!(fixture.host.page().is_none(), "initial fill is still inside its source read");
+    while fixture.wakes.try_recv().is_ok() {}
     assert_eq!(fixture.host.cancel(CancelReason::Escape).records, 0);
     let id = fixture.host.navigate(VisualMotion::Down, 1, false).unwrap();
     let source: Arc<dyn WrapSource> = fixture.source.clone();
@@ -623,7 +626,7 @@ fn wrap_host_stale_ready_retires_before_two_permits_and_wakes_latest_fill() {
     assert!(stale.publication.is_none());
     assert!(fixture.host.page().is_none(), "old desired page must never publish");
     fixture.publish();
-    assert_eq!(fixture.host.page().unwrap().anchor.source_byte, 12);
+    assert_eq!(fixture.host.page().unwrap().anchor.source_byte, 8, "byte 12 is on the last row");
     fixture.finish();
 }
 

@@ -69,6 +69,9 @@ impl App {
             && self.pointer.0 - body.x < body.width.saturating_sub(self.ui.bar)
             && self.pointer.1 - body.y < self.bars().0.length
         {
+            if self.wrap_waits_with_press() {
+                return;
+            }
             self.box_drag = None;
             self.text_drag = mouse_ui::TextDrag::at(self.pointer);
             // Ctrl+Alt is AltGr on many keyboards, so it stays an ordinary click.
@@ -84,12 +87,12 @@ impl App {
                 match clicks {
                     2 => {
                         self.selecting = false;
-                        self.place_click();
+                        self.place_caret(false);
                         self.edit(input::Action::Command("edit.selectWord"));
                     }
                     3 => {
                         self.selecting = false;
-                        self.place_click();
+                        self.place_caret(false);
                         self.edit(input::Action::Command("edit.selectLine"));
                     }
                     _ => {
@@ -111,15 +114,16 @@ impl App {
             self.box_extend();
         } else {
             self.text_extend();
-            // A wrapped selection arrives later; until then this is the old one.
-            let selected =
-                !self.wrap_owns_text() && self.view.editor().is_some_and(|editor| !editor.primary_cursor().is_caret());
+            let selected = self.view.editor().is_some_and(|editor| !editor.primary_cursor().is_caret());
             self.click_count.drag(self.pointer, self.click_slop(), selected);
         }
     }
 
     /// The button is up. Nothing of the drag may happen after this.
     pub(super) fn text_release(&mut self) {
+        if self.wrap_waits_with_release() {
+            return;
+        }
         self.selecting = false;
         self.edge_scroll_at = None;
         // The last place of a quick rectangle still counts. A scroll step does not.
@@ -168,20 +172,9 @@ impl App {
         self.box_publish(result);
     }
 
-    /// Put the caret under the pointer at once. The wrapped view otherwise
-    /// leaves that to its worker, and the word or line selection that comes
-    /// next would be refused until it answers.
-    pub(super) fn place_click(&mut self) {
-        self.wrap_sync_live();
-        if !self.wrap_owns_text() {
-            return self.place_caret(false);
-        }
-        if let Some(Ok(point)) = self.box_point(self.pointer)
-            && let Some(editor) = self.view.editor_mut()
-        {
-            let result = editor.set_cursors(vec![kwil_view_model::Cursor::caret(point.byte)], 0);
-            self.box_publish(result);
-        }
+    /// Where the button went down.
+    pub(super) fn text_drag_start(&self) -> (usize, usize) {
+        self.text_drag.from
     }
 
     pub(super) fn several_cursors(&self) -> bool {

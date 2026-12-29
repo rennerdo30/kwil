@@ -2134,10 +2134,11 @@ impl App {
                     if outcome.damage.status && !self.search_panel.is_open() {
                         self.view.set_notice(self.search_panel.status().to_owned());
                     }
-                    if self.wrap_owns_text() {
-                        d.rows.extend(0..self.text_rows());
-                    } else {
+                    if !self.wrap_owns_text() {
                         d.rows.extend(outcome.damage.hit_rows);
+                    } else if outcome.damage.changed() {
+                        // The rows of the hits are counted in whole lines.
+                        d.rows.extend(0..self.text_rows());
                     }
                 }
                 Err(error) => {
@@ -2654,9 +2655,17 @@ impl App {
         if self.markdown_mode() == markdown_ui::Mode::Preview && id.starts_with("edit.") && id != "edit.copy" {
             return;
         }
-        if self.wrap_command(id, 1, self.mods.shift_key()) {
+        let action = match text {
+            Some(text) => input::Action::Text(text),
+            None => input::Action::Command(id),
+        };
+        if self.wrap_waits_with(&action) || self.wrap_command(id, 1, self.mods.shift_key()) {
             return;
         }
+        let text = match action {
+            input::Action::Text(text) => Some(text),
+            input::Action::Command(_) => None,
+        };
         let args =
             CommandArgs { text, at: self.started.elapsed(), extend: self.mods.shift_key(), ..Default::default() };
         let result = if matches!(id, "edit.copy" | "edit.cut" | "edit.paste") {
@@ -2701,14 +2710,7 @@ impl App {
         }
         self.wrap_sync_live();
         if self.wrap_owns_text() {
-            if let Some(byte) = self.view.editor().map(|editor| editor.primary_cursor().head)
-                && self.wrap_caret(byte, kwil_view_model::visual_rows::CaretAffinity::Downstream).is_none()
-            {
-                let _ = self.wrap_reveal(kwil_view_model::visual_rows::SourcePoint {
-                    byte,
-                    affinity: kwil_view_model::visual_rows::CaretAffinity::Downstream,
-                });
-            }
+            self.wrap_reveal_cursor();
             return;
         }
         let Some(editor) = self.view.editor() else {
@@ -2910,6 +2912,13 @@ impl App {
         }
         self.wrap_sync_live();
         self.wrap_lend_source();
+        if self.wrap_holds_frame() {
+            // The frame that brings the page is drawn when it arrives.
+            if self.wrap_frame_painted() {
+                self.wrap_ready();
+            }
+            return true;
+        }
         if self.pending == Damage::default()
             && self.document.live.update.is_none()
             && !self.language_picker.dirty
@@ -3045,7 +3054,9 @@ impl App {
             || (self.menu_dirty && (self.menu_area.is_some() || self.context_area.is_some()))
             || (self.language_picker.dirty && !self.language_picker.is_open() && self.language_picker.area.is_some())
             || self.logs.blocks_copy();
-        let bars = will_draw_bars.then(|| self.bars());
+        // A slow page: the rows and the scrollbar of the one before stay.
+        let keeps_rows = self.wrap_keeps_rows();
+        let bars = (will_draw_bars && !keeps_rows).then(|| self.bars());
         let rows = geometry.text.height / ch;
         let palette_open = binary_pending
             || self.welcome.visible()
@@ -3076,6 +3087,15 @@ impl App {
                 || self.pending.scroll != 0
                 || !self.pending.rows.is_empty()
                 || self.document.live.update.is_some());
+        let kept_rows: Vec<usize> = if self.pending.full || self.document.live.update.is_some() {
+            (0..rows).collect()
+        } else {
+            self.pending.rows.clone()
+        };
+        if !keeps_rows {
+            let key = wrap_identity.filter(|_| wrap_active && text_body).map(|(key, _)| key);
+            self.wrap_rows_painted(key, &kept_rows);
+        }
         let mut spans: Vec<_> = Vec::new();
         if will_draw_editor && let Some(host) = self.highlighting.as_ref() {
             if wrap_active {
@@ -3099,7 +3119,12 @@ impl App {
         let cw_carets = caret_width(&self.ui);
         let show_ws = self.settings.editor.show_whitespace;
         let active_cursor_row = (!hex_active && !projection_owns_body && !self.view.compare.open)
-            .then(|| self.view.editor().and_then(|e| e.byte_position(e.primary_cursor().head).ok().map(|p| p.0)))
+            .then(|| {
+                if wrap_active {
+                    return self.wrap_active_line();
+                }
+                self.view.editor().and_then(|e| e.byte_position(e.primary_cursor().head).ok().map(|p| p.0))
+            })
             .flatten();
         let bracket_pair = (!hex_active && !wrap_active && !projection_owns_body && !self.view.compare.open)
             .then(|| {
@@ -3126,6 +3151,10 @@ impl App {
         let pixels = &mut gfx.pixels;
         let body_pixels = &mut self.body_pixels;
         let mut p = std::mem::take(&mut self.pending);
+        if keeps_rows {
+            self.pending.rows = kept_rows;
+        }
+        let text_rows = text_body && !keeps_rows;
         // Only fixed paint metadata moves here. Keep its original charge alive
         // throughout rasterization/presentation; never clone its row vector.
         let document_update = self.document.live.update.take();
@@ -3187,8 +3216,10 @@ impl App {
         if p.full {
             font.invalidate_rows();
             pixels.fill(bg());
-            body_pixels.fill(bg());
-            for row in (0..rows).filter(|_| text_body) {
+            if !keeps_rows {
+                body_pixels.fill(bg());
+            }
+            for row in (0..rows).filter(|_| text_rows) {
                 if wrap_active {
                     wrapped_paint.row(
                         body_pixels,
@@ -3210,7 +3241,7 @@ impl App {
                     draw_row_polished(body_pixels, bw, font, &self.view, row, self.horizontal, &spans, &row_paint(row));
                 }
             }
-            if text_body {
+            if text_rows {
                 // Less than one row is left above the horizontal scrollbar.
                 let (y, end) = (rows * ch, bh.saturating_sub(self.ui.bar));
                 let area = Rect { x: 0, y, w: (gutter_cols * font.cw).min(bw), h: end.saturating_sub(y) };
@@ -3243,7 +3274,7 @@ impl App {
             }
             p.rows.sort_unstable();
             p.rows.dedup();
-            for row in p.rows.iter().copied().chain(document_rows()).filter(|&r| r < rows && text_body) {
+            for row in p.rows.iter().copied().chain(document_rows()).filter(|&r| r < rows && text_rows) {
                 if wrap_active {
                     wrapped_paint.row(
                         body_pixels,

@@ -15,7 +15,9 @@ use kwil_view_model::{
     workspace_wrap::{
         WorkspaceWrap, WorkspaceWrapResultCell, WorkspaceWrapSettlementState, WorkspaceWrapSettlementTicket,
     },
-    wrap_host::{WrapHost, WrapHostAvailability, WrapHostContext, WrapHostDrainFailure, WrapHostSync},
+    wrap_host::{
+        WrapHost, WrapHostAvailability, WrapHostContext, WrapHostDrainFailure, WrapHostInputError, WrapHostSync,
+    },
     wrap_session::{CancelReason, MutationGate},
 };
 #[cfg(test)]
@@ -23,6 +25,7 @@ use kwil_view_model::{
     visual_rows::WrapSource,
     wrap_host::{WrapHostSettlementTicket, WrapHostSourceOwner, WrapHostSourceRefusal},
 };
+use std::collections::VecDeque;
 use std::ops::{ControlFlow as Flow, Range};
 #[cfg(test)]
 use std::sync::Arc;
@@ -42,8 +45,29 @@ pub(super) struct Host {
     cursor_damage: Option<ChargedDamage>,
     exception: Exception,
     deferred_wake: bool,
+    /// Input that needs the next page, in its order.
+    waiting: VecDeque<Waiting>,
+    /// The tab the waiting input is for.
+    waiting_for: (u64, u64),
+    /// The page takes long or failed, so the frame no longer waits for it.
+    slow: bool,
+    /// The document, window size and font whose rows are in the body pixels.
+    painted: Option<LayoutKey>,
     #[cfg(test)]
     manual_injection: bool,
+}
+/// The text is laid out again after every edit. What comes before that page is
+/// ready is carried out on it, never lost and never on the wrong place.
+enum Waiting {
+    Press((usize, usize), winit::keyboard::ModifiersState),
+    Release((usize, usize)),
+    Edit(input::Action),
+}
+const MAX_WAITING: usize = 256;
+/// Everything but the state of the text: the same rows, unless it was edited.
+fn window_key(key: LayoutKey) -> LayoutKey {
+    let source = kwil_view_model::visual_rows::SourceIdentity { revision: 0, ..key.source };
+    LayoutKey { source, input_epoch: 0, layout_generation: 0, body_generation: 0, ..key }
 }
 impl Default for Host {
     fn default() -> Self {
@@ -93,6 +117,10 @@ impl Host {
             cursor_damage: None,
             exception: Exception::default(),
             deferred_wake: false,
+            waiting: VecDeque::new(),
+            waiting_for: (0, 0),
+            slow: false,
+            painted: None,
             #[cfg(test)]
             manual_injection: false,
         }
@@ -187,17 +215,25 @@ impl App {
             return None;
         }
         self.wrap_sync_live();
+        let language = self.wrap_language();
         let live = self.wrap_live();
         let page = self.wrap.shared.as_ref().filter(|_| live).and_then(WrapHost::page);
         let rows = match (&mut self.highlighting, page, self.wrap.context) {
             (Some(host), Some(page), Some(context)) => host.worker_ready_prepared(&self.view, page, context),
+            // The next page asks for its own colours.
+            (Some(_), None, Some(_)) => Vec::new(),
             (Some(host), _, _) => {
                 host.suspend_prepared();
                 Vec::new()
             }
             _ => Vec::new(),
         };
-        Some(Damage { rows, status: true, ..Default::default() })
+        // The status bar names the language, which is known with the first result.
+        let status = language != self.wrap_language();
+        Some(Damage { rows, status, ..Default::default() })
+    }
+    fn wrap_language(&self) -> Option<&'static str> {
+        self.highlighting.as_ref().map(|host| host.language_status(&self.view).label())
     }
     pub(super) fn wrap_command(&mut self, id: &str, count: u32, extend: bool) -> bool {
         if id == "view.retryWrap" {
@@ -259,7 +295,8 @@ impl App {
             if prepared {
                 if let (Some(page), Some(context)) = (page, context) {
                     highlighting.update_prepared(&self.view, page, context);
-                } else {
+                } else if !self.wrap.shared.as_ref().is_some_and(WrapHost::keeps_rows) {
+                    // Otherwise the rows on screen keep their colours.
                     highlighting.suspend_prepared();
                 }
             } else if ordinary {
@@ -533,7 +570,11 @@ impl App {
                 return Err(error);
             }
         };
-        let changed = self.wrap.context != Some(context);
+        let window = window_key(context.key);
+        let changed = self.wrap.context.is_none_or(|old| {
+            (old.enabled, old.path_generation, window_key(old.key))
+                != (context.enabled, context.path_generation, window)
+        });
         // Hide the previous page even if retirement makes sync temporarily Busy.
         self.wrap.context = Some(context);
         self.wrap.workspace_epoch = self.view.input_epoch();
@@ -558,13 +599,26 @@ impl App {
         if changed {
             self.wheel.clear();
             self.horizontal = 0;
+        }
+        let host = self.wrap.shared.as_mut().expect("created host");
+        let had_page = host.page().is_some() || host.keeps_rows();
+        let result = host.sync(self.view.editor(), context);
+        let hidden = host.page().is_none() && !host.keeps_rows();
+        let cursors = host.take_changed();
+        if changed || hidden && had_page {
             self.wrap_queue_damage(Damage {
                 rows: (0..usize::from(context.key.geometry.rows)).collect(),
                 status: true,
                 ..Default::default()
             });
+        } else if let Some(damage) = cursors {
+            self.wrap_queue_damage(Damage {
+                rows: damage.changed_rows().collect(),
+                status: true,
+                ..Default::default()
+            });
         }
-        let sync = self.wrap.shared.as_mut().expect("created host").sync(self.view.editor(), context)?;
+        let sync = result?;
         if sync.cancelled.is_some_and(|cancelled| cancelled.records != 0) {
             self.wrap_notice("The text changed; press the key again".into());
         }
@@ -690,7 +744,11 @@ impl App {
                 return;
             }
         };
+        self.wrap.slow = update.progress.is_some() || update.failure.is_some();
         if let Some(publication) = update.publication {
+            if let Some(host) = &mut self.highlighting {
+                host.scroll_prepared(&publication.damage);
+            }
             let mut damage = Damage {
                 full: false,
                 scroll: if publication.damage.full { 0 } else { publication.damage.scroll },
@@ -699,13 +757,7 @@ impl App {
             };
             if let Some(cursor_damage) = publication.cursor_damage {
                 let cursor = cursor_damage.damage();
-                if cursor.full {
-                    damage
-                        .rows
-                        .extend(0..self.wrap.context.map_or(0, |context| usize::from(context.key.geometry.rows)));
-                }
                 damage.status |= cursor.status;
-                damage.rows.extend_from_slice(&cursor.rows);
                 self.wrap.cursor_damage = Some(cursor_damage);
             }
             self.wrap_queue_damage(damage);
@@ -719,10 +771,122 @@ impl App {
         } else if self.view.notice() == WRAPPING {
             self.wrap_notice(String::new());
         }
+        if live
+            && let (Some(host), Some(editor)) = (&mut self.wrap.shared, self.view.editor_mut())
+            && host.answer_steps(editor)
+        {
+            self.wrap_sync_live();
+        }
         self.wrap_lend_source();
         self.document_after_wrap_wake();
         self.box_follow();
         self.text_follow();
+        self.wrap_run_waiting();
+        // A frame that waited for this page is due, whatever became of it.
+        if self.pending != Damage::default() && !self.wrap_holds_frame() {
+            self.request_frame();
+        }
+    }
+
+    /// The text on screen is from before an edit and its new page is a moment
+    /// away. The frame waits for it, so a letter is one present, not a blank or
+    /// half painted one first.
+    pub(super) fn wrap_holds_frame(&self) -> bool {
+        !self.wrap.slow && self.wrap_keeps_rows()
+    }
+    /// The rows stay as they are in the body pixels until the next page.
+    pub(super) fn wrap_keeps_rows(&self) -> bool {
+        self.wrap_owns_text()
+            && self.wrap_live()
+            && self.wrap.shared.as_ref().is_some_and(WrapHost::keeps_rows)
+            && self.wrap.painted.is_some()
+            && self.wrap.painted == self.wrap.context.map(|context| window_key(context.key))
+    }
+    /// After the rows of a frame were painted; `None` if another body was.
+    pub(super) fn wrap_rows_painted(&mut self, key: Option<LayoutKey>, painted: &[usize]) {
+        self.wrap.painted = key.map(window_key);
+        if key.is_some()
+            && let Some(host) = &mut self.highlighting
+        {
+            host.painted_without_result(painted);
+        }
+    }
+
+    /// The page that the next click or letter needs is still being laid out.
+    fn wrap_input_waits(&self) -> bool {
+        let Some(host) = self.wrap.shared.as_ref().filter(|_| self.wrap_owns_text() && self.wrap_live()) else {
+            return false;
+        };
+        host.mutation_gate() == MutationGate::RefusedPending || !self.wrap.waiting.is_empty()
+    }
+    /// False: not taken, the caller goes on.
+    fn wrap_wait(&mut self, input: Waiting) -> bool {
+        let tab = (self.view.active_id().0, self.view.input_epoch());
+        if self.wrap.waiting_for != tab {
+            self.wrap.waiting.clear();
+            self.wrap.waiting_for = tab;
+        }
+        if self.wrap.waiting.len() == MAX_WAITING {
+            self.wrap_notice("Still wrapping the text; try again in a moment".into());
+        } else {
+            self.wrap.waiting.push_back(input);
+        }
+        true
+    }
+    /// A letter or an editing command that has to wait for a cursor motion.
+    pub(super) fn wrap_waits_with(&mut self, action: &input::Action) -> bool {
+        let edits = match action {
+            input::Action::Text(_) => true,
+            input::Action::Command(id) => {
+                *id != "edit.copy"
+                    && ["edit.", "motion.", "selection.", "search.replace"].iter().any(|prefix| id.starts_with(prefix))
+            }
+        };
+        self.wrap_sync_live();
+        edits && self.wrap_input_waits() && self.wrap_wait(Waiting::Edit(action.clone()))
+    }
+    /// A press in the text before its page is there. The row under the pointer
+    /// is only known then.
+    pub(super) fn wrap_waits_with_press(&mut self) -> bool {
+        self.wrap_sync_live();
+        let waits = self.wrap_owns_text()
+            && self.wrap_live()
+            && (self.wrap_page().is_none() && !self.wrap.slow || !self.wrap.waiting.is_empty());
+        waits && self.wrap_wait(Waiting::Press(self.pointer, self.mods))
+    }
+    pub(super) fn wrap_waits_with_release(&mut self) -> bool {
+        let pressed = self.wrap.waiting.iter().any(|input| matches!(input, Waiting::Press(..)));
+        pressed && self.wrap_wait(Waiting::Release(self.pointer))
+    }
+    fn wrap_run_waiting(&mut self) {
+        if self.wrap.waiting_for != (self.view.active_id().0, self.view.input_epoch()) {
+            self.wrap.waiting.clear();
+        }
+        while !self.wrap.waiting.is_empty() && self.wrap_page().is_some() && self.wrap_mutation_ready() {
+            // The queue is out of the way, or the input would wait again.
+            let mut rest = std::mem::take(&mut self.wrap.waiting);
+            let (pointer, mods) = (self.pointer, self.mods);
+            match rest.pop_front().expect("waiting input") {
+                Waiting::Edit(action) => self.edit(action),
+                Waiting::Press(at, with) => {
+                    (self.pointer, self.mods) = (at, with);
+                    self.text_press();
+                }
+                Waiting::Release(at) => {
+                    if at != self.text_drag_start() {
+                        self.pointer = at;
+                        self.text_drag_to();
+                    }
+                    self.text_release();
+                }
+            }
+            (self.pointer, self.mods) = (pointer, mods);
+            rest.append(&mut self.wrap.waiting);
+            self.wrap.waiting = rest;
+        }
+    }
+    fn wrap_mutation_ready(&self) -> bool {
+        self.wrap.shared.as_ref().is_some_and(|host| host.mutation_gate() == MutationGate::Allowed)
     }
 
     /// Return true to service ONE deferred wake after the current paint. This
@@ -815,8 +979,12 @@ impl App {
             self.wrap_notice("Still wrapping the text; try again in a moment".into());
             return true;
         }
-        if let Err(error) = self.wrap.shared.as_mut().expect("live host").navigate(motion, count, extend) {
-            self.wrap_notice(format!("The cursor couldn't move there: {error:?}"));
+        let host = self.wrap.shared.as_mut().expect("live host");
+        let editor = self.view.editor_mut().expect("live editor");
+        if let Err(error) = host.navigate(motion, count, extend) {
+            self.wrap_refused("The cursor couldn't move there", &error);
+        } else if host.answer_steps(editor) {
+            self.apply(Damage { status: true, ..Default::default() });
         }
         self.wrap_lend_source();
         true
@@ -844,10 +1012,16 @@ impl App {
         if vertical != 0
             && let Err(error) = self.wrap.shared.as_mut().expect("live host").scroll(vertical)
         {
-            self.wrap_notice(format!("Couldn't scroll there: {error:?}"));
+            self.wrap_refused("Couldn't scroll there", &error);
         }
         self.wrap_lend_source();
         true
+    }
+    fn wrap_refused(&mut self, what: &str, error: &WrapHostInputError) {
+        self.wrap_notice(match error {
+            WrapHostInputError::Wrap(error) => format!("{what}: {error}"),
+            WrapHostInputError::Queue(_) => "Still wrapping the text; try again in a moment".into(),
+        });
     }
 
     /// One step of a drag at the edge. False if the view can't scroll now.
@@ -861,8 +1035,9 @@ impl App {
     /// Take back a step whose page has not arrived.
     pub(super) fn wrap_drag_cancel(&mut self) {
         if let Some(host) = &mut self.wrap.shared {
-            host.cancel(CancelReason::Escape);
+            host.cancel_steps(CancelReason::Escape);
         }
+        self.wrap_lend_source();
     }
 
     pub(super) fn wrap_fill(&mut self, anchor: TopAnchor) -> WrapResult<()> {
@@ -874,6 +1049,7 @@ impl App {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn wrap_reveal(&mut self, point: SourcePoint) -> WrapResult<()> {
         if !self.wrap_live() {
             return Err(WrapError::Stale);
@@ -881,6 +1057,12 @@ impl App {
         self.wrap.shared.as_mut().expect("live host").request_reveal(point)?;
         self.wrap_lend_source();
         Ok(())
+    }
+    /// The main cursor stays on screen, with as little scrolling as possible.
+    pub(super) fn wrap_reveal_cursor(&mut self) {
+        if self.wrap_live() && self.wrap.shared.as_mut().expect("live host").reveal_cursor().is_ok() {
+            self.wrap_lend_source();
+        }
     }
 
     #[cfg(test)]
@@ -914,28 +1096,46 @@ impl App {
         };
         let row = (self.pointer.1.saturating_sub(text.y) / ch).min(page.rows().len().saturating_sub(1));
         let cell = (self.pointer.0.saturating_sub(text.x) / cw).min(usize::from(page.key.geometry.columns));
-        if let Err(error) = self.wrap.shared.as_mut().expect("live host").hit(row, cell, extend) {
+        let host = self.wrap.shared.as_mut().expect("live host");
+        let editor = self.view.editor_mut().expect("live editor");
+        let cursors = editor.external_cursor_generation().ok();
+        if let Err(error) = host.hit(editor, row, cell, extend) {
             self.wrap_notice(format!("Couldn't select that: {error}"));
+        } else if cursors != editor.external_cursor_generation().ok() {
+            self.apply(Damage { status: true, ..Default::default() });
         }
-        self.wrap_lend_source();
         true
     }
 
     /// The page on screen is about to be replaced.
     pub(super) fn wrap_waiting(&self) -> bool {
         self.wrap_owns_text()
-            && self.wrap.shared.as_ref().is_some_and(|host| host.mutation_gate() != MutationGate::Allowed)
+            && (self.wrap.shared.as_ref().is_some_and(WrapHost::page_moving) || self.wrap_page().is_none())
+    }
+    /// The line of the main cursor. The page knows it for its own rows.
+    pub(super) fn wrap_active_line(&self) -> Option<u64> {
+        let editor = self.view.editor()?;
+        let host = self.wrap.shared.as_ref();
+        self.wrap_page()
+            .and_then(|page| {
+                let cursor = host?.visual_cursors()?.get(host?.primary_index()?)?;
+                let point = SourcePoint { byte: cursor.head, affinity: cursor.head_affinity };
+                Some(page.rows().get(page.row_of(point)?)?.logical_line)
+            })
+            .or_else(|| editor.byte_position(editor.primary_cursor().head).ok().map(|position| position.0))
     }
 
     pub(super) fn wrap_cancel(&mut self) -> bool {
         let Some(host) = self.wrap.shared.as_mut() else {
             return false;
         };
-        let pending = host.mutation_gate() != MutationGate::Allowed;
-        host.cancel(CancelReason::Escape);
+        let pending = host.mutation_gate() != MutationGate::Allowed || !self.wrap.waiting.is_empty();
+        host.cancel_steps(CancelReason::Escape);
+        self.wrap.waiting.clear();
         if pending {
             self.wrap_notice("Stopped".into());
         }
+        self.wrap_lend_source();
         pending
     }
 

@@ -1055,14 +1055,45 @@ use crate::visual_rows::{
 };
 
 pub enum TaskRequest {
-    Fill { key: LayoutKey, anchor: TopAnchor },
-    Scroll { key: LayoutKey, anchor: TopAnchor, delta: i64 },
-    Navigate { fence: NavigationFence, expected: CursorSet, command: NavigationCommand },
+    Fill {
+        key: LayoutKey,
+        anchor: TopAnchor,
+    },
+    Scroll {
+        key: LayoutKey,
+        anchor: TopAnchor,
+        delta: i64,
+    },
+    /// The page from `top` on. If it does not show `reveal`, it moves by as
+    /// little as needed: that row becomes the first or the last one.
+    Show {
+        key: LayoutKey,
+        top: PageTop,
+        reveal: Option<SourcePoint>,
+    },
+    /// `top` is the page on screen; it moves only if the main cursor leaves it.
+    /// Without one the page starts at the main cursor.
+    Navigate {
+        fence: NavigationFence,
+        expected: CursorSet,
+        command: NavigationCommand,
+        top: Option<TopAnchor>,
+    },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageTop {
+    Anchor(TopAnchor),
+    /// The same place in the text after an edit moved its bytes: a logical
+    /// line, and how far into it the page starts.
+    Line {
+        line: u64,
+        offset: u64,
+    },
 }
 impl TaskRequest {
     fn key(&self) -> LayoutKey {
         match self {
-            Self::Fill { key, .. } | Self::Scroll { key, .. } => *key,
+            Self::Fill { key, .. } | Self::Scroll { key, .. } | Self::Show { key, .. } => *key,
             Self::Navigate { fence, .. } => fence.key,
         }
     }
@@ -1122,6 +1153,7 @@ pub enum TaskStep {
 }
 enum TaskPhase {
     Start,
+    TopLine(u64, u64),
     ScrollLocate,
     ScrollMove,
     NavigationStart,
@@ -1134,6 +1166,8 @@ enum TaskPhase {
     FillLocate,
     FillAppend,
     FillNext,
+    Reveal,
+    RevealLocate(SourcePoint),
     Syntax,
     Finish,
     Done,
@@ -1160,6 +1194,7 @@ struct VisualTaskState<S: CooperativeSource> {
     key: LayoutKey,
     anchor: TopAnchor,
     phase: TaskPhase,
+    reveal: Option<SourcePoint>,
     seek: Option<SeekContinuation<S>>,
     row: Option<BuiltRow>,
     page: Option<LayoutPage>,
@@ -1170,6 +1205,8 @@ struct VisualTaskState<S: CooperativeSource> {
     remaining: u64,
     syntax_index: usize,
     syntax_bytes: usize,
+    /// Text without a scalar mapping was left out since the last window.
+    syntax_gap: bool,
     credit: WorkCredit,
 }
 impl LayoutEngine {
@@ -1227,7 +1264,8 @@ impl LayoutEngine {
         }
         let anchor = match &request {
             TaskRequest::Fill { anchor, .. } | TaskRequest::Scroll { anchor, .. } => *anchor,
-            TaskRequest::Navigate { .. } => TopAnchor::default(),
+            TaskRequest::Show { top: PageTop::Anchor(anchor), .. } => *anchor,
+            TaskRequest::Show { .. } | TaskRequest::Navigate { .. } => TopAnchor::default(),
         };
         owner.data.push(VisualTaskState {
             engine,
@@ -1237,6 +1275,7 @@ impl LayoutEngine {
             key,
             anchor,
             phase: TaskPhase::Start,
+            reveal: None,
             seek: None,
             row: None,
             page: None,
@@ -1247,6 +1286,7 @@ impl LayoutEngine {
             remaining: 0,
             syntax_index: 0,
             syntax_bytes: 0,
+            syntax_gap: false,
             credit: WorkCredit::default(),
         });
         ControlFlow::Continue(VisualTask { owner, _header: header })
@@ -1318,6 +1358,13 @@ impl<S: CooperativeSource> VisualTaskState<S> {
             match self.phase {
                 TaskPhase::Start => match self.request.as_ref().expect("task request") {
                     TaskRequest::Fill { .. } => self.phase = TaskPhase::FillStart,
+                    TaskRequest::Show { top, reveal, .. } => {
+                        self.reveal = *reveal;
+                        self.phase = match top {
+                            PageTop::Anchor(_) => TaskPhase::FillStart,
+                            PageTop::Line { line, offset } => TaskPhase::TopLine(*line, *offset),
+                        };
+                    }
                     TaskRequest::Scroll { delta, .. } => {
                         self.remaining = delta.unsigned_abs();
                         self.phase =
@@ -1330,6 +1377,14 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                         self.phase = TaskPhase::NavigationStart;
                     }
                 },
+                TaskPhase::TopLine(line, offset) => {
+                    let logical = line.min(self.context.metadata.line_count - 1);
+                    let span = ready!(self.context.reader.line(&self.context.source, logical, work, cancel));
+                    let offset = if logical == line { offset } else { 0 };
+                    let byte = span.start.saturating_add(offset).min(span.content_end);
+                    self.anchor = TopAnchor { source_byte: byte, ..TopAnchor::default() };
+                    self.phase = TaskPhase::FillStart;
+                }
                 TaskPhase::ScrollLocate => {
                     let point = SourcePoint { byte: self.anchor.source_byte, affinity: self.anchor.affinity };
                     ready!(self.seek(|| SeekKind::Locate(point), work, cancel));
@@ -1495,8 +1550,17 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                         Err(error) => return TaskPoll::Failed(error.into()),
                     };
                     let primary = normalized.cursors[normalized.primary];
-                    self.anchor =
-                        TopAnchor { source_byte: primary.head, affinity: primary.head_affinity, intra_row_offset: 0 };
+                    let point = SourcePoint { byte: primary.head, affinity: primary.head_affinity };
+                    let top = match &self.request {
+                        Some(TaskRequest::Navigate { top, .. }) => *top,
+                        _ => None,
+                    };
+                    self.reveal = top.map(|_| point);
+                    self.anchor = top.unwrap_or(TopAnchor {
+                        source_byte: point.byte,
+                        affinity: point.affinity,
+                        intra_row_offset: 0,
+                    });
                     self.targets = Some(normalized);
                     self.phase = TaskPhase::FillStart;
                 }
@@ -1531,6 +1595,7 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                             )?,
                             at_start: false,
                             at_end: false,
+                            top_offset: 0,
                             _header: header,
                             _aggregate_header: aggregate.reserve(size_of::<LayoutPage>())?,
                         })
@@ -1547,6 +1612,13 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                     ready!(self.seek(|| SeekKind::Locate(point), work, cancel));
                     self.row = self.take_seek();
                     let page = self.page.as_mut().expect("fill page");
+                    let row = &self.row.as_ref().expect("fill row").row;
+                    page.top_offset = self
+                        .context
+                        .reader
+                        .line_cache
+                        .filter(|(line, _)| *line == row.logical_line)
+                        .map_or(0, |(_, line)| row.source_coverage.start - line.start);
                     page.anchor.source_byte = self.row.as_ref().expect("fill row").row.source_coverage.start;
                     page.anchor.affinity = CaretAffinity::Downstream;
                     page.at_start = page.anchor.source_byte == 0;
@@ -1589,7 +1661,7 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                         page.at_end = true;
                     }
                     self.phase = if page.at_end || page.rows.len() == usize::from(self.key.geometry.rows) {
-                        TaskPhase::Syntax
+                        TaskPhase::Reveal
                     } else {
                         TaskPhase::FillNext
                     };
@@ -1602,6 +1674,24 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                         return TaskPoll::Failed(WrapError::Invalid("missing next visual row").into());
                     }
                     self.phase = TaskPhase::FillAppend;
+                }
+                TaskPhase::Reveal => {
+                    let page = self.page.as_ref().expect("fill page");
+                    let Some(point) = self.reveal.take().filter(|point| page.row_of(*point).is_none()) else {
+                        self.phase = TaskPhase::Syntax;
+                        continue;
+                    };
+                    // Above the page it becomes the first row, below it the last.
+                    let above = point.byte <= page.anchor.source_byte;
+                    self.remaining = if above { 0 } else { u64::from(self.key.geometry.rows) - 1 };
+                    self.page = None;
+                    self.engine.page_allocation = None;
+                    self.phase = TaskPhase::RevealLocate(point);
+                }
+                TaskPhase::RevealLocate(point) => {
+                    ready!(self.seek(|| SeekKind::Locate(point), work, cancel));
+                    self.row = self.take_seek();
+                    self.phase = TaskPhase::ScrollMove;
                 }
                 TaskPhase::Syntax => {
                     let page = self.page.as_mut().expect("fill page");
@@ -1619,9 +1709,18 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                         let atom = &page.atoms[self.syntax_index];
                         self.syntax_index += 1;
                         if atom.kind == AtomKind::Opaque {
+                            self.syntax_gap = true;
                             continue;
                         }
-                        let bytes = match usize::try_from(atom.source.end - atom.source.start) {
+                        // Rows follow each other without a hole, so only line
+                        // breaks can lie between two atoms here. One window for
+                        // all of them is one request instead of one per line.
+                        let joined = !std::mem::take(&mut self.syntax_gap);
+                        let from = match page.syntax.last() {
+                            Some(last) if joined => last.end,
+                            _ => atom.source.start,
+                        };
+                        let bytes = match usize::try_from(atom.source.end - from) {
                             Ok(bytes) => bytes,
                             Err(_) => return TaskPoll::Failed(WrapError::Admission("syntax span overflow").into()),
                         };
@@ -1630,7 +1729,7 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                             break;
                         }
                         if let Some(last) = page.syntax.data.last_mut()
-                            && last.end == atom.source.start
+                            && last.end == from
                             && atom.source.end - last.start <= SOURCE_WINDOW as u64
                         {
                             last.end = atom.source.end;

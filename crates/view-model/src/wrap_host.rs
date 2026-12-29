@@ -6,6 +6,11 @@
 //! snapshot, reads source bytes, or starts another worker. Refusal returns the
 //! complete owner. Relative input is scalar FIFO; fill/reveal is latest state.
 //!
+//! The page on screen answers what it can: `hit`, `answer_steps` and cursor
+//! changes made elsewhere (`sync`) need no worker, and `take_changed` says which
+//! rows look different. After an edit `page` is None until the new one arrives;
+//! while `keeps_rows` is true the frontend leaves the old rows on screen.
+//!
 //! ROOT owns module exports, View/Workspace/highlight wiring and validation.
 //! Export with `pub mod wrap_host;` in view-model/lib.rs. The source-only test
 //! module is nested here; do not add a second top-level wrap_host_tests module.
@@ -14,7 +19,7 @@
 //! Retained drain/refusal owners (including their reserved permits) settle on
 //! that lane BEFORE waiting on the worker ticket; otherwise they block stop.
 use crate::{
-    Editor,
+    Damage, Editor,
     editor::visual::{ChargedDamage, PreparedVisualCommit, VisualEditorState},
     hex_session::Representation,
     visual_rows::*,
@@ -148,18 +153,23 @@ impl WrapHostDamage {
     pub fn changed_rows(&self) -> impl Iterator<Item = usize> + '_ {
         self.rows[..self.length].iter().enumerate().filter_map(|(row, changed)| changed.then_some(row))
     }
-    fn between(page: &LayoutPage, previous: Option<&LayoutPage>) -> Self {
-        let delta = page.delta_from(previous);
-        let mut damage = Self {
-            full: delta.full,
-            scroll: delta.scroll,
-            rows: [false; MAX_ROWS],
-            length: usize::from(page.key.geometry.rows),
-        };
-        for row in delta.changed_rows() {
-            damage.rows[row] = true;
+    fn between(next: PageView<'_>, previous: Option<PageView<'_>>) -> Self {
+        let length = usize::from(next.page.key.geometry.rows);
+        let copy = previous.and_then(|previous| Some((previous, next.scroll_from(&previous)?)));
+        let mut damage = Self { full: copy.is_none(), scroll: 0, rows: [false; MAX_ROWS], length };
+        match copy {
+            Some((previous, scroll)) => {
+                damage.scroll = scroll;
+                next.rows_to_paint(&previous, scroll).for_each(|row| damage.rows[row] = true);
+            }
+            None => damage.rows[..length].fill(true),
         }
         damage
+    }
+    fn of(damage: &Damage, length: usize) -> Self {
+        let mut rows = [false; MAX_ROWS];
+        damage.rows.iter().for_each(|row| rows[*row] = true);
+        Self { full: damage.full, scroll: damage.scroll, rows, length }
     }
 }
 pub struct WrapHostPublication {
@@ -194,15 +204,11 @@ impl fmt::Debug for WrapHostDrainFailure {
     }
 }
 
-#[derive(Clone, Copy)]
-enum DesiredKind {
-    Fill(TopAnchor),
-    Reveal(SourcePoint),
-    Hit { point: SourcePoint, extend: bool },
-}
+/// The page that is wanted next: where it starts, and what it has to show.
 #[derive(Clone, Copy)]
 struct Desired {
-    kind: DesiredKind,
+    top: PageTop,
+    reveal: Option<SourcePoint>,
     fence: NavigationFence,
     submitted: bool,
     failed: bool,
@@ -225,7 +231,10 @@ pub struct WrapHost {
     next_generation: u64,
     terminal: bool,
     refresh: bool,
-    anchor: TopAnchor,
+    /// Where the next page starts if nothing else is asked for.
+    top: PageTop,
+    /// Rows of the page on screen whose cursors look different now.
+    changed: Option<WrapHostDamage>,
     pending_cancelled: Option<CancelledInputs>,
     _charge: AllocationCharge,
 }
@@ -280,7 +289,8 @@ impl WrapHost {
             next_generation: 1,
             terminal: false,
             refresh: false,
-            anchor: TopAnchor::default(),
+            top: PageTop::Anchor(TopAnchor::default()),
+            changed: None,
             pending_cancelled: None,
             _charge: charge,
         })
@@ -318,8 +328,14 @@ impl WrapHost {
         self.availability == WrapHostAvailability::Ready
             && !self.terminal
             && !self.refresh
-            && (self.active.is_none() && self.session.relative.mutation_gate() == MutationGate::RefusedPending
-                || self.desired.is_some_and(|desired| !desired.submitted && !desired.failed))
+            && (self.relative_ready() || self.desired.is_some_and(|desired| !desired.submitted && !desired.failed))
+    }
+    /// A step starts from the page on screen, so it waits for the page after an
+    /// edit first.
+    fn relative_ready(&self) -> bool {
+        self.active.is_none()
+            && self.session.relative.mutation_gate() == MutationGate::RefusedPending
+            && self.page().is_some()
     }
     fn generation(&mut self) -> WrapResult<u64> {
         let next = self.next_generation.checked_add(1).ok_or(WrapError::Admission("host generation exhausted"))?;
@@ -377,13 +393,16 @@ impl WrapHost {
         let changed = self.context != Some(context)
             || self.availability != availability
             || self.display.as_deref().zip(editor).is_some_and(|(state, editor)| !Self::editor_matches(state, editor));
+        if changed && self.keep_page(editor, context, availability)? {
+            return Ok(self.synced());
+        }
         if changed {
             if self.context.is_none_or(|old| old.key.source != context.key.source) {
-                self.anchor = TopAnchor {
+                self.top = PageTop::Anchor(TopAnchor {
                     source_byte: editor.map_or(0, |editor| editor.primary_cursor().head),
                     affinity: CaretAffinity::Downstream,
                     intra_row_offset: 0,
-                };
+                });
             }
             let reason = match self.context {
                 Some(old) if old.key.source.document_id != context.key.source.document_id => CancelReason::TabChanged,
@@ -399,6 +418,7 @@ impl WrapHost {
             self.context = Some(context);
             self.availability = availability;
             self.refresh = true;
+            self.changed = None;
             let cancelled = self.cancel(reason);
             self.pending_cancelled = Some(cancelled);
         }
@@ -426,27 +446,107 @@ impl WrapHost {
                 let state = VisualEditorState::capture(editor, fence, self.budget())?;
                 self.display = Some(Box::new(state));
                 self.refresh = false;
-                self.request_fill(self.anchor)?;
             } else {
                 self.refresh = false;
             }
         }
-        Ok(WrapHostSync {
+        // Whatever was cancelled in between, text without a page asks for one.
+        if availability == WrapHostAvailability::Ready && self.page().is_none() && self.desired.is_none() {
+            self.desire(self.top, None)?;
+        }
+        Ok(self.synced())
+    }
+    fn synced(&mut self) -> WrapHostSync {
+        WrapHostSync {
             availability: self.availability,
             cancelled: self.pending_cancelled.take(),
             needs_source: self.needs_source(),
-        })
-    }
-    fn desired(&mut self, kind: DesiredKind) -> WrapResult<()> {
-        if self.desired.is_some_and(|desired| matches!(desired.kind, DesiredKind::Hit { .. }))
-            && !matches!(kind, DesiredKind::Hit { .. })
-        {
-            return Err(WrapError::Busy);
         }
+    }
+    /// The same text in the same window with other cursors keeps its page. The
+    /// same document after an edit keeps it on screen until its successor
+    /// arrives. False if the page has to go.
+    fn keep_page(
+        &mut self,
+        editor: Option<&Editor>,
+        context: WrapHostContext,
+        availability: WrapHostAvailability,
+    ) -> WrapResult<bool> {
+        let ready = availability == WrapHostAvailability::Ready && self.availability == availability;
+        let (Some(old), Some(editor)) = (self.context.filter(|_| ready && !self.refresh), editor) else {
+            return Ok(false);
+        };
+        let mut edited = old.key;
+        edited.source.revision = context.key.source.revision;
+        let place = self
+            .display
+            .as_deref()
+            .and_then(|state| state.page.as_ref())
+            .and_then(|page| Some((page.rows().first()?.logical_line, page.top_offset)));
+        if self.display.is_none()
+            || edited != context.key
+            || old.path_generation != context.path_generation
+            || (old.key != context.key && place.is_none())
+        {
+            return Ok(false);
+        }
+        // Both owners are ready before anything changes; a refusal is retried.
+        let cursors = VisualEditorState::capture_cursors(editor, self.budget())?;
+        let generation = self.generation()?;
+        self.context = Some(context);
+        let state = self.display.as_deref_mut().expect("kept display");
+        if old.key == context.key {
+            if Self::editor_matches(state, editor) {
+                return Ok(true);
+            }
+            if self.session.relative.moves() != 0 {
+                // Their starting point is gone.
+                self.active = None;
+                self.pending_cancelled = Some(self.session.cancel_relative(CancelReason::SourceChanged));
+            }
+            self.set_cursors(cursors, generation);
+            return Ok(true);
+        }
+        let (line, offset) = place.expect("checked page");
+        let followed = state.main_cursor_on_screen();
+        let before = state.replace_cursors(cursors);
+        state.drawn.get_or_insert(before);
+        state.fence =
+            NavigationFence { key: context.key, cursor_set_generation: generation, intent_generation: generation };
+        let reveal = SourcePoint { byte: editor.primary_cursor().head, affinity: CaretAffinity::Downstream };
+        self.changed = None;
+        let moves = self.session.relative.moves();
+        let cancelled = self.cancel(CancelReason::SourceChanged);
+        self.pending_cancelled = Some(CancelledInputs { records: moves, ..cancelled });
+        self.top = PageTop::Line { line, offset };
+        self.desire(self.top, followed.then_some(reveal))?;
+        Ok(true)
+    }
+    /// Other cursors on the same text; notes the rows that show it.
+    fn set_cursors(&mut self, cursors: CursorSet, generation: u64) {
+        let state = self.display.as_deref_mut().expect("current display");
+        state.fence.cursor_set_generation = generation;
+        let before = state.replace_cursors(cursors);
+        if state.drawn.is_some() {
+            return; // an older page is on screen; the next one brings its rows
+        }
+        let Some(page) = &state.page else { return };
+        let mut damage = WrapHostDamage::between(state.cursors.on(page), Some(before.on(page)));
+        if let Some(earlier) = &self.changed {
+            earlier.changed_rows().for_each(|row| damage.rows[row] = true);
+        }
+        self.changed = Some(damage);
+    }
+    /// Rows to paint again because of `hit`, `answer_steps` or `sync`.
+    pub fn take_changed(&mut self) -> Option<WrapHostDamage> {
+        self.changed.take()
+    }
+    fn desire(&mut self, top: PageTop, reveal: Option<SourcePoint>) -> WrapResult<()> {
         let current = self.current()?.fence;
         let generation = self.generation()?;
         self.desired = Some(Desired {
-            kind,
+            top,
+            reveal,
             fence: NavigationFence { intent_generation: generation, ..current },
             submitted: false,
             failed: false,
@@ -454,16 +554,31 @@ impl WrapHost {
         Ok(())
     }
     pub fn request_fill(&mut self, anchor: TopAnchor) -> WrapResult<()> {
-        self.desired(DesiredKind::Fill(anchor))
+        self.desire(PageTop::Anchor(anchor), None)
     }
+    /// Show the main cursor, on the row where the page has it.
+    pub fn reveal_cursor(&mut self) -> WrapResult<()> {
+        let cursors = &self.current()?.cursors;
+        let cursor = cursors.cursors()[cursors.primary];
+        self.request_reveal(SourcePoint { byte: cursor.head, affinity: cursor.head_affinity })
+    }
+    /// What is on screen now: the current page, or the one before an edit until
+    /// its successor arrives. Only for painting; its offsets may be old.
+    pub fn on_screen(&self) -> Option<PageView<'_>> {
+        self.current().ok()?.on_screen()
+    }
+    /// Show this point, moving the page by as little as needed.
     pub fn request_reveal(&mut self, point: SourcePoint) -> WrapResult<()> {
-        self.desired(DesiredKind::Reveal(point))
+        let top = match (self.page(), self.desired) {
+            (Some(page), None) if page.row_of(point).is_some() => return Ok(()),
+            (Some(page), _) => PageTop::Anchor(page.anchor),
+            (None, Some(desired)) if desired.reveal == Some(point) && !desired.failed => return Ok(()),
+            (None, _) => self.top,
+        };
+        self.desire(top, Some(point))
     }
     fn enqueue(&mut self, kind: RelativeKind) -> Result<u64, WrapHostInputError> {
         let key = self.current().map_err(WrapHostInputError::Wrap)?.fence.key;
-        if self.desired.is_some_and(|desired| matches!(desired.kind, DesiredKind::Hit { .. })) {
-            return Err(WrapHostInputError::Wrap(WrapError::Busy));
-        }
         self.session.relative.enqueue(RelativeInput { kind, key }).map_err(WrapHostInputError::Queue)
     }
     pub fn navigate(&mut self, motion: VisualMotion, count: u32, extend: bool) -> Result<u64, WrapHostInputError> {
@@ -472,21 +587,101 @@ impl WrapHost {
     pub fn scroll(&mut self, delta: i64) -> Result<u64, WrapHostInputError> {
         self.enqueue(RelativeKind::Scroll(delta))
     }
-    pub fn hit(&mut self, row: usize, cell: usize, extend: bool) -> WrapResult<()> {
-        if self.mutation_gate() != MutationGate::Allowed {
-            return Err(WrapError::Busy);
+    /// Put the main cursor where the page on screen shows it.
+    pub fn hit(&mut self, editor: &mut Editor, row: usize, cell: usize, extend: bool) -> WrapResult<()> {
+        let point = self.hit_test(row, cell).ok_or(WrapError::Busy)?;
+        let state = self.current()?;
+        let primary = state.cursors.cursors()[state.cursors.primary];
+        let target = VisualCursor {
+            anchor: if extend { primary.anchor } else { point.byte },
+            head: point.byte,
+            anchor_affinity: if extend { primary.anchor_affinity } else { point.affinity },
+            head_affinity: point.affinity,
+            desired_cell: None,
+        };
+        let targets = CursorSet::new(self.budget(), &[target], 0)?;
+        if self.session.relative.moves() != 0 {
+            // They started from the cursor that this replaces.
+            self.active = None;
+            self.session.cancel_relative(CancelReason::SourceChanged);
         }
-        let point = self.hit_test(row, cell).ok_or(WrapError::Stale)?;
-        self.desired(DesiredKind::Hit { point, extend })
+        self.place(editor, targets)
     }
+    /// Carry out the waiting motions whose start and target rows are all on the
+    /// page on screen; the others go to the worker. True if a cursor moved.
+    pub fn answer_steps(&mut self, editor: &mut Editor) -> bool {
+        let mut moved = false;
+        while self.active.is_none()
+            && self.session.relative.mutation_gate() == MutationGate::RefusedPending
+            && let Some(RelativeRecord { id, input }) = self.session.relative.head()
+            && let RelativeKind::Move { motion, count, extend } = input.kind
+            && let Some(targets) = self.targets_on_page(motion, count, extend)
+            && self.place(editor, targets).is_ok()
+        {
+            self.session.relative.answered(id);
+            moved = true;
+        }
+        moved
+    }
+    fn targets_on_page(&self, motion: VisualMotion, count: u32, extend: bool) -> Option<CursorSet> {
+        let page = self.page()?;
+        let state = self.current().ok()?;
+        let mut targets = CursorSet::new(self.budget(), state.cursors.cursors(), state.cursors.primary).ok()?;
+        for cursor in &mut targets.cursors.data {
+            let head = SourcePoint { byte: cursor.head, affinity: cursor.head_affinity };
+            let row = page.row_beside(page.row_of(head)?, motion, count)?;
+            let goal = cursor.desired_cell.or(Some(page.source_to_screen(head.byte, head.affinity)?.cell))?;
+            let target = page.hit_test(row, usize::from(goal))?;
+            (cursor.head, cursor.head_affinity, cursor.desired_cell) = (target.byte, target.affinity, Some(goal));
+            if !extend {
+                (cursor.anchor, cursor.anchor_affinity) = (target.byte, target.affinity);
+            }
+        }
+        targets.normalized(self.budget()).ok()
+    }
+    fn place(&mut self, editor: &mut Editor, targets: CursorSet) -> WrapResult<()> {
+        let state = self.current()?;
+        if !Self::editor_matches(state, editor) {
+            return Err(WrapError::Stale);
+        }
+        // A click or a drag step inside one cell changes nothing.
+        if state.cursors.primary == targets.primary && state.cursors.cursors() == targets.cursors() {
+            return Ok(());
+        }
+        let generation = self.generation()?;
+        editor.place_visual_cursors(&targets);
+        self.set_cursors(targets, generation);
+        Ok(())
+    }
+    /// Text may change unless a cursor motion has not been carried out yet.
     pub fn mutation_gate(&self) -> MutationGate {
         if self.terminal {
             return MutationGate::RefusedFailed;
         }
-        if let Some(desired) = self.desired.filter(|desired| matches!(desired.kind, DesiredKind::Hit { .. })) {
-            return if desired.failed { MutationGate::RefusedFailed } else { MutationGate::RefusedPending };
+        if self.session.relative.moves() == 0 {
+            return MutationGate::Allowed;
         }
         self.session.relative.mutation_gate()
+    }
+    /// A motion or scroll step will move the page on screen.
+    pub fn page_moving(&self) -> bool {
+        !self.session.relative.is_empty()
+    }
+    /// The rows on screen belong to the text before an edit and stay until the
+    /// next page arrives.
+    pub fn keeps_rows(&self) -> bool {
+        self.current().is_ok_and(|state| state.page.as_ref().is_some_and(|page| page.key != state.fence.key))
+    }
+    /// Escape, or the end of a drag: drop the steps that have not happened. The
+    /// page that is wanted still comes, and one that failed is tried again.
+    pub fn cancel_steps(&mut self, reason: CancelReason) -> CancelledInputs {
+        let moves = self.session.relative.moves();
+        self.active = None;
+        let cancelled = self.session.cancel_relative(reason);
+        if let Some(desired) = self.desired.filter(|desired| desired.failed) {
+            let _ = self.desire(desired.top, desired.reveal);
+        }
+        CancelledInputs { records: moves, ..cancelled }
     }
     pub fn cancel(&mut self, reason: CancelReason) -> CancelledInputs {
         self.active = None;
@@ -519,11 +714,11 @@ impl WrapHost {
         if source.identity() != state.fence.key.source {
             return refuse(source, WrapError::Stale);
         }
-        let relative = self.active.is_none() && self.session.relative.mutation_gate() == MutationGate::RefusedPending;
+        let relative = self.relative_ready();
         let (fence, anchor, intent, relative_id) = if relative {
             let key = state.fence.key;
             let cursor_generation = state.fence.cursor_set_generation;
-            let anchor = state.page.as_ref().map_or(self.anchor, |page| page.anchor);
+            let anchor = self.page().expect("a step has its page").anchor;
             let generation = match self.generation() {
                 Ok(generation) => generation,
                 Err(error) => {
@@ -558,14 +753,8 @@ impl WrapHost {
                 Some(record.id),
             )
         } else if let Some(desired) = self.desired.filter(|desired| !desired.submitted && !desired.failed) {
-            let (anchor, intent) = match desired.kind {
-                DesiredKind::Fill(anchor) => (anchor, LayoutIntent::Fill),
-                DesiredKind::Reveal(point) | DesiredKind::Hit { point, .. } => (
-                    TopAnchor { source_byte: point.byte, affinity: point.affinity, intra_row_offset: 0 },
-                    LayoutIntent::Reveal(point),
-                ),
-            };
-            (desired.fence, anchor, intent, None)
+            let intent = LayoutIntent::Show { top: desired.top, reveal: desired.reveal };
+            (desired.fence, TopAnchor::default(), intent, None)
         } else {
             return refuse(source, WrapError::Busy);
         };
@@ -591,7 +780,8 @@ impl WrapHost {
         }
     }
     pub fn page(&self) -> Option<&LayoutPage> {
-        self.current().ok()?.page.as_ref()
+        let state = self.current().ok()?;
+        state.page.as_ref().filter(|page| page.key == state.fence.key)
     }
     /// Borrow endpoint affinities/goals as published; no snapshot or allocation.
     pub fn visual_cursors(&self) -> Option<&[VisualCursor]> {
@@ -672,52 +862,10 @@ impl WrapHost {
             }
         };
         let state = self.display.as_deref_mut().expect("live display");
-        let hit =
-            self.desired.filter(|desired| desired.fence == request_fence).and_then(|desired| match desired.kind {
-                DesiredKind::Hit { point, extend } => Some((point, extend)),
-                _ => None,
-            });
         let navigation = match payload {
-            LayoutPayload::Navigation(navigation) => Some(navigation),
-            LayoutPayload::Page(page) if hit.is_some() => {
-                let (point, extend) = hit.expect("hit intent");
-                let budget = self.session.budget();
-                let prepared = (|| {
-                    let expected = CursorSet::new(budget, state.cursors.cursors(), state.cursors.primary)?;
-                    let primary = state.cursors.cursors()[state.cursors.primary];
-                    let target = VisualCursor {
-                        anchor: if extend { primary.anchor } else { point.byte },
-                        head: point.byte,
-                        anchor_affinity: if extend { primary.anchor_affinity } else { point.affinity },
-                        head_affinity: point.affinity,
-                        desired_cell: None,
-                    };
-                    let targets = CursorSet::new(budget, &[target], 0)?;
-                    let header = budget.reserve(size_of::<ResolvedNavigation>())?;
-                    let transfer = budget.reserve(size_of::<ResolvedNavigation>())?;
-                    Ok::<_, WrapError>((expected, targets, header, transfer))
-                })();
-                match prepared {
-                    Ok((expected, targets, header, _transfer)) => Some(Box::new(ResolvedNavigation {
-                        fence: request_fence,
-                        expected,
-                        targets,
-                        reveal: *page,
-                        _header: header,
-                    })),
-                    Err(error) => {
-                        update.result = Ok(LayoutPayload::Page(page));
-                        self.mark_failed(relative_id);
-                        return self.retire_update(
-                            source_permit,
-                            update,
-                            WrapHostUpdate { progress, failure: Some(error), publication: None },
-                        );
-                    }
-                }
-            }
+            LayoutPayload::Navigation(navigation) => navigation,
             LayoutPayload::Page(page) => {
-                let damage = WrapHostDamage::between(&page, state.page.as_ref());
+                let damage = WrapHostDamage::between(state.cursors.on(&page), state.on_screen());
                 let mut page = Some(*page);
                 if let Err(permit) = publication_permit.publish(|| {
                     let old = state.page.replace(page.take().expect("page owner"));
@@ -733,7 +881,9 @@ impl WrapHost {
                         prepared: None,
                     });
                 }
-                self.anchor = state.page.as_ref().expect("published page").anchor;
+                state.drawn = None;
+                self.changed = None;
+                self.top = PageTop::Anchor(state.page.as_ref().expect("published page").anchor);
                 if let Err(error) = self.finish_publication(relative_id, request_fence) {
                     return self.retire_update(
                         source_permit,
@@ -757,9 +907,6 @@ impl WrapHost {
                 );
             }
         };
-        let navigation = navigation.expect("navigation branch");
-        let damage = WrapHostDamage::between(&navigation.reveal, state.page.as_ref());
-        // Desired hit uses its own fence; relative dispatch already set this.
         let previous_fence = state.fence;
         state.fence = request_fence;
         let editor = editor.expect("live editor");
@@ -786,7 +933,10 @@ impl WrapHost {
         };
         match editor.commit_visual_cursor_update(state, prepared, request_fence) {
             ControlFlow::Continue(published) => {
-                self.anchor = state.page.as_ref().expect("published navigation page").anchor;
+                let page = state.page.as_ref().expect("published navigation page");
+                let damage = WrapHostDamage::of(published.damage.damage(), usize::from(page.key.geometry.rows));
+                self.changed = None;
+                self.top = PageTop::Anchor(page.anchor);
                 if let Err(error) = self.finish_publication(relative_id, request_fence) {
                     return self.retire_update(
                         source_permit,
@@ -840,6 +990,12 @@ impl WrapHost {
             let _ = self.session.relative.mark_failed(id);
         } else if let Some(desired) = &mut self.desired {
             desired.failed = true;
+            // The waiting steps need that page.
+            if self.page().is_none()
+                && let Some(head) = self.session.relative.head()
+            {
+                let _ = self.session.relative.mark_failed(head.id);
+            }
         }
     }
     fn finish_publication(&mut self, relative_id: Option<u64>, fence: NavigationFence) -> WrapResult<()> {
