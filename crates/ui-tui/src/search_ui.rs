@@ -1713,20 +1713,57 @@ mod tests {
         let mut parked = crate::Parked::default();
         for letter in ['x', 'y'] {
             let msg = key(KeyCode::Char(letter));
-            assert!(parked.takes(&msg, h.wrap.as_ref()), "{letter} would land on the old caret");
-            parked.input.push_back(msg);
+            assert!(parked.takes(&msg, h.wrap.as_ref(), false), "{letter} would land on the old caret");
+            parked.park(msg, &h.view);
         }
-        assert!(!parked.takes(&key(KeyCode::Esc), h.wrap.as_ref()), "Escape ends the wait");
-        assert!(parked.next(h.wrap.as_ref()).is_none());
+        let escape = key(KeyCode::Esc);
+        assert!(parked.takes(&escape, h.wrap.as_ref(), false), "Escape comes after the letters");
+        parked.park(escape, &h.view);
+        assert!(!parked.takes(&key(KeyCode::Esc), h.wrap.as_ref(), false), "pressed again it ends the wait");
+        assert!(parked.next(&mut h.view, h.wrap.as_ref()).is_none());
         h.until_stage("the row below the screen", |h| {
             h.wrap.as_ref().unwrap().gate() == kwil_view_model::wrap_session::MutationGate::Allowed
         });
-        for letter in ['x', 'y'] {
-            let msg = parked.next(h.wrap.as_ref()).expect("nothing is lost");
-            assert!(matches!(&msg, Msg::Input(crossterm::event::Event::Key(key)) if key.code == KeyCode::Char(letter)));
-            assert!(!parked.takes(&msg, h.wrap.as_ref()), "it does not wait twice");
+        for code in [KeyCode::Char('x'), KeyCode::Char('y'), KeyCode::Esc] {
+            let msg = parked.next(&mut h.view, h.wrap.as_ref()).expect("nothing is lost");
+            assert!(matches!(&msg, Msg::Input(crossterm::event::Event::Key(key)) if key.code == code));
+            assert!(!parked.takes(&msg, h.wrap.as_ref(), false), "it does not wait twice");
         }
-        assert!(parked.next(h.wrap.as_ref()).is_none());
+        assert!(parked.next(&mut h.view, h.wrap.as_ref()).is_none());
+        // With nothing before it, Escape stops the step, unless it leaves a mode of Vim.
+        h.press(KeyCode::PageDown, KeyModifiers::NONE);
+        assert_eq!(h.wrap.as_ref().unwrap().gate(), kwil_view_model::wrap_session::MutationGate::RefusedPending);
+        assert!(!parked.takes(&key(KeyCode::Esc), h.wrap.as_ref(), false));
+        assert!(parked.takes(&key(KeyCode::Esc), h.wrap.as_ref(), true));
+        // Another tab in front: the letters stay with their own text.
+        let first = h.view.active_id();
+        for code in [KeyCode::Char('q'), KeyCode::Down, KeyCode::Char('r')] {
+            parked.park(key(code), &h.view);
+        }
+        h.view.file_command("file.new").unwrap();
+        assert!(parked.next(&mut h.view, h.wrap.as_ref()).is_none() && parked.input.is_empty());
+        assert_eq!(h.view.editor().unwrap().document().buffer().len(), 0);
+        assert!(h.view.activate(first));
+        assert!(String::from_utf8(h.bytes()).unwrap().contains("qr"));
+        h.sync_wrap();
+        h.receipts();
+        h.finish();
+    }
+
+    #[test]
+    fn wrapped_typing_goes_on_after_a_step_that_failed() {
+        use kwil_view_model::{visual_rows::MAX_SESSION_BYTES, wrap_session::MutationGate};
+        let mut h = Harness::new(&"abcd".repeat(40));
+        h.enable_wrap();
+        h.reach_last_row(KeyCode::Down, KeyModifiers::NONE);
+        let lent = h.budget.reserve_metadata(MAX_SESSION_BYTES - h.budget.retained_bytes() - 40_000).unwrap();
+        h.press(KeyCode::Down, KeyModifiers::NONE);
+        h.until_stage("the step fails", |h| h.wrap.as_ref().unwrap().gate() == MutationGate::RefusedFailed);
+        drop(lent);
+        let caret = h.selection().start as usize;
+        h.press(KeyCode::Char('x'), KeyModifiers::NONE);
+        assert_eq!(h.bytes()[caret], b'x', "typed without Escape: {}", h.view.notice());
+        h.receipts();
         h.finish();
     }
 

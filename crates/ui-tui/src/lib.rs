@@ -63,25 +63,72 @@ use document_ui::DocumentLane;
 struct Parked {
     input: std::collections::VecDeque<Msg>,
     released: bool,
+    /// The document that the parked input is for.
+    document: Option<kwil_view_model::SessionDocumentId>,
 }
 const MAX_PARKED: usize = 256;
 impl Parked {
-    fn next(&mut self, wrap: Option<&wrap_ui::Runtime>) -> Option<Msg> {
+    fn next(&mut self, view: &mut Workspace, wrap: Option<&wrap_ui::Runtime>) -> Option<Msg> {
+        if std::mem::take(&mut self.released) {
+            // That key may have opened another tab for those after it.
+            self.document = Some(view.active_id());
+        }
+        self.leave_document(view);
         let waits = |msg: &Msg| matches!(msg, Msg::Input(event) if wrap.is_some_and(|host| host.waits(event)));
         self.released = self.input.front().is_some_and(|msg| !waits(msg));
         if self.released { self.input.pop_front() } else { None }
     }
-    fn takes(&mut self, msg: &Msg, wrap: Option<&wrap_ui::Runtime>) -> bool {
-        let (Msg::Input(event), false) = (msg, std::mem::take(&mut self.released)) else { return false };
-        // What comes later stays behind what waits already. Escape ends the wait.
+    /// Escape alone, or pressed again, stops the step that the others wait for.
+    /// Behind other input, or where it leaves a mode of Vim, it comes after what
+    /// was typed before it.
+    fn takes(&self, msg: &Msg, wrap: Option<&wrap_ui::Runtime>, leaves_mode: bool) -> bool {
+        let (Msg::Input(event), false) = (msg, self.released) else { return false };
+        let escape = |msg: &Msg| matches!(msg, Msg::Input(Event::Key(key)) if key.code == KeyCode::Esc);
+        if escape(msg) && (self.input.iter().any(escape) || self.input.is_empty() && !leaves_mode) {
+            return false;
+        }
+        // What comes later stays behind what waits already.
         let behind = !self.input.is_empty()
             && match event {
-                Event::Key(key) => key.code != KeyCode::Esc,
-                Event::Paste(_) => true,
+                Event::Key(_) | Event::Paste(_) => true,
                 Event::Mouse(mouse) => matches!(mouse.kind, MouseEventKind::Down(_) | MouseEventKind::Drag(_)),
                 _ => false,
             };
         self.input.len() < MAX_PARKED && (behind || wrap.is_some_and(|host| host.waits(event)))
+    }
+    fn park(&mut self, msg: Msg, view: &Workspace) {
+        if self.input.is_empty() {
+            self.document = Some(view.active_id());
+        }
+        self.input.push_back(msg);
+    }
+    /// Another tab came to the front by itself. What was typed before that goes
+    /// into its own document.
+    fn leave_document(&mut self, view: &mut Workspace) {
+        let Some(document) = self.document.filter(|document| *document != view.active_id()) else { return };
+        self.document = None;
+        let mut typed = false;
+        for msg in std::mem::take(&mut self.input) {
+            let command = KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER;
+            let (id, text) = match msg {
+                Msg::Input(Event::Paste(text)) => ("edit.insert", Some(text)),
+                Msg::Input(Event::Key(key)) if !key.modifiers.intersects(command) => match key.code {
+                    KeyCode::Char(letter) => ("edit.insert", Some(letter.to_string())),
+                    KeyCode::Enter => ("edit.newline", None),
+                    KeyCode::Backspace => ("edit.backspace", None),
+                    KeyCode::Delete => ("edit.delete", None),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let args = CommandArgs { text, typed: true, ..Default::default() };
+            let own = view.view_mut(document).filter(|own| own.editor().is_some());
+            typed |= own.is_some_and(|own| own.execute(id, &args, 1).is_ok());
+        }
+        if typed {
+            let title = view.tab_title(document);
+            view.set_notice(format!("Your last keys went to {title}"));
+        }
     }
 }
 
@@ -313,7 +360,7 @@ fn run_workspace_with_terminal_init(
         let mut parked = Parked::default();
         let mut hold_draw = false;
         'events: loop {
-            let Ok(mut msg) = parked.next(wrap.as_ref()).map_or_else(|| rx.recv(), Ok) else {
+            let Ok(mut msg) = parked.next(view, wrap.as_ref()).map_or_else(|| rx.recv(), Ok) else {
                 document.begin_shutdown(Duration::from_secs(35)).map_err(std::io::Error::other)?;
                 break;
             };
@@ -337,6 +384,9 @@ fn run_workspace_with_terminal_init(
                     language_menu.is_some() || themes.is_open(),
                 );
                 let wrap_changed = wrap.as_mut().is_some_and(|host| host.sync(view, body, blocked));
+                let leaves_mode = settings.keymap == Preset::Vim
+                    && !keys.is_pending()
+                    && keys.mode() != kwil_core_commands::Mode::Normal;
                 if view.hex_active() || view.wrap_input_blocked() {
                     if let Some(host) = highlighting {
                         host.suspend_prepared();
@@ -350,8 +400,8 @@ fn run_workspace_with_terminal_init(
                 }
                 changed |= wrap_changed
                     | match msg {
-                        msg if !blocked && parked.takes(&msg, wrap.as_ref()) => {
-                            parked.input.push_back(msg);
+                        msg if !blocked && parked.takes(&msg, wrap.as_ref(), leaves_mode) => {
+                            parked.park(msg, view);
                             false
                         }
                         Msg::DocumentReady => {
@@ -610,7 +660,6 @@ fn run_workspace_with_terminal_init(
                                 if let Some(host) = wrap {
                                     host.cancel();
                                 }
-                                parked.input.clear();
                                 keys.cancel_pending();
                                 view.set_notice("Wrapped movement cancelled".into());
                             }
@@ -1093,7 +1142,7 @@ fn run_workspace_with_terminal_init(
                 if exiting || batch >= 64 {
                     break;
                 }
-                match parked.next(wrap.as_ref()).map_or_else(|| rx.try_recv(), Ok) {
+                match parked.next(view, wrap.as_ref()).map_or_else(|| rx.try_recv(), Ok) {
                     Ok(next) => msg = next,
                     Err(_) => break,
                 }
@@ -2765,7 +2814,7 @@ fn resolve_bounded_wrap(
 }
 fn resolve_wrap(
     view: &mut Workspace,
-    runtime: Option<&mut wrap_ui::Runtime>,
+    mut runtime: Option<&mut wrap_ui::Runtime>,
     intent: KeyResult,
     at: std::time::Duration,
     preset: Preset,
@@ -2787,6 +2836,12 @@ fn resolve_wrap(
             }
         }
         return KeyResult::Changed(true);
+    }
+    if matches!(&intent, KeyResult::Format(_) | KeyResult::BodyInvoke(..) | KeyResult::BodyExecute(..))
+        && let Some(runtime) = &mut runtime
+    {
+        // A step that failed stays undone, and what is typed next is typed.
+        runtime.drop_failed();
     }
     if matches!(&intent, KeyResult::Format(_)) {
         let refusal = if view.wrap_input_blocked() {
