@@ -6,15 +6,18 @@ folder on the window do the same. The terminal frontend asks for the path.
 While a folder is open, its files are listed at the left of the text. Without an
 open folder there is no list, so a single file looks like before.
 
-- A click opens a file, or opens and closes a folder. The file you are editing
-  is highlighted.
+- A click on a file opens it, and you can type at once. A click on a folder opens
+  or closes it, and the keyboard stays in the list. The file you are editing is
+  highlighted.
 - **Toggle Folder List** (**Ctrl+B** in the VS Code preset) hides and shows the
   list. It changes the setting `folder.show_list`, so the choice is kept.
   Opening a folder always shows the list.
-- The list has the keyboard after a click and when the command shows it. Up and
-  Down move, Right opens a folder, Left closes it or goes to the folder above,
-  Enter opens a file and continues in the text, Tab and Esc return to the text.
-  Meanwhile no key changes the text. Shortcuts such as saving still work.
+- The list has the keyboard after a click on a folder and when the command shows
+  it. Up and Down move, Right opens a folder, Left closes it or goes to the folder
+  above, Enter opens a file and continues in the text, Tab and Esc return to the
+  text. Meanwhile no key changes the text. Shortcuts such as saving still work.
+- Whatever brings another tab to the front, such as a new file or the file finder,
+  also gives it the keyboard.
 - Drag the right edge to change the width; Kwil remembers it.
 - With vertical tabs, the list shares their column, below the tabs.
 - **Close Folder** closes the list; open files stay open.

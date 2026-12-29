@@ -60,8 +60,8 @@ impl App {
     }
     pub(super) fn surface_at(&self, point: (usize, usize)) -> Layer {
         let surface = TOP_DOWN.into_iter().find(|surface| self.surface_takes(*surface, point)).unwrap_or(Layer::Page);
-        // A drag that began in the text keeps the pointer, also over the search.
-        if surface == Layer::Search && self.selecting { Layer::Page } else { surface }
+        // A drag that began in the text keeps the pointer, also over the panels.
+        if matches!(surface, Layer::Search | Layer::Folder) && self.selecting { Layer::Page } else { surface }
     }
     /// Something is open above the search surface, over it or beside it.
     pub(super) fn search_covered(&self) -> bool {
@@ -169,6 +169,9 @@ mod tests {
             assert!(app.folder.hover.is_some());
             assert!(app.folder_mouse() && app.folder.drag.take().is_some(), "without a cover the edge can be dragged");
         }
+        app.selecting = true;
+        assert_eq!(app.surface_at(app.pointer), Layer::Page, "a selection goes on over the list");
+        app.selecting = false;
         app.folder.list.close();
         document_ui::fixtures::settle_app(app);
     }

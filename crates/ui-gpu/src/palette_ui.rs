@@ -379,6 +379,8 @@ impl App {
                 }
             }
             PaletteAction::OpenFile(path) => {
+                // Also when the file is in front already.
+                self.folder_focus(false);
                 if let Err(error) = self.view.open_path(path) {
                     self.view.set_notice(error.to_string());
                 }
@@ -386,6 +388,7 @@ impl App {
                 self.apply(Damage { full: true, status: true, ..Default::default() });
             }
             PaletteAction::ActivateTab(id) => {
+                self.folder_focus(false);
                 if !self.view.activate(kwil_view_model::SessionDocumentId(id)) {
                     self.view.set_notice("Palette tab was closed".into());
                 }

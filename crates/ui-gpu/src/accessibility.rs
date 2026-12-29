@@ -1406,6 +1406,7 @@ impl App {
                         }
                         Target::Tab(id) => {
                             self.view.activate(id);
+                            self.folder_focus(false);
                             self.sync_file_ui();
                             self.close_search();
                             self.view.checkpoint_session();

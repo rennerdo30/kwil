@@ -48,6 +48,8 @@ struct BinaryFlight {
     path: PathBuf,
     phase: BinaryPhase,
     return_to: Option<DocumentId>,
+    /// Asked for as a file: a folder of that name is not opened instead.
+    file_only: bool,
     preview_ready: bool,
 }
 #[derive(Default)]
@@ -260,6 +262,8 @@ struct FileFlow {
     folder: Option<PathBuf>,
     /// The user opened a folder, other than one that came back with the session.
     folder_opened: bool,
+    /// A listed file turned out to be a folder.
+    folder_outdated: bool,
     live_document_metadata: Option<crate::visual_rows::MetadataReservation>,
     document_budget: Option<crate::visual_rows::AllocationBudget>,
     // Bound shutdown keeps the actual sender alive, but ordinary pumps must
@@ -1848,6 +1852,16 @@ impl Workspace {
         Ok(id)
     }
 
+    /// Open a file from the folder list. If a folder has its name by now, that
+    /// folder does not take the place of the open one.
+    pub fn open_listed_file(&mut self, path: PathBuf) -> io::Result<DocumentId> {
+        let id = self.open_path(path)?;
+        if let Some(flight) = self.binary.flights.get_mut(&id) {
+            flight.file_only = true;
+        }
+        Ok(id)
+    }
+
     /// Native watch invalidation. Reuse checked open and its existing worker
     /// disposal lane; dirty editors and all in-flight operations are preserved.
     pub fn reload_log(&mut self) -> io::Result<()> {
@@ -2448,6 +2462,8 @@ impl Workspace {
         let mut damage = Damage { status: true, ..Default::default() };
         match result {
             DocumentResult::FolderReady(result) => match result {
+                // Said when its placeholder is gone, in `checked_opened`.
+                Ok(root) if self.binary.flights.values().any(|flight| flight.file_only && flight.path == root) => {}
                 Ok(root) => {
                     self.set_notice(String::new());
                     // The same folder again keeps what is expanded in it.
@@ -3451,6 +3467,7 @@ impl Workspace {
         self.binary.flights.insert(
             id,
             BinaryFlight {
+                file_only: false,
                 ticket,
                 path: path.clone(),
                 phase: BinaryPhase::Opening,
@@ -3613,6 +3630,10 @@ impl Workspace {
                 }
                 if self.views.is_empty() {
                     self.open(View::new(None)).expect("cancelled placeholder leaves tab capacity");
+                }
+                if flight.file_only && matches!(flight.phase, BinaryPhase::Opening) {
+                    self.files.folder_outdated = true;
+                    self.set_notice("This is a folder by now, not a file".into());
                 }
                 self.refresh_save_destinations();
                 self.checkpoint_session();

@@ -14,6 +14,7 @@ const MIN_DIP: f64 = 120.0;
 /// Rows of the list that vertical tabs always leave visible, header included.
 const MIN_ROWS: usize = 4;
 const SHOW_LIST: &str = "folder.show_list";
+const NOT_FOR_THE_TEXT: &str = "The folder list has the keyboard. Press Tab to go to the text";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Target {
@@ -39,6 +40,8 @@ pub(super) struct Host {
     /// The key that gave the keyboard to the text. Until it is released, its
     /// repetitions would edit the text.
     leaving: Option<Key>,
+    /// The tab that was active at the last sync.
+    active: Option<kwil_view_model::SessionDocumentId>,
     current: Option<PathBuf>,
     scroll: usize,
     visible: usize,
@@ -60,6 +63,7 @@ impl Host {
             painted: None,
             reveal: false,
             leaving: None,
+            active: None,
             current: None,
             scroll: 0,
             visible: 1,
@@ -80,7 +84,8 @@ enum Scope {
 }
 fn scope(id: &str) -> Scope {
     match id.split_once('.').map_or(id, |(group, _)| group) {
-        _ if matches!(id, "navigation.goToLine" | "view.logFilters") => Scope::Body,
+        // Find is a prompt of its own in the hex view.
+        _ if matches!(id, "navigation.goToLine" | "search.find" | "view.logFilters") => Scope::Body,
         "compare" | "log" => Scope::Body,
         _ if matches!(id, "search.replaceAll" | "search.replaceNext") => Scope::Text,
         "commandLine" | "file" | "search" | "settings" | "theme" | "update" | "view" => Scope::Window,
@@ -295,7 +300,15 @@ impl App {
             self.folder.scroll = 0;
             self.folder_redraw();
         }
-        let current = self.view.tab_path(self.view.active_id());
+        if self.view.take_folder_outdated() {
+            self.folder.list.refresh();
+        }
+        // Whatever opened or chose another tab: typing belongs to it now.
+        let active = self.view.active_id();
+        if self.folder.active.replace(active) != Some(active) {
+            self.folder_focus(false);
+        }
+        let current = self.view.tab_path(active);
         if self.folder.current != current {
             if let Some(path) = &current {
                 self.folder.list.saved(path);
@@ -320,19 +333,27 @@ impl App {
             return;
         }
         self.folder.focused = focused;
+        // A key sequence does not go on in another place.
+        if let Some(keys) = &mut self.keys {
+            keys.cancel_pending();
+        }
         if focused {
             self.search_unfocus();
             self.folder.revealed = None;
-            // The rest of a key sequence would arrive after the keyboard is back.
-            if let Some(keys) = &mut self.keys {
-                keys.cancel_pending();
-            }
+        } else if self.view.notice() == NOT_FOR_THE_TEXT {
+            let damage = self.view.set_notice(String::new());
+            self.apply(damage);
         }
         self.folder_redraw();
+        // The hex view closes its prompt when the keyboard goes elsewhere. Told
+        // later, it would close one that opens now, and digits would be bytes.
+        if self.view.hex_active() {
+            self.apply(Damage::default());
+        }
     }
-    fn folder_activate(&mut self, row: usize, to_text: bool) {
+    fn folder_activate(&mut self, row: usize) {
         match self.folder.list.activate(row) {
-            Outcome::Open(path) => self.folder_open_file(path, to_text),
+            Outcome::Open(path) => self.folder_open_file(path),
             outcome => self.folder_folded(outcome),
         }
     }
@@ -349,6 +370,11 @@ impl App {
     pub(super) fn folder_admits(&mut self, id: &str, by_key: bool) -> bool {
         let scope = scope(id);
         if scope == Scope::Text && by_key && self.folder_has_keys() {
+            // Undo or paste that does nothing would look like a fault.
+            if id.starts_with("edit.") {
+                let damage = self.view.set_notice(NOT_FOR_THE_TEXT.into());
+                self.apply(damage);
+            }
             return false;
         }
         if scope != Scope::Window {
@@ -356,13 +382,14 @@ impl App {
         }
         true
     }
-    fn folder_open_file(&mut self, path: PathBuf, to_text: bool) {
-        if let Err(error) = self.view.open_path(path) {
+    /// Open a listed file and go on in its text.
+    fn folder_open_file(&mut self, path: PathBuf) {
+        if let Err(error) = self.view.open_listed_file(path) {
             self.view.set_notice(format!("Open failed: {error}"));
         }
         // The comparison would cover the file.
         self.view.compare.close();
-        self.folder_focus(!to_text);
+        self.folder_focus(false);
         self.sync_file_ui();
         self.apply(Damage { full: true, status: true, ..Default::default() });
     }
@@ -379,8 +406,17 @@ impl App {
         // Shift+F10 asks for a menu, and the only one there is belongs to the text.
         let text_menu = self.mods.shift_key() && event.logical_key == Key::Named(NamedKey::F10);
         let shortcut = self.mods.control_key() || self.mods.super_key() || self.mods.alt_key();
-        if shortcut || input::is_function_key(&event.logical_key) && !text_menu {
+        // The last key of Ctrl+K S is a letter.
+        let sequence = matches!(event.logical_key, Key::Character(_))
+            && self.keys.as_ref().is_some_and(kwil_core_commands::keymap::KeymapEngine::in_sequence);
+        if shortcut || sequence || input::is_function_key(&event.logical_key) && !text_menu {
             return false;
+        }
+        // Any other key ends a sequence; one like Ctrl alone is part of the next.
+        if input::chord(&event.logical_key, self.mods).is_some()
+            && let Some(keys) = &mut self.keys
+        {
+            keys.cancel_pending();
         }
         let page = self.folder.visible as isize;
         match event.logical_key {
@@ -395,7 +431,7 @@ impl App {
                 self.folder_folded(outcome);
             }
             Key::Named(NamedKey::Enter) if !event.repeat => {
-                self.folder_activate(self.folder.list.selected(), true);
+                self.folder_activate(self.folder.list.selected());
                 self.folder.leaving = Some(event.logical_key.clone());
             }
             Key::Named(NamedKey::Tab | NamedKey::Escape) => {
@@ -418,10 +454,7 @@ impl App {
             return false;
         }
         match self.folder_target(self.pointer) {
-            Some(Target::Row(row)) => {
-                self.folder_focus(true);
-                self.folder_activate(row, false);
-            }
+            Some(Target::Row(row)) => self.folder_press(row),
             Some(Target::Edge) => {
                 let area = self.folder.painted.expect("painted list");
                 self.folder.drag = Some(area.x + area.w - self.pointer.0);
@@ -499,9 +532,22 @@ impl App {
         self.folder_focus(true);
         self.folder_redraw();
     }
+    /// A click: a file opens and gets the keyboard, so that typing can go on at
+    /// once; on a folder the keyboard stays in the list.
     pub(super) fn folder_press(&mut self, row: usize) {
         self.folder_focus(true);
-        self.folder_activate(row, false);
+        self.folder_activate(row);
+    }
+    /// The place of the list in this frame. Another one than in the last frame
+    /// repaints the whole window; without one nothing of the list is waiting.
+    pub(super) fn folder_frame(&mut self) -> Option<Rect> {
+        let area = self.folder_area();
+        if self.folder.painted != area {
+            self.folder.painted = area;
+            self.pending.full = true;
+        }
+        self.folder.dirty &= area.is_some();
+        area
     }
 }
 
@@ -604,18 +650,21 @@ mod tests {
         let area = paint(&mut app);
         assert_eq!((app.layout().body.x, app.body_area().x), (area.w, area.w), "the text moves right");
         assert_eq!(app.folder.list.title(), "project");
-        // A click opens a folder or a file; the keyboard stays in the list.
+        // A click opens a folder, and the keyboard stays in the list.
         click(&mut app, &source);
         until(&mut app, &rx, |app| listed(app, &a));
+        assert!(app.folder_has_keys());
         assert_eq!(
             app.view.open_folder_state().unwrap().expanded,
             std::slice::from_ref(&source),
             "remembered in the session"
         );
+        // A click on a file opens it, and typing goes on in its text.
         click(&mut app, &b);
         until(&mut app, &rx, |app| active(app).as_ref() == Some(&b));
-        assert!(app.folder.focused);
+        assert!(!app.folder.focused);
         assert_eq!(app.folder.current.as_ref(), Some(&b), "the open file is the highlighted one");
+        app.folder_focus(true);
         let revision = app.view.editor().unwrap().document().revision();
         text(&mut app, "x");
         press(&mut app, Key::Named(NamedKey::Backspace), None, ModifiersState::CONTROL);
@@ -697,7 +746,7 @@ mod tests {
         worker_stop(app, rx, root);
     }
 
-    /// Opens `b.txt` of a project from the list, which keeps the keyboard.
+    /// Opens `b.txt` of a project from the list, which then has the keyboard.
     fn focused_list() -> (App, std::sync::mpsc::Receiver<UserEvent>, PathBuf, PathBuf) {
         let (mut app, rx, root) = worker_host("");
         let project = project(&root);
@@ -706,8 +755,179 @@ mod tests {
         until(&mut app, &rx, |app| listed(app, &b));
         click(&mut app, &b);
         until(&mut app, &rx, |app| active(app).as_ref() == Some(&b));
+        app.folder_focus(true);
         assert!(app.folder_has_keys());
         (app, rx, root, b)
+    }
+    fn control(app: &mut App, key: &str) {
+        press(app, Key::Character(key.into()), None, ModifiersState::CONTROL);
+    }
+    /// Typed letters arrive in the active text.
+    fn typing_arrives(app: &mut App, rx: &std::sync::mpsc::Receiver<UserEvent>, after: &str) {
+        until(app, rx, |app| app.view.editor().is_some_and(|editor| !editor.has_pending_edit_receipt()));
+        let length = |app: &App| app.view.editor().unwrap().document().snapshot().len();
+        let before = length(app);
+        text(app, "hi");
+        assert_eq!(length(app), before + 2, "{after}");
+        app.view.sync_all();
+        until(app, rx, |app| !app.view.editor().unwrap().has_pending_edit_receipt());
+    }
+
+    #[test]
+    fn typing_goes_to_whatever_was_opened_or_chosen_from_the_list() {
+        use kwil_core_commands::palette::PaletteAction;
+        let (mut app, rx, root, b) = focused_list();
+        let a = root.join("project/src/a.rs");
+        let first = app.view.session().tabs()[0].id.0;
+        type Step = (&'static str, Box<dyn Fn(&mut App)>);
+        let open = |path: &Path| {
+            let path = path.to_owned();
+            Box::new(move |app: &mut App| app.palette_action(PaletteAction::OpenFile(path.clone())))
+        };
+        let steps: Vec<Step> = vec![
+            ("Ctrl+N", Box::new(|app| control(app, "n"))),
+            ("File > New", Box::new(|app| app.run_menu_command(None, "file.new"))),
+            ("a file from the finder", open(&a)),
+            ("the same file again", open(&a)),
+            ("a tab from the palette", Box::new(move |app| app.palette_action(PaletteAction::ActivateTab(first)))),
+            ("the same tab again", Box::new(move |app| app.palette_action(PaletteAction::ActivateTab(first)))),
+            ("Ctrl+Tab", Box::new(|app| press(app, Key::Named(NamedKey::Tab), None, ModifiersState::CONTROL))),
+            ("a click in the list", Box::new(move |app| click(app, &b))),
+        ];
+        for (name, step) in steps {
+            app.folder_focus(true);
+            paint(&mut app);
+            assert!(app.folder_has_keys(), "{name}");
+            step(&mut app);
+            typing_arrives(&mut app, &rx, name);
+        }
+        app.view.file_command("file.saveAll").unwrap();
+        app.view.cancel_file_prompt();
+        until(&mut app, &rx, |app| !app.view.file_saves_pending());
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn the_prompts_of_the_hex_view_open_from_the_list_and_take_what_is_typed() {
+        let (mut app, rx, root) = worker_host("");
+        let project = project(&root);
+        let bytes = project.join("data.bin");
+        std::fs::write(&bytes, [0_u8; 512]).unwrap();
+        app.view.open_folder(project.clone()).unwrap();
+        until(&mut app, &rx, |app| listed(app, &bytes));
+        app.view.open_hex_path(bytes.clone(), 20).unwrap();
+        let idle = |app: &App| !app.view.document_busy(app.view.active_id()) && app.view.recovery_notice().is_none();
+        until(&mut app, &rx, |app| app.view.hex_active() && idle(app));
+        paint(&mut app);
+        let prompt = |app: &App| app.view.hex_session().is_some_and(|session| session.prompt_open());
+        let goto: fn(&mut App) = |app| control(app, "g");
+        let menu: fn(&mut App) = |app| app.run_menu_command(None, "navigation.goToLine");
+        let find: fn(&mut App) = |app| control(app, "f");
+        for (name, open, typed) in
+            [("Ctrl+G", goto, "0x1f"), ("Go to Line in the menu", menu, "0x1f"), ("Ctrl+F", find, "00")]
+        {
+            app.folder_focus(true);
+            assert!(app.folder_has_keys() && app.hex_body_blocked());
+            open(&mut app);
+            assert!(prompt(&app), "{name}");
+            app.apply(Damage::default());
+            assert!(prompt(&app), "{name}: it also stays open");
+            text(&mut app, typed);
+            named(&mut app, NamedKey::Enter, false);
+            until(&mut app, &rx, idle);
+            if typed == "0x1f" {
+                assert_eq!(app.view.hex_session().unwrap().view().cursor(), 0x1f, "{name}");
+            }
+            named(&mut app, NamedKey::Escape, false);
+            named(&mut app, NamedKey::Home, false);
+            assert!(!app.view.tab_dirty(app.view.active_id()), "{name}: no byte was typed over");
+        }
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn a_key_sequence_ends_when_the_keyboard_changes_place() {
+        let (mut app, rx, root, _) = focused_list();
+        let bind = |keys: &str, command: &str| kwil_core_commands::Binding {
+            keys: keys.into(),
+            command: command.into(),
+            context: None,
+            mode: None,
+        };
+        let bindings = [bind("ctrl+k m", "edit.deleteLine"), bind("ctrl+k j", "theme.select")];
+        let preset = kwil_core_commands::Preset::VsCode;
+        app.keys = Some(kwil_core_commands::keymap::KeymapEngine::new(preset, &bindings).unwrap());
+        let body = |app: &App| app.view.editor().unwrap().document().snapshot().len();
+        // From the list to the text, and from the text to the list and back.
+        control(&mut app, "k");
+        named(&mut app, NamedKey::Escape, false);
+        text(&mut app, "m");
+        assert_eq!(body(&app), 3, "a letter, not the end of a sequence");
+        control(&mut app, "k");
+        app.folder_focus(true);
+        named(&mut app, NamedKey::Tab, false);
+        text(&mut app, "m");
+        assert_eq!(body(&app), 4);
+        // In the list it works as anywhere, except for the text.
+        app.folder_focus(true);
+        control(&mut app, "k");
+        text(&mut app, "j");
+        assert!(app.themes.is_open());
+        app.palette_input(kwil_view_model::palette_session::PaletteInput::Cancel);
+        control(&mut app, "k");
+        text(&mut app, "m");
+        assert_eq!((body(&app), app.view.notice()), (4, NOT_FOR_THE_TEXT), "and it says why nothing happens");
+        control(&mut app, "k");
+        named(&mut app, NamedKey::ArrowDown, false);
+        text(&mut app, "j");
+        assert!(!app.keys.as_ref().unwrap().in_sequence(), "a key of the list ends it");
+        named(&mut app, NamedKey::Escape, false);
+        assert_eq!(app.view.notice(), "", "the hint goes with the keyboard");
+        app.view.sync_all();
+        until(&mut app, &rx, |app| !app.view.editor().unwrap().has_pending_edit_receipt());
+        app.view.file_command("file.save").unwrap();
+        until(&mut app, &rx, |app| !app.view.editor().unwrap().document().is_dirty());
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn a_listed_file_that_became_a_folder_does_not_replace_the_open_one() {
+        let (mut app, rx, root, b) = focused_list();
+        let project = root.join("project");
+        let turned = project.join("turned");
+        std::fs::write(&turned, "x").unwrap();
+        app.folder.list.refresh();
+        until(&mut app, &rx, |app| listed(app, &turned));
+        std::fs::remove_file(&turned).unwrap();
+        std::fs::create_dir(&turned).unwrap();
+        let (row, tabs) = (row_of(&app.folder, &turned), app.view.session().tabs().len());
+        app.folder.list.select(row);
+        named(&mut app, NamedKey::Enter, false);
+        let folder = |row: &Row| row.path == turned && matches!(row.kind, RowKind::Folder { .. });
+        until(&mut app, &rx, |app| app.folder.list.rows().iter().any(folder));
+        until(&mut app, &rx, |app| app.view.session().tabs().len() == tabs);
+        assert_eq!(app.view.open_folder_state().unwrap().root, project);
+        assert_eq!(active(&app).as_ref(), Some(&b));
+        assert!(app.view.notice().contains("a folder by now"), "{}", app.view.notice());
+        // The same path opened by the user is a folder like any other.
+        app.view.open_path(turned.clone()).unwrap();
+        until(&mut app, &rx, |app| app.view.open_folder_state().unwrap().root == turned);
+        until(&mut app, &rx, |app| app.view.session().tabs().len() == tabs);
+        worker_stop(app, rx, root);
+    }
+
+    #[test]
+    fn a_list_without_room_waits_for_no_frame() {
+        let (mut app, rx, root, _) = focused_list();
+        app.folder_frame();
+        app.pending = Damage::default();
+        app.folder.dirty = true;
+        assert!(app.folder_frame().is_some() && app.folder.dirty && !app.pending.full, "the list paints itself");
+        app.size.1 = 150;
+        app.folder.dirty = true;
+        assert_eq!(app.folder_frame(), None);
+        assert!(!app.folder.dirty && app.pending.full, "the text takes its place, and then nothing is left to paint");
+        worker_stop(app, rx, root);
     }
 
     #[test]
@@ -847,6 +1067,7 @@ mod tests {
         app.view.open_folder(project.clone()).unwrap();
         until(&mut app, &rx, |app| listed(app, &log));
         let step = |app: &mut App, beside: &str| {
+            app.folder_focus(true);
             assert!(app.folder_has_keys(), "{beside}");
             app.folder.list.select(0);
             named(app, NamedKey::ArrowDown, false);
@@ -866,9 +1087,9 @@ mod tests {
         click(&mut app, &log);
         until(&mut app, &rx, |app| active(app).as_ref() == Some(&log));
         // The log filter takes the keyboard when it opens and gives it to a click.
+        app.folder_focus(true);
         app.run_menu_command(None, "log.filter");
         assert!(app.logs.is_open() && !app.folder.focused);
-        app.folder_focus(true);
         step(&mut app, "log filter");
         app.close_logs();
         worker_stop(app, rx, root);

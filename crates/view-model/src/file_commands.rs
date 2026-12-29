@@ -85,6 +85,10 @@ impl Workspace {
     pub fn take_folder_opened(&mut self) -> bool {
         std::mem::take(&mut self.files.folder_opened)
     }
+    /// True once after a listed file turned out to be a folder.
+    pub fn take_folder_outdated(&mut self) -> bool {
+        std::mem::take(&mut self.files.folder_outdated)
+    }
     /// The open folder, saved and restored with the session.
     pub fn open_folder_state(&self) -> Option<&OpenFolder> {
         self.session.folder()

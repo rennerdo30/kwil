@@ -2968,13 +2968,7 @@ impl App {
             self.search_area = None;
             self.pending.full = true;
         }
-        let folder = self.folder_area();
-        if self.folder.painted != folder {
-            self.folder.painted = folder;
-            self.pending.full = true;
-        }
-        // Without a list on the screen there is nothing to paint.
-        self.folder.dirty &= folder.is_some();
+        let folder = self.folder_frame();
         let rows = self.text_rows();
         let view_rows = self.content_rows();
         if view_rows != self.view.rows() {
