@@ -4,9 +4,7 @@ use crate::{
     Workspace,
     highlighting::*,
     language_selection::{AcceptedLanguageMappings, LanguagePicker, LanguageStatus},
-    visual_rows::{
-        AtomKind, BodyOwner, LayoutKey, LayoutPage, MAX_SYNTAX_BYTES, MAX_SYNTAX_WINDOWS, TopAnchor, WrapError,
-    },
+    visual_rows::{AtomKind, BodyOwner, LayoutKey, LayoutPage, MAX_SYNTAX_WINDOWS, TopAnchor, VisualRow, WrapError},
     wrap_host::WrapHostContext,
 };
 use std::{
@@ -296,7 +294,7 @@ impl HighlightSession {
             self.pending.push_back(0..0);
         }
         // Rows on screen keep their colours through an edit or a scroll step;
-        // `scroll_prepared` and `painted_without_result` keep this map in step.
+        // `scroll_prepared` and `painted_prepared` keep this map in step.
         let window = |identity: &Identity| {
             identity.prepared.map(|prepared| (prepared.key.geometry, prepared.key.source.incarnation))
         };
@@ -392,14 +390,31 @@ impl HighlightSession {
                 .collect();
         }
     }
-    /// These rows were painted. Without the complete result of this page they
-    /// have no colours yet and are painted again when it arrives.
-    pub fn painted_without_result(&mut self, rows: &[usize]) {
-        if self.in_flight || self.rejected.is_some() || !self.pending.is_empty() {
-            for row in rows {
+    /// All colours of this page are here.
+    pub fn prepared_complete(&self, view: &Workspace, page: &LayoutPage, current: WrapHostContext) -> bool {
+        self.prepared_key(view, page, current).is_some()
+            && !self.in_flight
+            && self.rejected.is_none()
+            && self.pending.is_empty()
+    }
+    /// These rows were painted. Those whose colours are not all here yet are
+    /// painted again when they arrive. A page whose request is not even
+    /// accepted yet has no colours either.
+    pub fn painted_prepared(&mut self, view: &Workspace, page: &LayoutPage, current: WrapHostContext, rows: &[usize]) {
+        let known = self.prepared_key(view, page, current).is_some();
+        for row in rows {
+            if !known || page.rows().get(*row).is_none_or(|row| !self.has_colours(row)) {
                 self.painted.remove(&(*row as u64));
             }
         }
+    }
+    /// The results of every syntax window this row reaches into are here.
+    fn has_colours(&self, row: &VisualRow) -> bool {
+        let touches = |window: &&Range<usize>| {
+            window.end as u64 > row.source_coverage.start && (window.start as u64) < row.source_coverage.end
+        };
+        let windows = self.identity.iter().flat_map(|identity| &identity.windows);
+        windows.filter(touches).all(|window| self.results.iter().any(|result| result.highlights.requested == *window))
     }
 
     /// Admission refusal is explicit; it never becomes a partial syntax page.
@@ -460,23 +475,29 @@ impl HighlightSession {
             if result.key == key {
                 self.last_detection = Some(result.detection);
                 self.results.retain(|result| result.key == key);
+                let new = result.highlights.requested.clone();
                 self.results.push(result);
                 for (row, metadata) in page.rows().iter().enumerate() {
-                    let mut styles = Vec::new();
+                    let line = metadata.source_coverage.start as usize..metadata.source_coverage.end as usize;
+                    // A row that reaches into the next window waits for all of its colours.
+                    if new.end <= line.start || new.start >= line.end || !self.has_colours(metadata) {
+                        continue;
+                    }
+                    let atoms = page.atoms(row);
+                    let mut styles: Vec<(Range<usize>, _)> = Vec::new();
                     for result in &self.results {
-                        let requested = &result.highlights.requested;
-                        if requested.end as u64 <= metadata.source_coverage.start
-                            || requested.start as u64 >= metadata.source_coverage.end
-                        {
-                            continue;
-                        }
-                        for atom in page.atoms(row).iter().filter(|atom| atom.kind != AtomKind::Opaque) {
-                            let spans = &result.highlights.spans;
-                            let first = spans.partition_point(|span| span.range.end as u64 <= atom.source.start);
-                            for span in
-                                spans[first..].iter().take_while(|span| (span.range.start as u64) < atom.source.end)
-                            {
-                                styles.push((usize::from(atom.cells.start)..usize::from(atom.cells.end), span.class));
+                        let spans = &result.highlights.spans;
+                        let first = spans.partition_point(|span| span.range.end <= line.start);
+                        for span in spans[first..].iter().take_while(|span| span.range.start < line.end) {
+                            let Some(cells) = atoms.cells_of(span.range.start as u64..span.range.end as u64) else {
+                                continue;
+                            };
+                            let cells = usize::from(cells.start)..usize::from(cells.end);
+                            match styles.last_mut() {
+                                Some((last, class)) if *class == span.class && last.end == cells.start => {
+                                    last.end = cells.end;
+                                }
+                                _ => styles.push((cells, span.class)),
                             }
                         }
                     }
@@ -768,7 +789,7 @@ fn prepared_windows(page: &LayoutPage) -> Result<Vec<Range<usize>>, WrapError> {
         let start = usize::try_from(range.start).map_err(|_| WrapError::Admission("syntax offset overflow"))?;
         let end = usize::try_from(range.end).map_err(|_| WrapError::Admission("syntax offset overflow"))?;
         bytes = bytes.checked_add(end - start).ok_or(WrapError::Admission("syntax size overflow"))?;
-        if bytes > MAX_SYNTAX_BYTES || windows.last().is_some_and(|previous: &Range<usize>| previous.end > start) {
+        if bytes > page.syntax_limit() || windows.last().is_some_and(|previous: &Range<usize>| previous.end > start) {
             return Err(WrapError::Admission("prepared syntax windows exceed admission"));
         }
         windows.push(start..end);
@@ -777,15 +798,17 @@ fn prepared_windows(page: &LayoutPage) -> Result<Vec<Range<usize>>, WrapError> {
     // prefix when the page could not admit every non-opaque atom for syntax.
     let mut window = 0;
     for row in 0..page.rows().len() {
-        for atom in page.atoms(row).iter().filter(|atom| atom.kind != AtomKind::Opaque) {
-            while window < windows.len() && windows[window].end as u64 <= atom.source.start {
-                window += 1;
-            }
-            if windows
-                .get(window)
-                .is_none_or(|range| range.start as u64 > atom.source.start || (range.end as u64) < atom.source.end)
-            {
-                return Err(WrapError::Admission("prepared syntax omits normal atom coverage"));
+        for stretch in page.atoms(row).stretches().filter(|stretch| stretch.kind != AtomKind::Opaque) {
+            // Windows touch each other where one of them is full.
+            let mut at = stretch.source.start;
+            while at < stretch.source.end {
+                while window < windows.len() && windows[window].end as u64 <= at {
+                    window += 1;
+                }
+                let Some(range) = windows.get(window).filter(|range| range.start as u64 <= at) else {
+                    return Err(WrapError::Admission("prepared syntax omits normal atom coverage"));
+                };
+                at = range.end as u64;
             }
         }
     }
@@ -959,7 +982,9 @@ mod tests {
         let mut changed = Vec::new();
         while host.in_flight || !host.pending.is_empty() || host.rejected.is_some() {
             events.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap();
-            changed.extend(host.worker_ready_prepared(view, page, current));
+            let rows = host.worker_ready_prepared(view, page, current);
+            host.painted_prepared(view, page, current, &rows);
+            changed.extend(rows);
         }
         changed
     }
@@ -1005,6 +1030,43 @@ mod tests {
         let keywords = spans.iter().filter(|span| span.class == Class::Keyword).count();
         assert!(keywords >= 4, "fn, for, in and the inserted fn: {spans:?}");
         host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn colours_after_a_letter_change_the_row_it_was_typed_in() {
+        // A page in one syntax window, and one that needs several.
+        // The letter shifts the colours behind it. The space at the end of its
+        // line shifts none, and still the row was painted without them.
+        for ((lines, columns, repeat), typed) in
+            [(40, 90, 1), (110, 900, 30)].into_iter().flat_map(|page| ["x", " "].map(|typed| (page, typed)))
+        {
+            let part = |n: usize| format!("value_{n} + call_{n}(\"text {n}\", {n}) + ").repeat(repeat);
+            let body: String = (0..lines).map(|n| format!("    let v = {}0;\n", part(n))).collect();
+            let code = format!("fn main() {{\n{body}}}\n");
+            let (mut view, mut host, events, mut current, page) =
+                prepared_fixture(&code, columns, 2 * lines as u16 + 10);
+            assert_eq!(page.syntax_windows().len() > 1, repeat > 1, "{:?}", page.syntax_windows());
+            host.set_language_choice(&view, view.active_id(), LanguageChoice::Explicit(Language::Rust));
+            host.update_prepared(&view, &page, current);
+            assert!(!host.prepared_complete(&view, &page, current));
+            // Painted before the colours were there: every row with some comes back.
+            host.painted_prepared(&view, &page, current, &(0..page.rows().len()).collect::<Vec<_>>());
+            assert!(drain_prepared(&mut host, &view, &events, current, &page).len() >= lines + 2);
+            assert!(host.prepared_complete(&view, &page, current));
+            let word = code.find("value_7").unwrap();
+            let end = word + code[word..].find('\n').unwrap();
+            let at = if typed == "x" { word } else { end } as u64;
+            view.editor_mut().unwrap().set_cursors(vec![crate::Cursor::caret(at)], 0).unwrap();
+            view.execute("edit.insert", &CommandArgs { text: Some(typed.into()), ..Default::default() }, 1).unwrap();
+            current.key.source.revision = view.editor().unwrap().document().revision();
+            let page = prepared_page(&view, current, TopAnchor::default());
+            let row = page.source_to_screen(at, Default::default()).unwrap().row;
+            // The row is on screen before the highlighter has even seen the page.
+            host.painted_prepared(&view, &page, current, &[row]);
+            host.update_prepared(&view, &page, current);
+            assert_eq!(drain_prepared(&mut host, &view, &events, current, &page), [row], "after {typed:?}");
+            host.shutdown().unwrap();
+        }
     }
 
     #[test]

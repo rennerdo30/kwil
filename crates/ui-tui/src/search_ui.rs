@@ -1180,14 +1180,16 @@ mod tests {
             terminal
                 .draw(|frame| {
                     if let Some(wrap) = &self.wrap {
-                        let status = wrap.status(&self.view);
-                        tabs::draw_prepared(frame, &self.view, self.settings.tabs.layout, &[], true, Some(&status));
+                        let prepared = wrap.owns_body(&self.view);
+                        let status = prepared.then(|| wrap.status(&self.view));
+                        let layout = self.settings.tabs.layout;
+                        tabs::draw_prepared(frame, &self.view, layout, &[], prepared, status.as_deref());
                         if let Some(host) = wrap.host()
                             && let Some(key) = host.key()
                         {
                             host.draw(frame, &wrap_ui::Paint::empty(key));
                         }
-                        draw_prepared(frame, &mut self.host, &self.view, self.settings.tabs.layout, wrap.host(), true);
+                        draw_prepared(frame, &mut self.host, &self.view, layout, wrap.host(), prepared);
                     } else {
                         tabs::draw(frame, &self.view, self.settings.tabs.layout);
                         draw(frame, &mut self.host, &self.view, self.settings.tabs.layout);
@@ -1703,6 +1705,74 @@ mod tests {
         h.finish(); // typed document-worker settlement must precede disposal
     }
 
+    fn screen(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        let row = |y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        (0..buffer.area.height).map(|y| row(y) + "\n").collect()
+    }
+
+    #[test]
+    fn text_whose_page_cannot_be_built_is_drawn_and_edited_without_word_wrap() {
+        use kwil_view_model::visual_rows::MAX_SESSION_BYTES;
+        let text: String = (0..40).map(|line| format!("line {line} with words that wrap\n")).collect();
+        let mut h = Harness::new(&text);
+        h.enable_wrap();
+        let lent = h.budget.reserve_metadata(MAX_SESSION_BYTES - h.budget.retained_bytes() - 2048).unwrap();
+        h.render(60, 16);
+        h.until_stage("the text without word wrap", |h| !h.wrap.as_ref().unwrap().owns_body(&h.view));
+        assert!(h.wrap.as_mut().unwrap().take_refused() && !h.wrap.as_mut().unwrap().take_refused());
+        let shown = screen(&h.render(60, 16));
+        assert!(shown.contains("line 0 with words that wrap"), "{shown}");
+        assert_eq!(h.view.notice(), "Shown without word wrap: there is too much text for one screen");
+        // The text behaves as it does without word wrap.
+        h.press(KeyCode::Down, KeyModifiers::NONE);
+        h.press(KeyCode::Char('x'), KeyModifiers::NONE);
+        let shown = screen(&h.render(60, 16));
+        assert!(shown.contains("xline 1 with words that wrap") && shown.contains("line 2 with"), "{shown}");
+        // With the memory back, the next letter brings the wrapped rows.
+        drop(lent);
+        h.press(KeyCode::Char('y'), KeyModifiers::NONE);
+        h.until_stage("wrapped rows", |h| h.wrap.as_ref().unwrap().host().unwrap().page().is_some());
+        assert!(h.wrap.as_ref().unwrap().owns_body(&h.view) && h.view.line(0).is_none());
+        assert_eq!(h.view.notice(), "", "it does not say so any more");
+        assert!(screen(&h.render(60, 16)).contains("xyline 1"));
+        h.receipts();
+        h.finish();
+    }
+
+    #[test]
+    fn every_tab_shows_its_text_after_wrapping_has_failed_for_good() {
+        let mut h = Harness::new("the first text");
+        h.enable_wrap();
+        h.wrap.as_mut().unwrap().end();
+        assert!(screen(&h.render(60, 16)).contains("the first text"));
+        h.view.file_command("file.new").unwrap();
+        h.view.set_rows(12);
+        h.view.editor_mut().unwrap().settings.editor.word_wrap = true;
+        let args = CommandArgs { text: Some("the second text".into()), ..Default::default() };
+        h.view.execute("edit.insert", &args, 1).unwrap();
+        let shown = screen(&h.render(60, 16));
+        assert!(shown.contains("the second text"), "{shown}");
+        assert_eq!(h.view.notice(), "Shown without word wrap: something went wrong");
+        h.receipts();
+        h.finish();
+    }
+
+    #[test]
+    fn a_page_as_large_as_the_largest_terminal_is_drawn() {
+        let text = "full rows of ordinary words, \u{65e5}\u{672c}\u{8a9e} e\u{301}\t".repeat(12_000);
+        let mut h = Harness::new(&text);
+        h.enable_wrap();
+        let (width, height) = (1280, 290);
+        h.wrap_body = wrap_body_rect(&h.view, width, height, h.settings.tabs.layout);
+        h.sync_wrap();
+        h.until_stage("the largest page", |h| h.wrap.as_ref().unwrap().host().unwrap().page().is_some());
+        let shown = screen(&h.render(width, height));
+        assert!(shown.lines().skip(1).take(280).all(|line| line.contains("ordinary")), "every row has its text");
+        h.receipts();
+        h.finish();
+    }
+
     #[test]
     fn wrapped_keys_wait_for_a_motion_and_come_back_in_their_order() {
         let mut h = Harness::new(&"abcd".repeat(40));
@@ -1720,16 +1790,16 @@ mod tests {
         assert!(parked.takes(&escape, h.wrap.as_ref(), false), "Escape comes after the letters");
         parked.park(escape, &h.view, true);
         assert!(!parked.takes(&key(KeyCode::Esc), h.wrap.as_ref(), false), "pressed again it ends the wait");
-        assert!(parked.next(&mut h.view, h.wrap.as_ref()).is_none());
+        assert!(parked.next(&mut h.view, h.wrap.as_mut()).is_none());
         h.until_stage("the row below the screen", |h| {
             h.wrap.as_ref().unwrap().gate() == kwil_view_model::wrap_session::MutationGate::Allowed
         });
         for code in [KeyCode::Char('x'), KeyCode::Char('y'), KeyCode::Esc] {
-            let msg = parked.next(&mut h.view, h.wrap.as_ref()).expect("nothing is lost");
+            let msg = parked.next(&mut h.view, h.wrap.as_mut()).expect("nothing is lost");
             assert!(matches!(&msg, Msg::Input(crossterm::event::Event::Key(key)) if key.code == code));
             assert!(!parked.takes(&msg, h.wrap.as_ref(), false), "it does not wait twice");
         }
-        assert!(parked.next(&mut h.view, h.wrap.as_ref()).is_none());
+        assert!(parked.next(&mut h.view, h.wrap.as_mut()).is_none());
         // With nothing before it, Escape stops the step, unless it leaves a mode of Vim.
         h.press(KeyCode::PageDown, KeyModifiers::NONE);
         let release = |code| {
@@ -1749,7 +1819,7 @@ mod tests {
             assert!(!parked.takes(&release(code), h.wrap.as_ref(), false));
         }
         h.view.file_command("file.new").unwrap();
-        assert!(parked.next(&mut h.view, h.wrap.as_ref()).is_none() && parked.input.is_empty());
+        assert!(parked.next(&mut h.view, h.wrap.as_mut()).is_none() && parked.input.is_empty());
         assert_eq!(h.view.editor().unwrap().document().buffer().len(), 0);
         assert!(h.view.activate(first));
         let text = String::from_utf8(h.bytes()).unwrap();

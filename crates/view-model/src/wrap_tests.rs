@@ -123,7 +123,7 @@ fn wrap_exact_rows_greedy_whitespace_and_logical_gutter() {
     assert_eq!(page.rows().iter().map(|r| r.logical_line).collect::<Vec<_>>(), vec![0, 0, 1]);
     assert!(!page.rows()[0].continuation);
     assert!(page.rows()[1].continuation);
-    assert_eq!(page.atoms(0).iter().map(PaintAtom::text).collect::<String>(), "one ");
+    assert_eq!(page.atoms(0).iter().map(|atom| atom.text()).collect::<String>(), "one ");
     assert!(page.at_end);
     assert!(!page.scroll_extent(source.len()).exact_visual_total);
     assert_eq!(source.bytes, b"one two\nZ");
@@ -139,8 +139,8 @@ fn wrap_forced_scalar_chunks_tabs_cjk_combining_zwj_crlf_and_final_empty_row() {
         let page = engine.fill(key, &source, TopAnchor::default(), &NoCancellation).unwrap();
         assert_eq!(ranges(&page), vec![0..18, 18..20, 22..22, 23..23]);
         assert_eq!(page.atoms(0).iter().map(|a| a.source.clone()).collect::<Vec<_>>(), vec![0..1, 1..4, 4..7, 7..18]);
-        assert_eq!(page.atoms(1)[0].cells, 0..4, "tab origin resets per continuation");
-        assert!(page.atoms(1)[0].is_tab());
+        assert_eq!(page.atoms(1).first().unwrap().cells, 0..4, "tab origin resets per continuation");
+        assert!(page.atoms(1).first().unwrap().is_tab());
         assert!(source.largest.load(Ordering::Acquire) <= chunk);
         assert_eq!(
             page.source_to_screen(5, CaretAffinity::Downstream).unwrap().cell,
@@ -158,9 +158,9 @@ fn wrap_width_one_oversized_invalid_atom_advances_and_has_exact_endpoints() {
     let mut engine = LayoutEngine::with_chunk_limit(AllocationBudget::default(), 1).unwrap();
     let page = engine.fill(key, &source, TopAnchor::default(), &NoCancellation).unwrap();
     assert_eq!(ranges(&page), vec![0..1, 1..2]);
-    assert_eq!(page.atoms(0)[0].kind, AtomKind::InvalidByte);
-    assert_eq!(page.atoms(0)[0].text(), "\\xFF");
-    assert_eq!(page.atoms(0)[0].cells, 0..1);
+    assert_eq!(page.atoms(0).first().unwrap().kind, AtomKind::InvalidByte);
+    assert_eq!(page.atoms(0).first().unwrap().text(), "\\xFF");
+    assert_eq!(page.atoms(0).first().unwrap().cells, 0..1);
     assert_eq!(page.hit_test(0, 0).unwrap().byte, 0);
     assert_eq!(page.hit_test(0, 1).unwrap().byte, 1);
 }
@@ -172,7 +172,7 @@ fn wrap_known_normal_scalar_cursor_maps_without_inventing_hit_or_navigation_offs
     let budget = AllocationBudget::default();
     let mut engine = LayoutEngine::with_chunk_limit(budget.clone(), 5).unwrap();
     let page = engine.fill(key, &source, TopAnchor::default(), &NoCancellation).unwrap();
-    assert_eq!(page.atoms(0)[0].source, 0..3);
+    assert_eq!(page.atoms(0).first().unwrap().source, 0..3);
     assert_eq!(page.source_to_screen(1, CaretAffinity::Downstream).unwrap().cell, 0);
     assert_eq!(page.source_to_screen(2, CaretAffinity::Downstream), None);
     assert_eq!(page.hit_test(0, 0).unwrap().byte, 0);
@@ -207,7 +207,7 @@ fn wrap_huge_grapheme_is_opaque_without_syntax_extent_expansion() {
     let mut engine = LayoutEngine::with_chunk_limit(AllocationBudget::default(), 7).unwrap();
     let page = engine.fill(key, &source, TopAnchor::default(), &NoCancellation).unwrap();
     assert_eq!(ranges(&page), vec![0..321, 321..322]);
-    let atom = &page.atoms(0)[0];
+    let atom = page.atoms(0).first().unwrap();
     assert_eq!(atom.kind, AtomKind::Opaque);
     assert_eq!(atom.text(), "?");
     assert_eq!(page.syntax_windows().len(), 1);
@@ -766,7 +766,7 @@ fn wrap_empty_selection_never_paints_normal_invalid_or_opaque_atoms() {
     let source = Bytes::new(key, "e\u{301}X".as_bytes(), 5);
     let mut engine = LayoutEngine::new(AllocationBudget::default()).unwrap();
     let page = engine.fill(key, &source, TopAnchor::default(), &NoCancellation).unwrap();
-    assert_eq!(page.atoms(0)[0].source, 0..3);
+    assert_eq!(page.atoms(0).first().unwrap().source, 0..3);
     assert_eq!(page.selection_cells(0, 1..1).count(), 0);
     assert_eq!(page.selection_cells(0, 4..4).count(), 0);
     assert_eq!(page.selection_cells(0, 1..2).next(), Some(0..1));
@@ -777,7 +777,7 @@ fn wrap_empty_selection_never_paints_normal_invalid_or_opaque_atoms() {
     cluster.extend(std::iter::repeat_n('\u{301}', DISPLAY_BYTES));
     let source = Bytes::new(key, cluster.as_bytes(), 7);
     let page = engine.fill(key, &source, TopAnchor::default(), &NoCancellation).unwrap();
-    assert_eq!(page.atoms(0)[0].kind, AtomKind::Opaque);
+    assert_eq!(page.atoms(0).first().unwrap().kind, AtomKind::Opaque);
     assert_eq!(page.selection_cells(0, 1..1).count(), 0);
     assert_eq!(page.selection_cells(0, 1..2).next(), Some(0..1));
 }
@@ -845,6 +845,161 @@ fn wrap_page_aggregate_refuses_before_allocator_and_counts_transient_replacement
         "all real page buffers and metadata must participate in aggregate admission"
     );
     assert!(page.aggregate_peak_bytes() <= MAX_PAGE_BYTES);
+}
+
+/// Text of all kinds, repeatable.
+fn mixed_text(seed: u64, characters: usize) -> String {
+    let parts = [
+        "word ",
+        "a",
+        "  ",
+        "long-word-without-a-break",
+        "Gr\u{fc}\u{df}e ",
+        "\u{65e5}\u{672c}\u{8a9e}",
+        "\u{ff21}",
+        "\u{3000}",
+        "\t",
+        "e\u{301}\u{301}",
+        "\u{304b}\u{3099}",
+        "\u{1100}\u{1161}",
+        "\u{ac00}\u{11a8}",
+        "\u{a9}\u{200d}\u{a9}",
+        "\u{1f469}\u{200d}\u{1f467}",
+        "\u{1f1ef}\u{1f1f5}\u{1f1e9}",
+        "\u{1}",
+        "\u{a0}",
+        "\n",
+        "\r\n",
+        "\r",
+        "\n\n",
+        ".",
+        "\u{5d0}\u{5d1}",
+        // Thai and Lao vowels and tones, Hindi conjuncts, Arabic with vowels,
+        // Korean letters, and emoji of several characters.
+        "\u{e20}\u{e32}\u{e29}\u{e32}\u{e17}\u{e35}\u{e48}\u{e19}\u{e49}\u{e33} ",
+        "\u{0e81}\u{0eb3}\u{0ec8}",
+        "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940} \u{915}\u{94d}\u{937}\u{924}\u{94d}\u{930}\u{93f}",
+        "\u{627}\u{644}\u{646}\u{64e}\u{635}\u{651}\u{64f} ",
+        "\u{1100}\u{1100}\u{1161}\u{11a8}\u{11a8}",
+        "\u{1f44d}\u{1f3fd}\u{2764}\u{fe0f}\u{1f469}\u{200d}\u{2764}\u{fe0f}\u{200d}\u{1f468}",
+        "\u{1f1ef}",
+        "\u{200d}",
+        "\u{600}",
+    ];
+    let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut text = String::new();
+    while text.len() < characters {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        text.push_str(parts[(state % parts.len() as u64) as usize]);
+    }
+    text
+}
+
+#[test]
+fn wrap_plain_text_in_one_go_gives_the_rows_of_the_full_cluster_search() {
+    for seed in 1..=25 {
+        let text = mixed_text(seed, 400);
+        let key = key([1, 2, 7, 20, 61][seed as usize % 5], 60);
+        let identity = key.source;
+        let source = SnapshotSource::new(identity, {
+            let mut buffer = kwil_core_text::Buffer::empty();
+            buffer.insert(0, text.as_bytes()).unwrap();
+            buffer.snapshot()
+        });
+        // With one byte at a time nothing is there in advance: no fast path.
+        let mut slow = LayoutEngine::with_chunk_limit(AllocationBudget::default(), 1).unwrap();
+        let mut fast = LayoutEngine::new(AllocationBudget::default()).unwrap();
+        let middle = text.char_indices().nth(70).unwrap().0 as u64;
+        for byte in [0, middle] {
+            let anchor = TopAnchor { source_byte: byte, ..TopAnchor::default() };
+            let slow = slow.fill(key, &source, anchor, &NoCancellation).unwrap();
+            let page = fast.fill(key, &source, anchor, &NoCancellation).unwrap();
+            assert_eq!((page.anchor, page.at_end), (slow.anchor, slow.at_end));
+            for (row, expected) in slow.rows().iter().enumerate() {
+                let near = || text[expected.source_coverage.start as usize..].chars().take(8).collect::<String>();
+                assert_eq!(page.rows().get(row), Some(expected), "seed {seed} row {row}: {:?}", near());
+                assert_eq!(page.atoms(row), slow.atoms(row), "seed {seed} row {row}");
+                assert!(page.atoms(row).looks_like(&slow.atoms(row)), "stored in the same way");
+            }
+            assert_eq!(page.syntax_windows(), slow.syntax_windows());
+            let logical: Vec<_> = page.rows().iter().map(|row| row.source_coverage.clone()).collect();
+            assert!(logical.windows(2).all(|pair| pair[0].end <= pair[1].start && pair[1].start - pair[0].end <= 2));
+        }
+    }
+}
+
+#[test]
+fn wrap_a_row_looks_at_its_text_about_once_in_every_script() {
+    let texts = [
+        ("ascii", "let value = call(other, 12); // words "),
+        ("thai", "\u{e20}\u{e32}\u{e29}\u{e32}\u{e44}\u{e17}\u{e22}\u{e17}\u{e35}\u{e48}"),
+        ("hindi", "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940} "),
+        ("arabic", "\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a} "),
+        ("marks", "a\u{301}e\u{308}"),
+        ("emoji", "\u{1f980}\u{1f44d}\u{1f3fd}\u{1f469}\u{200d}\u{1f467}"),
+        ("tabs", "a\tb\t"),
+        ("control", "\u{1}\u{1b}"),
+        ("mixed", "word \u{e20}\u{e32} \u{65e5}e\u{301}, "),
+    ];
+    for columns in [80, 1280] {
+        for (name, part) in texts {
+            let text = part.repeat(60_000 / part.len());
+            let key = key(columns, 40);
+            let source = SnapshotSource::new(key.source, {
+                let mut buffer = kwil_core_text::Buffer::empty();
+                buffer.insert(0, text.as_bytes()).unwrap();
+                buffer.snapshot()
+            });
+            let mut engine = LayoutEngine::new(AllocationBudget::default()).unwrap();
+            let before = crate::visual_rows::task::LOOKED_AT.get();
+            let page = engine.fill(key, &source, TopAnchor::default(), &NoCancellation).unwrap();
+            let looked = crate::visual_rows::task::LOOKED_AT.get() - before;
+            let shown = page.rows().last().unwrap().source_coverage.end as usize;
+            // For each row the bytes that its cells may need, and not much more.
+            let most = 40 * 2 * (4 * usize::from(columns) + 64);
+            assert!((shown..=most).contains(&looked), "{name}, {columns} columns: {looked} for {shown} bytes");
+        }
+    }
+}
+
+#[test]
+fn wrap_a_page_as_large_as_the_largest_window_is_small_and_complete() {
+    // 2560 x 1440 at 100%, and 5120 x 2880 at the smallest zoom.
+    for (columns, rows) in [(310, 75), (1280, 288)] {
+        let cells = u64::from(columns) * u64::from(rows);
+        let ascii = "full rows of ordinary words, ".repeat(cells as usize / 20);
+        let wide = "\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{6587}\u{7ae0}".repeat(cells as usize / 10);
+        // The worst for runs of equal characters: no two neighbours alike.
+        let mixed = "a\u{fc}\t\u{65e5}e\u{301}\u{301}".repeat(cells as usize / 4);
+        for (name, text, limit) in [("ascii", ascii, 2), ("wide", wide, 4), ("mixed", mixed, 14)] {
+            let budget = AllocationBudget::default();
+            let mut engine = LayoutEngine::new(budget.clone()).unwrap();
+            let key = key(columns, rows);
+            let source = SnapshotSource::new(key.source, {
+                let mut buffer = kwil_core_text::Buffer::empty();
+                buffer.insert(0, text.as_bytes()).unwrap();
+                buffer.snapshot()
+            });
+            let page = engine.fill(key, &source, TopAnchor::default(), &NoCancellation).unwrap();
+            assert_eq!(page.rows().len(), usize::from(rows), "{name}");
+            let shown: String =
+                (0..page.rows().len()).flat_map(|row| page.atoms(row)).map(|atom| atom.text()).collect();
+            assert!(text.starts_with(&shown), "{name}: every character is there");
+            let coloured: u64 = page.syntax_windows().iter().map(|window| window.end - window.start).sum();
+            assert_eq!(coloured, shown.len() as u64, "{name}: every character can get its colour");
+            let bytes = page.retained_bytes() as u64;
+            assert!(bytes <= limit * cells + 256 * u64::from(rows) + 4096, "{name} {columns} x {rows}: {bytes} bytes");
+            assert!(page.aggregate_peak_bytes() <= MAX_PAGE_BYTES);
+            // The page before and the next one at the same time, beside what
+            // the rest of the application holds.
+            let _rest = budget.reserve(13 * 1024 * 1024).unwrap();
+            let next = engine.scroll(key, &source, page.anchor, 1, &NoCancellation).unwrap();
+            assert_eq!(next.rows().len(), usize::from(rows));
+            assert!(budget.peak_bytes() <= MAX_SESSION_BYTES);
+        }
+    }
 }
 
 #[test]

@@ -680,6 +680,17 @@ impl WrapHost {
     pub fn keeps_rows(&self) -> bool {
         self.current().is_ok_and(|state| state.page.as_ref().is_some_and(|page| page.key != state.fence.key))
     }
+    /// No page of this text can be built in this window, so its body has to be
+    /// shown without word wrap. Steps that wait for the page are dropped. The
+    /// next edit or another window size asks for a page again.
+    pub fn page_refused(&mut self) -> bool {
+        let refused = self.page_failed();
+        if refused {
+            self.active = None;
+            self.session.cancel_relative(CancelReason::BodyChanged);
+        }
+        refused
+    }
     /// Escape, or the end of a drag: drop the steps that have not happened. The
     /// page that is wanted still comes, and one that failed is tried again.
     pub fn cancel_steps(&mut self, reason: CancelReason) -> CancelledInputs {

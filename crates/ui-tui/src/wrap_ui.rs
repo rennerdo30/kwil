@@ -38,6 +38,7 @@ use std::ops::{ControlFlow, Range};
 use std::sync::Arc;
 
 const GUTTER: u16 = 8;
+const UNWRAPPED: &str = "Shown without word wrap: ";
 const SELECTION: Color = Color::Rgb(0x30, 0x58, 0x80);
 const SEARCH: Color = Color::Rgb(0x65, 0x51, 0x20);
 const CURRENT_SEARCH: Color = Color::Rgb(0x8a, 0x63, 0x20);
@@ -110,6 +111,8 @@ pub(super) struct Host {
     reflow_anchor: Option<TopAnchor>,
     input_blocked: bool,
     synchronized: bool,
+    /// No page of this text can be built here: it is drawn without word wrap.
+    unwrapped: bool,
 }
 impl Host {
     pub fn shared_mut(&mut self) -> &mut WrapHost {
@@ -133,6 +136,7 @@ impl Host {
             reflow_anchor: None,
             input_blocked: false,
             synchronized: false,
+            unwrapped: false,
         })
     }
     /// Call before every input/draw/wake. The shared host hides late results
@@ -191,8 +195,10 @@ impl Host {
         self.synchronized && self.shared.needs_source()
     }
     pub fn owns_body(&self) -> bool {
-        self.context
-            .is_some_and(|context| context.enabled && context.key.body == kwil_view_model::visual_rows::BodyOwner::Text)
+        !self.unwrapped
+            && self.context.is_some_and(|context| {
+                context.enabled && context.key.body == kwil_view_model::visual_rows::BodyOwner::Text
+            })
             && !matches!(
                 self.shared.availability(),
                 WrapHostAvailability::BodyOwned(_) | WrapHostAvailability::EditorUnavailable
@@ -524,6 +530,10 @@ pub(super) struct Runtime {
     slow: bool,
     /// Since when drawing waits for the next page.
     held: Option<std::time::Instant>,
+    /// The document that is shown without word wrap, as no page of it can be
+    /// built in this terminal.
+    unwrapped: Option<u64>,
+    refused: bool,
 }
 impl Runtime {
     pub fn new(host: Host) -> Self {
@@ -539,6 +549,8 @@ impl Runtime {
             closed: false,
             slow: false,
             held: None,
+            unwrapped: None,
+            refused: false,
         }
     }
     pub fn attach(&mut self, view: &mut kwil_view_model::Workspace) -> WrapResult<()> {
@@ -551,7 +563,7 @@ impl Runtime {
     /// The page after an edit is a moment away. Drawing waits for it, so the
     /// rows never lose their text or colours in between.
     pub fn holds_frame(&mut self) -> bool {
-        let kept = self.host().is_some_and(|host| host.synchronized && host.shared.keeps_rows());
+        let kept = self.host().is_some_and(|host| host.synchronized && host.owns_body() && host.shared.keeps_rows());
         let holds = !self.slow && kept && self.held.is_none_or(|since| since.elapsed() < SLOW_PAGE);
         if holds {
             self.held.get_or_insert_with(std::time::Instant::now);
@@ -594,6 +606,8 @@ impl Runtime {
     pub fn gate(&self) -> MutationGate {
         if self.closed {
             MutationGate::RefusedFailed
+        } else if self.host().is_some_and(|host| host.unwrapped) {
+            MutationGate::Allowed
         } else {
             self.host.as_ref().map_or(MutationGate::RefusedPending, Host::mutation_gate)
         }
@@ -610,20 +624,84 @@ impl Runtime {
             true
         }
     }
-    pub fn sync(&mut self, view: &mut kwil_view_model::Workspace, body: Rect, input_blocked: bool) -> bool {
-        if view.wrap_input_blocked() || self.closed {
+    /// Without a page there is nothing to draw in wrapped rows. The text stays
+    /// readable and editable: it appears without word wrap until it can be wrapped.
+    fn failed(&mut self, view: &mut kwil_view_model::Workspace, error: &WrapError) -> bool {
+        let page = self.host.as_ref().is_some_and(|host| host.page().is_some());
+        if matches!(error, WrapError::Busy | WrapError::Stale | WrapError::Cancelled) || page {
+            return Self::feedback(view, error);
+        }
+        self.show_unwrapped(view, error)
+    }
+    fn show_unwrapped(&mut self, view: &mut kwil_view_model::Workspace, error: &WrapError) -> bool {
+        if self.unwrapped == Some(view.active_id().0) || view.editor().is_none() {
             return false;
         }
+        let rows = self.host.as_ref().and_then(|host| host.shared.on_screen());
+        let line = rows.and_then(|shown| shown.page.rows().first()).map(|row| row.logical_line);
+        self.unwrapped = Some(view.active_id().0);
+        (self.slow, self.held, self.progress, self.refused) = (false, None, None, true);
+        if let Some(host) = &mut self.host {
+            host.unwrapped = true;
+        }
+        view.show_unwrapped(line);
+        view.set_notice(format!("{UNWRAPPED}{error}"));
+        true
+    }
+    /// Nothing lays out pages any more, for no document.
+    fn ended(&self) -> bool {
+        let failed = |host: &Host| host.shared.availability() == WrapHostAvailability::Failed;
+        self.closed || self.host.as_ref().is_some_and(failed)
+    }
+    #[cfg(test)]
+    pub fn end(&mut self) {
+        self.closed = true;
+    }
+    /// True once after a page was refused. The input that waited for it stood
+    /// behind a click or a step on rows that do not come.
+    pub fn take_refused(&mut self) -> bool {
+        std::mem::take(&mut self.refused)
+    }
+    /// Back to wrapped rows as soon as there is a page.
+    fn wrap_again(&mut self, view: &mut kwil_view_model::Workspace) -> bool {
+        let Some(host) = self.host.as_mut().filter(|host| host.unwrapped && host.page().is_some()) else {
+            return false;
+        };
+        (host.unwrapped, self.unwrapped) = (false, None);
+        view.set_body_policy(kwil_view_model::ViewBodyPolicy::Prepared);
+        if view.notice().starts_with(UNWRAPPED) {
+            view.set_notice(String::new());
+        }
+        true
+    }
+    pub fn sync(&mut self, view: &mut kwil_view_model::Workspace, body: Rect, input_blocked: bool) -> bool {
+        if view.wrap_input_blocked() {
+            return false;
+        }
+        let mut shown = false;
         if !view.hex_active() {
             let prepared =
                 view.editor().map_or(view.body_policy() == kwil_view_model::ViewBodyPolicy::Prepared, |editor| {
                     editor.settings.editor.word_wrap
                 });
-            view.set_body_policy(if prepared {
+            if !prepared {
+                self.unwrapped = None;
+            } else if self.ended() {
+                // Not even a page that is there: it would never change again.
+                shown = self.show_unwrapped(view, &WrapError::WorkerPanicked);
+            }
+            let unwrapped = self.unwrapped == Some(view.active_id().0);
+            if let Some(host) = &mut self.host {
+                host.unwrapped = unwrapped;
+            }
+            view.set_body_policy(if prepared && !unwrapped {
                 kwil_view_model::ViewBodyPolicy::Prepared
             } else {
                 kwil_view_model::ViewBodyPolicy::LogicalLines
             });
+        }
+        if self.closed {
+            return shown;
         }
         let (Some(host), Some(source)) = (&mut self.host, &mut self.source) else { return false };
         let text = Geometry::new(body).text;
@@ -636,14 +714,14 @@ impl Runtime {
         };
         let context = match source.prepare_context(view, geometry, kwil_view_model::visual_rows::BodyOwner::Text) {
             Ok(context) => context,
-            Err(error) => return Self::feedback(view, &error),
+            Err(error) => return self.failed(view, &error),
         };
         let external_reveal = host.context.is_some_and(|old| {
             old.key.source == context.key.source && old.cursor_generation != context.cursor_generation
         });
         let sync = match host.sync(view.editor(), context, body, input_blocked) {
             Ok(sync) => sync,
-            Err(error) => return Self::feedback(view, &error),
+            Err(error) => return self.failed(view, &error),
         };
         if external_reveal
             && sync.availability == WrapHostAvailability::Ready
@@ -668,9 +746,9 @@ impl Runtime {
         match source.lend_source(view, context, host.shared_mut()) {
             // The step above moved a cursor; the next event brings the context.
             Ok(()) | Err(WrapError::Stale | WrapError::Busy) => {}
-            Err(error) => changed |= Self::feedback(view, &error),
+            Err(error) => changed |= self.failed(view, &error),
         }
-        changed
+        changed | self.wrap_again(view)
     }
     pub fn ready(&mut self, view: &mut kwil_view_model::Workspace) -> bool {
         if self.closed || view.wrap_input_blocked() {
@@ -696,13 +774,17 @@ impl Runtime {
                 }
                 self.publication = update.publication.or(self.publication.take());
                 if let Some(error) = update.failure {
-                    changed |= Self::feedback(view, &error);
+                    changed |= if host.shared.page_refused() {
+                        self.failed(view, &error)
+                    } else {
+                        Self::feedback(view, &error)
+                    };
                 }
-                changed
+                changed | self.wrap_again(view)
             }
             Err(error) => {
                 self.closed = source.failed();
-                Self::feedback(view, &error)
+                self.failed(view, &error)
             }
         }
     }
@@ -798,14 +880,15 @@ impl Runtime {
         if self.pending_stop.is_none()
             && let (Some(host), Some(source)) = (self.host.take(), self.source.take())
         {
-            let (geometry, context, reflow_anchor, input_blocked, synchronized) =
-                (host.geometry(), host.context, host.reflow_anchor, host.input_blocked, host.synchronized);
+            let (geometry, context, reflow_anchor) = (host.geometry(), host.context, host.reflow_anchor);
+            let (input_blocked, synchronized, unwrapped) = (host.input_blocked, host.synchronized, host.unwrapped);
             let shared = host.into_shared();
             match source.stop(shared) {
                 ControlFlow::Continue(ticket) => self.pending_stop = Some(ticket),
                 ControlFlow::Break((source, shared)) => {
                     self.source = Some(source);
-                    self.host = Some(Host { shared, geometry, context, reflow_anchor, input_blocked, synchronized });
+                    self.host =
+                        Some(Host { shared, geometry, context, reflow_anchor, input_blocked, synchronized, unwrapped });
                     self.closed = true;
                     return Self::feedback(view, &WrapError::Stale);
                 }
@@ -2055,8 +2138,8 @@ mod tests {
         let mut fixture = Fixture::new(text.as_bytes(), 1, 3);
         fixture.fill();
         let page = fixture.host().page().unwrap();
-        assert_eq!(page.atoms(0)[0].kind, AtomKind::Opaque);
-        let source = page.atoms(0)[0].source.clone();
+        assert_eq!(page.atoms(0).first().unwrap().kind, AtomKind::Opaque);
+        let source = page.atoms(0).first().unwrap().source.clone();
         assert!(source.end - source.start > 256);
         assert!(fixture.host().check_syntax_request(source.clone(), 0).is_err());
         assert!(fixture.host().check_syntax_request(0..1, 1).is_err());

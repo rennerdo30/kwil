@@ -72,13 +72,17 @@ const MAX_PARKED: usize = 256;
 /// Places among the parked input that are kept for shortcuts.
 const KEPT_FOR_SHORTCUTS: usize = 16;
 impl Parked {
-    fn next(&mut self, view: &mut Workspace, wrap: Option<&wrap_ui::Runtime>) -> Option<Msg> {
+    fn next(&mut self, view: &mut Workspace, mut wrap: Option<&mut wrap_ui::Runtime>) -> Option<Msg> {
         if std::mem::take(&mut self.released) {
             // That key may have opened another tab for those after it.
             self.document = Some(view.active_id());
         }
         self.leave_document(view);
-        let waits = |msg: &Msg| matches!(msg, Msg::Input(event) if wrap.is_some_and(|host| host.waits(event)));
+        if wrap.as_mut().is_some_and(|host| host.take_refused()) {
+            // A click on rows that do not come is given up, what was typed is typed.
+            self.input.retain(|msg| !matches!(msg, Msg::Input(Event::Mouse(_))));
+        }
+        let waits = |msg: &Msg| matches!(msg, Msg::Input(event) if wrap.as_ref().is_some_and(|host| host.waits(event)));
         self.released = self.input.front().is_some_and(|msg| !waits(msg));
         if self.released { self.input.pop_front() } else { None }
     }
@@ -375,7 +379,7 @@ fn run_workspace_with_terminal_init(
         let mut parked = Parked::default();
         let mut hold_draw = false;
         'events: loop {
-            let Ok(mut msg) = parked.next(view, wrap.as_ref()).map_or_else(|| rx.recv(), Ok) else {
+            let Ok(mut msg) = parked.next(view, wrap.as_mut()).map_or_else(|| rx.recv(), Ok) else {
                 document.begin_shutdown(Duration::from_secs(35)).map_err(std::io::Error::other)?;
                 break;
             };
@@ -1159,7 +1163,7 @@ fn run_workspace_with_terminal_init(
                 if exiting || batch >= 64 {
                     break;
                 }
-                match parked.next(view, wrap.as_ref()).map_or_else(|| rx.try_recv(), Ok) {
+                match parked.next(view, wrap.as_mut()).map_or_else(|| rx.try_recv(), Ok) {
                     Ok(next) => msg = next,
                     Err(_) => break,
                 }
@@ -1291,9 +1295,12 @@ fn run_workspace_with_terminal_init(
                 if let Some(host) = wrap {
                     host.painted();
                 }
-                if let Some(host) = highlighting.as_mut().filter(|_| prepared) {
+                if let Some(host) = highlighting.as_mut().filter(|_| prepared)
+                    && let Some(body) = wrap.as_ref().and_then(|runtime| runtime.host())
+                    && let (Some(page), Some(context)) = (body.page(), body.context())
+                {
                     // Every frame paints all rows.
-                    host.painted_without_result(&(0..body.height as usize).collect::<Vec<_>>());
+                    host.painted_prepared(view, page, context, &(0..page.rows().len()).collect::<Vec<_>>());
                 }
             }
         }
@@ -2129,10 +2136,7 @@ impl TuiTarget for Workspace {
 }
 
 fn prepare_highlighting_for_draw(host: &mut kwil_view_model::highlight_session::HighlightSession, view: &Workspace) {
-    if prepared_body(view)
-        || view.body_policy() == kwil_view_model::ViewBodyPolicy::Prepared
-        || view.wrap_input_blocked()
-    {
+    if view.body_policy() == kwil_view_model::ViewBodyPolicy::Prepared || view.wrap_input_blocked() {
         return;
     }
     if host.update(view) {

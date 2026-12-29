@@ -11,6 +11,9 @@ use winit::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Wrap {
+    /// Gives the window the size of `KWIL_WRAP_WINDOW` (`5120x2880-8`: physical
+    /// pixels, then the zoom steps), if there is one.
+    Window,
     /// Scrolls to the middle of the file and waits there.
     Middle,
     Idle,
@@ -39,18 +42,23 @@ const ROUNDS: usize = 6;
 const DRAG_ROW: usize = 2;
 const DRAG_ROWS: usize = 18;
 const QUIET_MS: u64 = 270;
+/// A letter is on screen within a frame of a 60 Hz monitor, in any window. The
+/// colours of a very large page follow later.
+const LETTER_MS: f64 = 16.0;
 
 #[derive(Default)]
 pub(super) struct Probe {
     action: Option<(Wrap, Instant, usize, Option<u64>)>,
     /// Milliseconds to the last present, presents and full repaints.
     seen: BTreeMap<String, Vec<(f64, usize, usize)>>,
+    /// Milliseconds to the first present after a letter.
+    letters: Vec<f64>,
     round: usize,
 }
 
 pub(super) fn steps() -> Vec<(u64, Step)> {
     let step = |ms, wrap| (ms, Step::Wrap(wrap));
-    let mut steps = vec![(1800, Step::DismissSetup), step(1500, Wrap::Middle)];
+    let mut steps = vec![(1800, Step::DismissSetup), step(1000, Wrap::Window), step(1500, Wrap::Middle)];
     steps.extend([step(1500, Wrap::Idle), step(1500, Wrap::Settle)]);
     for round in 0..ROUNDS {
         for action in [
@@ -114,12 +122,35 @@ pub(super) fn step(app: &mut App, el: &ActiveEventLoop, dir: Option<&Path>, wrap
     if wrap == Wrap::Press {
         point(app, el, 4 + round, 3 + round);
     }
-    if !matches!(wrap, Wrap::Settle | Wrap::Check(_) | Wrap::Summary) {
+    if !matches!(wrap, Wrap::Window | Wrap::Settle | Wrap::Check(_) | Wrap::Summary) {
         let before = top(app);
         app.metrics.wrap.action = Some((wrap, Instant::now(), app.metrics.times.len(), before));
     }
     match wrap {
-        Wrap::Idle => {}
+        Wrap::Window => {
+            let Ok(window) = std::env::var("KWIL_WRAP_WINDOW") else { return };
+            let (size, zoom) = window.split_once('-').unwrap_or((&window, "0"));
+            let (width, height) = size.split_once('x').expect("width x height");
+            let number = |text: &str| text.parse::<u32>().expect("number");
+            let size = winit::dpi::PhysicalSize::new(number(width), number(height));
+            let _ = app.gfx.as_ref().unwrap().window.request_inner_size(size);
+            for _ in 0..number(zoom) {
+                app.dispatch_zoom("view.zoomOut");
+            }
+        }
+        Wrap::Idle => {
+            let page = app.wrap_page().expect("a page in this window");
+            let (geometry, rows) = (page.key.geometry, page.rows().len());
+            let shown: usize = (0..rows).map(|row| page.atoms(row).iter().count()).sum();
+            let (width, height) = app.size;
+            let line = format!(
+                "window {width} x {height}, {} x {} cells, {rows} rows, {shown} characters, page of {} KB",
+                geometry.columns,
+                geometry.rows,
+                page.retained_bytes() / 1024
+            );
+            log(dir, &line);
+        }
         Wrap::Middle => {
             let len = app.view.editor().unwrap().document().buffer().len();
             app.scroll_bar(true, len / 2);
@@ -157,6 +188,9 @@ pub(super) fn step(app: &mut App, el: &ActiveEventLoop, dir: Option<&Path>, wrap
                     shown.join(" ")
                 ),
             );
+            if matches!(action, Wrap::LetterEscape) {
+                app.metrics.wrap.letters.extend(ms.first());
+            }
             let entry = (ms.last().copied().unwrap_or(0.0), ms.len(), full);
             app.metrics.wrap.seen.entry(format!("{action:?}")).or_default().push(entry);
         }
@@ -178,6 +212,14 @@ pub(super) fn step(app: &mut App, el: &ActiveEventLoop, dir: Option<&Path>, wrap
             log(dir, &line);
         }
         Wrap::Check(round) => {
+            // A full repaint drops the colours of rows whose new ones are still
+            // being worked out; the rows on screen keep them.
+            let page = app.wrap_page().zip(app.wrap.context_for_paint());
+            let coloured = page.zip(app.highlighting.as_ref());
+            if !coloured.is_some_and(|((page, context), host)| host.prepared_complete(&app.view, page, context)) {
+                log(dir, &format!("round {round}: not compared, the colours are still on their way"));
+                return;
+            }
             let ch = app.ch();
             let (width, partial) = (app.size.0, app.gfx.as_ref().unwrap().pixels.clone());
             app.pending.full = true;
@@ -205,6 +247,11 @@ pub(super) fn step(app: &mut App, el: &ActiveEventLoop, dir: Option<&Path>, wrap
                     ),
                 );
             }
+            let mut letters = std::mem::take(&mut app.metrics.wrap.letters);
+            letters.sort_by(f64::total_cmp);
+            let median = letters[letters.len() / 2];
+            log(dir, &format!("SUMMARY letter on screen after {median:.1} ms"));
+            assert!(cfg!(debug_assertions) || median < LETTER_MS, "a letter takes {median:.1} ms");
         }
     }
 }

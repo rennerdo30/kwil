@@ -286,7 +286,7 @@ fn giant_combining_cluster_keeps_endpoint_and_constant_retained_state() {
     let (_, source, _, output) = run(task, ReadWork::new(1, 1));
     let actual = page(output);
     assert_eq!(ranges(&actual), vec![0..601, 601..602]);
-    assert_eq!(actual.atoms(0)[0].kind, AtomKind::Opaque);
+    assert_eq!(actual.atoms(0).first().unwrap().kind, AtomKind::Opaque);
     assert_eq!(actual.hit_test(0, 0).unwrap().byte, 0);
     assert_eq!(actual.hit_test(0, 1).unwrap().byte, 601);
     assert_eq!(source.text, text.as_bytes());

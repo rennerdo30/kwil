@@ -210,6 +210,12 @@ pub(crate) fn same_budget(left: &AllocationBudget, right: &AllocationBudget) -> 
     std::sync::Arc::ptr_eq(&left.0, &right.0)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Bytes that were looked at in advance on this thread, for tests of the work a row takes.
+    pub(crate) static LOOKED_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Retains BOTH windows through a pause. Staging isolates source OS failures;
 /// cache publication occurs only after its admitted copy has completed.
 pub struct ReaderContinuation<S: CooperativeSource> {
@@ -245,6 +251,46 @@ impl<S: CooperativeSource> ReaderContinuation<S> {
     }
     pub fn read_bytes(&self) -> u64 {
         self.read_bytes
+    }
+    /// Bytes from `at` on that are already here.
+    fn ready_bytes(&self, at: u64, end: u64) -> &[u8] {
+        let ready = self.start..self.start + self.length as u64;
+        if self.window.is_some() || !ready.contains(&at) {
+            return &[];
+        }
+        &self.bytes[(at - self.start) as usize..(end.min(ready.end) - self.start) as usize]
+    }
+    /// The same as text, as far as it is known to be readable.
+    fn ready_text(&self, at: u64, end: u64) -> &str {
+        let Some(span) = self.provenance_cache.as_ref().filter(|span| !span.opaque && span.source.contains(&at)) else {
+            return "";
+        };
+        let bytes = self.ready_bytes(at, end.min(span.source.end));
+        #[cfg(test)]
+        LOOKED_AT.set(LOOKED_AT.get() + bytes.len());
+        let valid = std::str::from_utf8(bytes).map_or_else(|error| error.valid_up_to(), str::len);
+        std::str::from_utf8(&bytes[..valid]).expect("checked text")
+    }
+    /// The line after `span`, if its end is already here. The rules for a line
+    /// break are the ones of the line index.
+    fn next_line(&self, span: LineSpan, metadata: SourceMetadata, last: bool) -> Option<LineSpan> {
+        let (start, len) = (span.end, metadata.len);
+        if span.terminator == Terminator::None {
+            return None;
+        }
+        if last {
+            return Some(LineSpan { start, content_end: len, end: len, terminator: Terminator::None });
+        }
+        let bytes = self.ready_bytes(start, len);
+        let at = memchr::memchr2(b'\n', b'\r', bytes)?;
+        let content_end = start + at as u64;
+        let (terminator, breaks) = match (bytes[at], bytes.get(at + 1)) {
+            (b'\n', _) => (Terminator::Lf, 1),
+            (_, Some(b'\n')) => (Terminator::CrLf, 2),
+            (_, Some(_)) => (Terminator::Cr, 1),
+            (_, None) => return None,
+        };
+        Some(LineSpan { start, content_end, end: content_end + breaks, terminator })
     }
     fn check(work: &mut ReadWork, cancel: &AtomicBool) -> TaskPoll<()> {
         work.debit(0, 0, cancel).into()
@@ -304,6 +350,19 @@ impl<S: CooperativeSource> ReaderContinuation<S> {
             && old == line
         {
             return TaskPoll::Ready(span);
+        }
+        // Rows go down line by line, and the text of the next one is mostly here.
+        // The index would count line breaks from its last checkpoint instead.
+        let metadata = source.metadata();
+        if self.line_query.is_none()
+            && let Some((_, span)) = self.line_cache.filter(|(old, _)| old + 1 == line)
+            && let Some(next) = self.next_line(span, metadata, line + 1 == metadata.line_count)
+            && next.end - next.start < work.bytes
+            && work.operations > 0
+        {
+            ready!(TaskPoll::from(work.debit(next.end - next.start, 1, cancel)));
+            self.line_cache = Some((line, next));
+            return TaskPoll::Ready(next);
         }
         if self.line_query.is_none() {
             self.line_query = Some((line, source.new_line_query(line)));
@@ -499,6 +558,27 @@ impl GraphemeContinuation {
             phase: ClusterPhase::Start,
             credit: WorkCredit::default(),
         })
+    }
+    /// Text from here on that is already read, about as much as this many cells
+    /// need, and whether the line ends with it.
+    fn ready_text<'a, S: CooperativeSource>(
+        &self,
+        reader: &'a ReaderContinuation<S>,
+        columns: usize,
+    ) -> (&'a str, bool) {
+        if !matches!(self.phase, ClusterPhase::Start) {
+            return ("", false);
+        }
+        // A cell has one character of up to four bytes, or a few with marks. If
+        // that is not enough for the row, the next part follows.
+        let near = self.end.min(self.next.saturating_add(4 * columns as u64 + DISPLAY_BYTES as u64 / 4));
+        let text = reader.ready_text(self.next, near);
+        (text, self.next + text.len() as u64 == self.end)
+    }
+    /// The text up to here is done; a cluster starts here.
+    fn skip_to(&mut self, at: u64) -> Result<(), WrapError> {
+        self.next = at;
+        self.reset(at)
     }
     fn finish(&mut self, end: u64, valid: bool, opaque: bool) -> TaskPoll<Option<Cluster>> {
         self.next = end;
@@ -768,9 +848,11 @@ impl<A: kwil_core_text::compare_input::Admission> CooperativeSource for crate::c
 }
 
 use crate::visual_rows::{
-    AccountedVec, AtomKind, BuiltRow, CaretAffinity, Checkpoint, LayoutEngine, LayoutGeometry, LayoutKey, MAX_COLUMNS,
-    MAX_PAGE_BYTES, PaintAtom, SourcePoint, VisualRow,
+    AccountedVec, AtomKind, BuiltRow, CaretAffinity, Checkpoint, LayoutEngine, LayoutGeometry, LayoutKey, SourcePoint,
+    VisualRow,
+    atoms::{Mark, NewAtom, RowText, plain_cells},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 enum RowPhase {
@@ -793,22 +875,16 @@ struct RowContinuation {
     cluster: Option<Cluster>,
     payload: [u8; DISPLAY_BYTES],
     payload_done: usize,
-    atoms: AccountedVec<PaintAtom>,
+    atoms: RowText,
     column: usize,
-    whitespace_break: Option<(usize, u64)>,
+    whitespace_break: Option<(Mark, u64)>,
     end: u64,
-    clip: usize,
     phase: RowPhase,
     credit: WorkCredit,
 }
 impl RowContinuation {
-    fn new(engine: &LayoutEngine, cp: Checkpoint) -> Result<Self, WrapError> {
-        let atoms = match &engine.page_allocation {
-            Some(aggregate) => {
-                AccountedVec::with_aggregate(&engine.budget, aggregate, MAX_COLUMNS + 1, MAX_PAGE_BYTES)?
-            }
-            None => AccountedVec::new(&engine.budget, MAX_COLUMNS + 1, MAX_PAGE_BYTES)?,
-        };
+    fn new(engine: &mut LayoutEngine, cp: Checkpoint) -> Result<Self, WrapError> {
+        let atoms = engine.row_text()?;
         Ok(Self {
             cp,
             line: None,
@@ -820,7 +896,6 @@ impl RowContinuation {
             column: 0,
             whitespace_break: None,
             end: cp.byte,
-            clip: 0,
             phase: RowPhase::Line,
             credit: WorkCredit::default(),
         })
@@ -849,6 +924,28 @@ impl RowContinuation {
                     self.phase = RowPhase::Cluster;
                 }
                 RowPhase::Cluster => {
+                    let room = usize::from(geometry.columns).saturating_sub(self.column);
+                    let (text, ends) = self.stream.as_ref().expect("row stream").ready_text(&context.reader, room);
+                    if !text.is_empty() {
+                        ready!(self.credit.poll(ReadWork::new(text.len() as u64, text.len() as u64), work, cancel));
+                        let from = self.end;
+                        match self.take_ready(text, ends, geometry) {
+                            Ok(false) => {}
+                            Ok(true) => {
+                                self.phase = RowPhase::Clip;
+                                continue;
+                            }
+                            Err(error) => return TaskPoll::Failed(error.into()),
+                        }
+                        if self.end != from {
+                            if let Err(error) = self.stream.as_mut().expect("row stream").skip_to(self.end) {
+                                return TaskPoll::Failed(error.into());
+                            }
+                            continue;
+                        }
+                    }
+                    // The end of this cluster is not here yet, or its bytes are no
+                    // text.
                     let cluster = ready!(self.stream.as_mut().expect("row stream").poll(
                         &mut context.reader,
                         &context.source,
@@ -889,11 +986,9 @@ impl RowContinuation {
                     self.phase = RowPhase::Atom;
                 }
                 RowPhase::Atom => {
-                    // Fixed <=256-byte payload scans plus admitted vector-growth
-                    // relocation. No source access is covered by this credit.
-                    let relocation = if self.atoms.len() == self.atoms.data.capacity() { self.atoms.len() } else { 0 };
-                    let bytes = (self.payload_done * 4 + size_of::<PaintAtom>()) as u64
-                        + relocation as u64 * size_of::<PaintAtom>() as u64;
+                    // Fixed <=256-byte payload scans. No source access is covered
+                    // by this credit.
+                    let bytes = (self.payload_done * 5 + 1) as u64;
                     ready!(self.credit.poll(ReadWork::new(bytes, self.payload_done as u64 + 1), work, cancel));
                     let cluster = self.cluster.as_ref().expect("row cluster");
                     let atom = match atom_from_payload(cluster, self.payload, self.payload_done, self.column, geometry)
@@ -901,36 +996,18 @@ impl RowContinuation {
                         Ok(atom) => atom,
                         Err(error) => return TaskPoll::Failed(error.into()),
                     };
-                    let next_column = usize::from(atom.cells.end);
-                    if next_column > usize::from(geometry.columns) && !self.atoms.is_empty() {
-                        if !atom.whitespace
-                            && let Some((count, byte)) = self.whitespace_break
-                        {
-                            self.atoms.data.truncate(count);
-                            self.end = byte;
+                    self.phase = match self.place(&atom, geometry) {
+                        Ok(full) => {
+                            if full {
+                                RowPhase::Clip
+                            } else {
+                                RowPhase::Cluster
+                            }
                         }
-                        self.phase = RowPhase::Clip;
-                        continue;
-                    }
-                    self.end = atom.source.end;
-                    self.column = next_column;
-                    let whitespace = atom.whitespace;
-                    if let Err(error) = self.atoms.push(atom) {
-                        return TaskPoll::Failed(error.into());
-                    }
-                    if whitespace {
-                        self.whitespace_break = Some((self.atoms.len(), self.end));
-                    }
-                    self.phase =
-                        if self.column > usize::from(geometry.columns) { RowPhase::Clip } else { RowPhase::Cluster };
+                        Err(error) => return TaskPoll::Failed(error.into()),
+                    };
                 }
                 RowPhase::Clip => {
-                    while self.clip < self.atoms.len() {
-                        ready!(self.credit.poll(ReadWork::new(size_of::<PaintAtom>() as u64, 1), work, cancel));
-                        self.atoms.data[self.clip].cells.end =
-                            self.atoms.data[self.clip].cells.end.min(geometry.columns);
-                        self.clip += 1;
-                    }
                     if self.end == self.cp.byte && self.cp.byte != self.line.expect("row line").content_end {
                         return TaskPoll::Failed(WrapError::Invalid("wrap failed to advance").into());
                     }
@@ -953,7 +1030,80 @@ impl RowContinuation {
             }
         }
     }
-    fn into_row(self) -> BuiltRow {
+    /// Puts an atom into the row. True if the row is full, with or without it.
+    fn place(&mut self, atom: &NewAtom, geometry: LayoutGeometry) -> Result<bool, WrapError> {
+        let columns = usize::from(geometry.columns);
+        let next_column = usize::from(atom.cells.end);
+        if next_column > columns && !self.atoms.is_empty() {
+            if !atom.whitespace
+                && let Some((mark, byte)) = self.whitespace_break
+            {
+                self.atoms.back_to(mark);
+                self.end = byte;
+            }
+            return Ok(true);
+        }
+        self.end = atom.source.end;
+        self.column = next_column;
+        self.atoms.push(atom)?;
+        if atom.whitespace {
+            self.whitespace_break = Some((self.atoms.mark(), self.end));
+        }
+        Ok(self.column > columns)
+    }
+    /// Takes the clusters of `text`, which starts with one, as many as fit into
+    /// the row. The character behind a cluster decides where it ends, so the last
+    /// one stays, unless the line `ends` with it. True if the row is full.
+    fn take_ready(&mut self, text: &str, ends: bool, geometry: LayoutGeometry) -> Result<bool, WrapError> {
+        let mut rest = text;
+        while !rest.is_empty() {
+            let plain = plain_start(rest, ends, usize::from(geometry.columns).saturating_sub(self.column));
+            if !plain.is_empty() {
+                self.take_plain(plain)?;
+                rest = &rest[plain.len()..];
+                continue;
+            }
+            let first = rest.graphemes(true).next().expect("text");
+            if first.len() == rest.len() && !ends {
+                break;
+            }
+            let source = self.end..self.end + first.len() as u64;
+            let mut payload = [0; DISPLAY_BYTES];
+            let shown = if first.len() > DISPLAY_BYTES { "" } else { first };
+            payload[..shown.len()].copy_from_slice(shown.as_bytes());
+            let cluster = Cluster { source, valid: true, opaque: false };
+            let atom = atom_from_payload(&cluster, payload, shown.len(), self.column, geometry)?;
+            if self.place(&atom, geometry)? {
+                return Ok(true);
+            }
+            rest = &rest[first.len()..];
+        }
+        Ok(false)
+    }
+    /// Characters that need no cluster search, as many as fit into the row.
+    fn take_plain(&mut self, text: &str) -> Result<(), WrapError> {
+        let mut rest = text;
+        while let Some(first) = rest.chars().next() {
+            // A stretch of ASCII up to and including its last space, then the
+            // rest of it; any other character by itself.
+            let ascii = rest.bytes().position(|byte| !byte.is_ascii()).unwrap_or(rest.len());
+            let (part, bytes) = match rest[..ascii].rfind(' ') {
+                Some(space) => (&rest[..=space], 1),
+                None if ascii > 0 => (&rest[..ascii], 1),
+                None => (&rest[..first.len_utf8()], first.len_utf8()),
+            };
+            let cells = if ascii > 0 { 1 } else { plain_cells(first).expect("plain character") };
+            self.atoms.push_plain(part, bytes, cells)?;
+            self.end += part.len() as u64;
+            self.column += part.len() / bytes * usize::from(cells);
+            if part.ends_with(char::is_whitespace) {
+                self.whitespace_break = Some((self.atoms.mark(), self.end));
+            }
+            rest = &rest[part.len()..];
+        }
+        Ok(())
+    }
+    fn into_row(self, columns: u16) -> BuiltRow {
         let line = self.line.expect("completed row");
         let row = VisualRow {
             logical_line: self.cp.logical_line,
@@ -961,10 +1111,29 @@ impl RowContinuation {
             continuation: self.cp.byte != line.start,
             hard_line_end: self.end == line.content_end,
             ordinal_in_line: self.cp.ordinal,
-            atoms: 0..self.atoms.len(),
+            runs: 0..0,
+            text: 0..0,
         };
-        BuiltRow { row, atoms: self.atoms }
+        BuiltRow { row, text: self.atoms, columns }
     }
+}
+
+/// The plain characters at the start of `text` that fit into this many cells.
+/// Each is a cluster of its own, because the one behind it is plain too or the
+/// line `ends` there.
+fn plain_start(text: &str, ends: bool, columns: usize) -> &str {
+    let (mut taken, mut cells) = (0, 0);
+    let mut characters = text.char_indices().peekable();
+    while let Some((at, character)) = characters.next() {
+        let Some(width) = plain_cells(character) else { break };
+        let followed = characters.peek().map_or(ends, |(_, next)| plain_cells(*next).is_some());
+        cells += usize::from(width);
+        if !followed || cells > columns {
+            break;
+        }
+        taken = at + character.len_utf8();
+    }
+    &text[..taken]
 }
 
 fn atom_from_payload(
@@ -973,7 +1142,7 @@ fn atom_from_payload(
     payload_length: usize,
     column: usize,
     geometry: LayoutGeometry,
-) -> Result<PaintAtom, WrapError> {
+) -> Result<NewAtom, WrapError> {
     let mut length = payload_length as u16;
     let mut kind = AtomKind::Normal;
     let mut byte_exact = cluster.valid;
@@ -1009,7 +1178,7 @@ fn atom_from_payload(
         }
     };
     let end = column.checked_add(width).ok_or(WrapError::Admission("cell overflow"))?;
-    Ok(PaintAtom {
+    Ok(NewAtom {
         source: cluster.source.clone(),
         cells: column as u16..end.min(u16::MAX as usize) as u16,
         kind,
@@ -1050,8 +1219,8 @@ struct SeekContinuation<S: CooperativeSource> {
 }
 
 use crate::visual_rows::{
-    BudgetState, CursorSet, LayoutPage, MAX_ATOMS, MAX_OVERSCAN, MAX_ROWS, MAX_SYNTAX_BYTES, MAX_SYNTAX_WINDOWS,
-    NavigationCommand, NavigationFence, ResolvedNavigation, TopAnchor, VisualMotion,
+    BudgetState, CursorSet, LayoutPage, MAX_OVERSCAN, MAX_PAGE_BYTES, MAX_ROWS, MAX_SYNTAX_WINDOWS, NavigationCommand,
+    NavigationFence, ResolvedNavigation, Run, TopAnchor, VisualMotion,
 };
 
 pub enum TaskRequest {
@@ -1200,13 +1369,8 @@ struct VisualTaskState<S: CooperativeSource> {
     page: Option<LayoutPage>,
     targets: Option<CursorSet>,
     cursor: usize,
-    atom_index: usize,
     goal: u16,
     remaining: u64,
-    syntax_index: usize,
-    syntax_bytes: usize,
-    /// Text without a scalar mapping was left out since the last window.
-    syntax_gap: bool,
     credit: WorkCredit,
 }
 impl LayoutEngine {
@@ -1281,12 +1445,8 @@ impl LayoutEngine {
             page: None,
             targets: None,
             cursor: 0,
-            atom_index: 0,
             goal: 0,
             remaining: 0,
-            syntax_index: 0,
-            syntax_bytes: 0,
-            syntax_gap: false,
             credit: WorkCredit::default(),
         });
         ControlFlow::Continue(VisualTask { owner, _header: header })
@@ -1449,17 +1609,15 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                         cancel
                     ));
                     self.row = self.take_seek();
-                    self.goal = self.row.as_ref().expect("navigation row").atoms.last().map_or(0, |a| a.cells.end);
-                    self.atom_index = 0;
+                    self.goal = self.row.as_ref().expect("navigation row").atoms().last().map_or(0, |a| a.cells.end);
                     self.phase = TaskPhase::NavigationGoal;
                 }
                 TaskPhase::NavigationGoal => {
                     let target = self.targets.as_ref().expect("targets").cursors[self.cursor];
                     let row = self.row.as_ref().expect("navigation row");
-                    while self.atom_index < row.atoms.len() {
-                        ready!(self.credit.poll(ReadWork::new(size_of::<PaintAtom>() as u64, 1), work, cancel));
-                        let atom = &row.atoms[self.atom_index];
-                        self.atom_index += 1;
+                    let cells = u64::from(self.key.geometry.columns) + 1;
+                    ready!(self.credit.poll(ReadWork::new(cells, cells), work, cancel));
+                    for atom in row.atoms() {
                         if target.head > atom.source.start && target.head < atom.source.end {
                             self.goal = match atom.known_caret_cell(target.head) {
                                 Some(goal) => goal,
@@ -1488,7 +1646,6 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                 }
                 TaskPhase::NavigationMove => {
                     if self.remaining == 0 {
-                        self.atom_index = 0;
                         self.phase = TaskPhase::NavigationTarget;
                         continue;
                     }
@@ -1511,14 +1668,10 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                     let row = self.row.as_ref().expect("navigation row");
                     let mut point =
                         SourcePoint { byte: row.row.source_coverage.end, affinity: CaretAffinity::Upstream };
-                    while self.atom_index < row.atoms.len() {
-                        ready!(self.credit.poll(ReadWork::new(size_of::<PaintAtom>() as u64, 1), work, cancel));
-                        let atom = &row.atoms[self.atom_index];
-                        self.atom_index += 1;
-                        if self.goal < atom.cells.end {
-                            point = SourcePoint { byte: atom.source.start, affinity: CaretAffinity::Downstream };
-                            break;
-                        }
+                    let cells = u64::from(self.key.geometry.columns) + 1;
+                    ready!(self.credit.poll(ReadWork::new(cells, cells), work, cancel));
+                    if let Some(atom) = row.atoms().iter().find(|atom| self.goal < atom.cells.end) {
+                        point = SourcePoint { byte: atom.source.start, affinity: CaretAffinity::Downstream };
                     }
                     let extend = self.command().extend;
                     let target = &mut self.targets.as_mut().expect("targets").cursors.data[self.cursor];
@@ -1581,10 +1734,16 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                                 MAX_ROWS + 2 * MAX_OVERSCAN,
                                 MAX_PAGE_BYTES,
                             )?,
-                            atoms: AccountedVec::with_aggregate(
+                            runs: AccountedVec::with_aggregate(
                                 &self.engine.budget,
                                 &aggregate,
-                                MAX_ATOMS,
+                                MAX_PAGE_BYTES,
+                                MAX_PAGE_BYTES,
+                            )?,
+                            text: AccountedVec::with_aggregate(
+                                &self.engine.budget,
+                                &aggregate,
+                                MAX_PAGE_BYTES,
                                 MAX_PAGE_BYTES,
                             )?,
                             syntax: AccountedVec::with_aggregate(
@@ -1627,35 +1786,17 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                 TaskPhase::FillAppend => {
                     let row = self.row.as_ref().expect("fill row");
                     let page = self.page.as_mut().expect("fill page");
-                    let relocation = if page.atoms.len() + row.atoms.len() > page.atoms.data.capacity() {
-                        page.atoms.len()
-                    } else {
-                        0
-                    };
-                    let row_relocation = if page.rows.len() == page.rows.data.capacity() { page.rows.len() } else { 0 };
-                    ready!(self.credit.poll(
-                        ReadWork::new(
-                            ((row.atoms.len() + relocation) * size_of::<PaintAtom>()
-                                + (1 + row_relocation) * size_of::<VisualRow>()) as u64,
-                            row.atoms.len() as u64 + 1
-                        ),
-                        work,
-                        cancel
-                    ));
-                    if let Err(error) = page.rows.reserve_len(page.rows.len() + 1) {
+                    let bytes = row.text.runs.len() * size_of::<Run>() + row.text.text.len();
+                    // What is there may have to move once when it grows.
+                    let moved = page.runs.len() * size_of::<Run>() + page.text.len();
+                    let grows = page.runs.data.capacity() - page.runs.len() < row.text.runs.len()
+                        || page.text.data.capacity() - page.text.len() < row.text.text.len();
+                    let bytes = bytes + if grows { moved } else { 0 };
+                    ready!(self.credit.poll(ReadWork::new(bytes as u64 + 1, 1), work, cancel));
+                    if let Err(error) = page.append(row) {
                         return TaskPoll::Failed(error.into());
                     }
-                    let Some(length) = page.atoms.len().checked_add(row.atoms.len()) else {
-                        return TaskPoll::Failed(WrapError::Admission("page atom overflow").into());
-                    };
-                    if let Err(error) = page.atoms.reserve_len(length) {
-                        return TaskPoll::Failed(error.into());
-                    }
-                    let mut row = self.row.take().expect("admitted fill row");
-                    let first = page.atoms.len();
-                    page.atoms.data.append(&mut row.atoms.data);
-                    row.row.atoms = first..page.atoms.len();
-                    page.rows.data.push(row.row);
+                    self.engine.spare = self.row.take().map(|row| row.text);
                     let last = page.rows.last().expect("appended row");
                     if last.hard_line_end && last.logical_line + 1 == self.context.metadata.line_count {
                         page.at_end = true;
@@ -1695,54 +1836,11 @@ impl<S: CooperativeSource> VisualTaskState<S> {
                 }
                 TaskPhase::Syntax => {
                     let page = self.page.as_mut().expect("fill page");
-                    while self.syntax_index < page.atoms.len() {
-                        let relocation = if page.syntax.len() == page.syntax.data.capacity() {
-                            page.syntax.len() * size_of::<Range<u64>>()
-                        } else {
-                            0
-                        };
-                        ready!(self.credit.poll(
-                            ReadWork::new((size_of::<PaintAtom>() + relocation) as u64, 1),
-                            work,
-                            cancel
-                        ));
-                        let atom = &page.atoms[self.syntax_index];
-                        self.syntax_index += 1;
-                        if atom.kind == AtomKind::Opaque {
-                            self.syntax_gap = true;
-                            continue;
-                        }
-                        // Rows follow each other without a hole, so only line
-                        // breaks can lie between two atoms here. One window for
-                        // all of them is one request instead of one per line.
-                        let joined = !std::mem::take(&mut self.syntax_gap);
-                        let from = match page.syntax.last() {
-                            Some(last) if joined => last.end,
-                            _ => atom.source.start,
-                        };
-                        let bytes = match usize::try_from(atom.source.end - from) {
-                            Ok(bytes) => bytes,
-                            Err(_) => return TaskPoll::Failed(WrapError::Admission("syntax span overflow").into()),
-                        };
-                        let Some(next) = self.syntax_bytes.checked_add(bytes) else { break };
-                        if next > MAX_SYNTAX_BYTES {
-                            break;
-                        }
-                        if let Some(last) = page.syntax.data.last_mut()
-                            && last.end == from
-                            && atom.source.end - last.start <= SOURCE_WINDOW as u64
-                        {
-                            last.end = atom.source.end;
-                            self.syntax_bytes = next;
-                            continue;
-                        }
-                        if page.syntax.len() == MAX_SYNTAX_WINDOWS {
-                            break;
-                        }
-                        if let Err(error) = page.syntax.push(atom.source.clone()) {
-                            return TaskPoll::Failed(error.into());
-                        }
-                        self.syntax_bytes = next;
+                    // One pass over the runs of a bounded page, paid in full first.
+                    let runs = (page.runs.len() + page.rows.len()) as u64;
+                    ready!(self.credit.poll(ReadWork::new(runs * size_of::<Range<u64>>() as u64, runs), work, cancel));
+                    if let Err(error) = page.find_syntax() {
+                        return TaskPoll::Failed(error.into());
                     }
                     self.phase = TaskPhase::Finish;
                 }
@@ -1894,7 +1992,12 @@ impl<S: CooperativeSource> SeekContinuation<S> {
                         };
                     }
                     ready!(self.building.as_mut().expect("seek row").poll(engine, context, work, cancel));
-                    self.result = Some(self.building.take().expect("completed seek row").into_row());
+                    self.result = Some(
+                        self.building
+                            .take()
+                            .expect("completed seek row")
+                            .into_row(engine.key.expect("prepared key").geometry.columns),
+                    );
                     self.phase = SeekPhase::Decide;
                 }
                 SeekPhase::Decide => {

@@ -9,7 +9,7 @@
 use super::worker_source::{WorkerSourceChunk, WorkerSourceCursor, WorkerSourceError, WorkerSourceStep};
 use super::{Kind, Node, Storage};
 use crate::compare_input::{InputError, LineSpan, Rank, ReadWork, Step, Terminator};
-use crate::decoded_backing::{AtomKind, BackingError, Boundary, ResumeAtom, ResumeBoundary};
+use crate::decoded_backing::{BackingError, OPAQUE};
 use crate::{LineIndex, ReadError, Snapshot};
 use std::{
     io,
@@ -658,28 +658,10 @@ pub struct LayoutProvenance {
     pub opaque: bool,
 }
 /// Ordinary text is all alike, so one answer covers up to this many bytes of it.
-/// Finding the place again for every character replays the decoder from the last
-/// checkpoint each time.
-const TEXT_RUN: u64 = 16 * 1024;
-enum Decode {
-    Locate(ResumeBoundary),
-    Atom {
-        at: u64,
-        raw: u64,
-        decoder: ResumeAtom,
-    },
-    /// Text atoms found so far, and the raw offset behind them.
-    Run {
-        logical: Range<u64>,
-        raw: u64,
-        decoder: Option<ResumeAtom>,
-        iso: Option<crate::encoding::iso2022::State>,
-    },
-}
+const TEXT_RUN: u64 = super::ADD_BLOCK as u64;
 pub struct LayoutProvenanceQuery {
     at: u64,
     walk: TreeLookup,
-    decoded: Option<Decode>,
     backward: Option<u64>,
     forward: Option<u64>,
     credit: Credit,
@@ -691,7 +673,6 @@ impl LayoutProvenanceQuery {
         Self {
             at,
             walk: TreeLookup::new(TreeTarget::Byte(at)),
-            decoded: None,
             backward: None,
             forward: None,
             credit: Credit::default(),
@@ -712,86 +693,18 @@ impl LayoutProvenanceQuery {
         let Kind::Leaf(piece) = &self.walk.node.as_ref().unwrap().kind else { unreachable!() };
         let local = piece.start + self.at - self.walk.base;
         let result = match piece.storage.as_ref() {
+            // Decoded text is valid UTF-8, except that every unreadable atom is
+            // one 0xFF. That byte occurs nowhere else, so nothing is decoded.
             Storage::Decoded(source) => {
-                if self.decoded.is_none() {
-                    self.decoded = Some(Decode::Locate(ResumeBoundary::new(&source.origin, local)));
-                }
-                let (logical, kind) = loop {
-                    let credit = &mut self.credit;
-                    let raw_bytes = source.origin.raw_bytes();
-                    let outcome = match self.decoded.as_mut().unwrap() {
-                        Decode::Run { logical, raw, decoder, iso } => {
-                            let full = logical.end - logical.start >= TEXT_RUN;
-                            if full || logical.end >= piece.end || *raw >= raw_bytes.len() as u64 {
-                                break (logical.clone(), AtomKind::Text);
-                            }
-                            let end = raw_bytes.len().min(*raw as usize + super::ADD_BLOCK);
-                            let atom = decoder.get_or_insert_with(|| ResumeAtom::at(&source.origin, *raw, iso.take()));
-                            let result = atom
-                                .poll(&raw_bytes[*raw as usize..end], cancel, &mut |n| credit.admit(n, work, cancel));
-                            if cancel.load(Ordering::Relaxed) {
-                                return Step::Cancelled;
-                            }
-                            match result {
-                                Ok(Some(size)) if size.kind == AtomKind::Text => {
-                                    logical.end += size.logical as u64;
-                                    *raw += size.raw as u64;
-                                    *iso = atom.iso_state();
-                                    *decoder = None;
-                                    continue;
-                                }
-                                Ok(Some(_)) => break (logical.clone(), AtomKind::Text),
-                                Ok(None) => return Step::Pending,
-                                Err(error) => return Step::Failed(backing_error(error)),
-                            }
-                        }
-                        Decode::Locate(query) => {
-                            query.poll(&source.origin, cancel, &mut |n| credit.admit(n, work, cancel))
-                        }
-                        Decode::Atom { at, raw, decoder } => {
-                            let end = raw_bytes.len().min(*raw as usize + super::ADD_BLOCK);
-                            decoder
-                                .poll(&raw_bytes[*raw as usize..end], cancel, &mut |n| credit.admit(n, work, cancel))
-                                .map(|result| {
-                                    result.map(|size| Boundary::Interior {
-                                        logical: *at..*at + size.logical as u64,
-                                        raw: *raw..*raw + size.raw as u64,
-                                        kind: size.kind,
-                                    })
-                                })
-                        }
-                    };
-                    if cancel.load(Ordering::Relaxed) {
-                        return Step::Cancelled;
-                    }
-                    let boundary = match outcome {
-                        Ok(Some(boundary)) => boundary,
-                        Ok(None) => return Step::Pending,
-                        Err(error) => return Step::Failed(backing_error(error)),
-                    };
-                    match boundary {
-                        Boundary::Exact { logical, raw } => {
-                            self.decoded = Some(Decode::Atom {
-                                at: logical,
-                                raw,
-                                decoder: ResumeAtom::at(&source.origin, raw, None),
-                            })
-                        }
-                        Boundary::Interior { logical, raw, kind: AtomKind::Text } => {
-                            self.decoded = Some(Decode::Run { logical, raw: raw.end, decoder: None, iso: None })
-                        }
-                        Boundary::Interior { logical, kind, .. } => break (logical, kind),
-                        Boundary::Bom { .. } => return Step::Failed(InputError::SourceContract),
-                    }
+                let end = piece.end.min(local + TEXT_RUN);
+                ready!(self.credit.poll(end - local, 1, work, cancel));
+                let bytes = &source.origin.logical_bytes()[local as usize..end as usize];
+                let (length, opaque) = match memchr::memchr(OPAQUE, bytes) {
+                    Some(0) => (1, true),
+                    Some(at) => (at as u64, false),
+                    None => (end - local, false),
                 };
-                // A source slice may contain only part of a preserved text
-                // atom. It has no authority to invent an opaque raw endpoint.
-                let start = logical.start.max(piece.start);
-                let end = logical.end.min(piece.end);
-                LayoutProvenance {
-                    source: self.walk.base + start - piece.start..self.walk.base + end - piece.start,
-                    opaque: kind == AtomKind::Opaque && start == logical.start && end == logical.end,
-                }
+                LayoutProvenance { source: self.at..self.at + length, opaque }
             }
             Storage::Opaque { logical, offsets, .. } => {
                 if self.opaque_phase == 0 {

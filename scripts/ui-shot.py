@@ -47,6 +47,8 @@ RENDERER_LINES = 200
 WRAP_LINES = 260
 WRAP_REPEAT = 60
 WRAP_WORDS = 16
+WRAP_FULL_LINES = 320
+WRAP_FULL_REPEAT = 80
 WRAP_LARGE_BYTES = 20_000_000
 LETTERS = 26
 
@@ -108,6 +110,8 @@ TAB_FILES = [
 SETTINGS_DEFAULT ="[files]\nrestore_session = false\n"
 SETTINGS_NO_WRAP = SETTINGS_DEFAULT + "[editor]\nword_wrap = false\n"
 SETTINGS_WRAP = SETTINGS_DEFAULT + "[editor]\nword_wrap = true\n"
+# On a monitor scaled to 150%: as many characters as the usual size has at 100%.
+SETTINGS_WRAP_SMALL = SETTINGS_WRAP + "[font]\nsize = 9.3\n"
 SETTINGS_LIGHT = SETTINGS_DEFAULT + '[theme]\nname = "light"\n'
 
 
@@ -147,6 +151,26 @@ def sample_wrap(output):
     path = output / "wrap.rs"
     lines = [f"let short = {i};" for i in range(WRAP_LINES)]
     lines[1] = "let long = " + "word and " * WRAP_REPEAT + ";"
+    path.write_bytes("\n".join(lines).encode("utf-8"))
+    return path
+
+
+def sample_wrap_full(output):
+    # Lines so long that every row of a very large window is full.
+    path = output / "wrap-full.rs"
+    # No word twice, or the marks for the word at the caret repaint every row.
+    lines = [
+        f"let line{i} = " + " ".join(f"value{i}_{k} + call{i}_{k}({k}{i});" for k in range(WRAP_FULL_REPEAT))
+        for i in range(WRAP_FULL_LINES)
+    ]
+    lines = ["fn main() {", *lines, "}"]
+    path.write_bytes("\n".join(lines).encode("utf-8"))
+    return path
+
+
+def sample_wrap_wide(output):
+    path = output / "wrap-wide.txt"
+    lines = [f"{i} " + "\u65e5\u672c\u8a9e\u306e\u6587\u7ae0\u3068 word " * WRAP_FULL_REPEAT for i in range(WRAP_FULL_LINES)]
     path.write_bytes("\n".join(lines).encode("utf-8"))
     return path
 
@@ -225,6 +249,9 @@ PROBES = {
     "title": ({"KWIL_TITLE_PROBE": "1"}, sample_tabs, SETTINGS_DEFAULT, "title row: 1/4/20 tabs, window buttons, narrow, maximised, vertical, both themes, hit codes"),
     "settings-categories": ({"KWIL_SETTINGS_CATEGORIES_CAPTURE": "1"}, sample_code, SETTINGS_DEFAULT, "every settings category"),
     "wrap-input": ({"KWIL_WRAP_PROBE": "1"}, sample_wrap, SETTINGS_WRAP, "clicks, drags, keys and typing with word wrap: times and repaints in wrap-input.txt"),
+    "wrap-window": ({"KWIL_WRAP_PROBE": "1", "KWIL_WRAP_WINDOW": "2560x1440"}, sample_wrap_full, SETTINGS_WRAP, "the same in a full 2560 x 1440 window"),
+    "wrap-window-largest": ({"KWIL_WRAP_PROBE": "1", "KWIL_WRAP_WINDOW": "5120x2880-8"}, sample_wrap_full, SETTINGS_WRAP_SMALL, "the same in a full 5120 x 2880 window at the smallest zoom"),
+    "wrap-window-wide": ({"KWIL_WRAP_PROBE": "1", "KWIL_WRAP_WINDOW": "5120x2880-8"}, sample_wrap_wide, SETTINGS_WRAP_SMALL, "the same with wide characters"),
     "wrap-input-large": ({"KWIL_WRAP_PROBE": "1"}, sample_wrap_large, SETTINGS_WRAP, "the same in a 20 MB file"),
     "renderer": ({"KWIL_RENDERER_PROBE": "1"}, sample_renderer, SETTINGS_NO_WRAP, "typing, scroll, repaint (frame counts)"),
 }

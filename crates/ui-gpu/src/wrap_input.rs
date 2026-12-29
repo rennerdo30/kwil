@@ -58,6 +58,10 @@ impl Queue {
     fn has(&self, wanted: impl Fn(&Input) -> bool) -> bool {
         self.waiting.iter().any(|waiting| wanted(&waiting.input))
     }
+    /// Drops the presses and releases at these places.
+    pub(super) fn give_up_clicks(&mut self, at: impl Fn((usize, usize)) -> bool) {
+        self.waiting.retain(|waiting| !(matches!(waiting.input, Input::Button(..)) && at(waiting.pointer)));
+    }
     pub(super) fn has_press(&self, button: MouseButton) -> bool {
         self.has(|input| matches!(input, Input::Button(ElementState::Pressed, pressed) if *pressed == button))
     }

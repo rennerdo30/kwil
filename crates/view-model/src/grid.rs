@@ -10,6 +10,9 @@ use unicode_width::UnicodeWidthStr;
 pub struct GraphemeStepper {
     cursor: unicode_segmentation::GraphemeCursor,
     start: u64,
+    length: usize,
+    /// The character before is a letter of a flag in the same cluster.
+    in_flag: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +27,7 @@ impl GraphemeStepper {
     pub fn new(start: u64, end: u64) -> Result<Self, &'static str> {
         let length = end.checked_sub(start).ok_or("reversed grapheme range")?;
         let length = usize::try_from(length).map_err(|_| "grapheme range exceeds address space")?;
-        Ok(Self { cursor: unicode_segmentation::GraphemeCursor::new(0, length, true), start })
+        Ok(Self { cursor: unicode_segmentation::GraphemeCursor::new(0, length, true), start, length, in_flag: false })
     }
 
     pub fn position(&self) -> u64 {
@@ -39,9 +42,25 @@ impl GraphemeStepper {
             return Err("grapheme step requires one complete scalar");
         }
         match self.cursor.next_boundary(scalar, local) {
-            Ok(Some(at)) => Ok(GraphemeStep::Boundary(self.start + at as u64)),
+            Ok(Some(at)) => {
+                self.in_flag = false;
+                Ok(GraphemeStep::Boundary(self.start + at as u64))
+            }
             Ok(None) => Ok(GraphemeStep::End),
-            Err(GraphemeIncomplete::NextChunk) => Ok(GraphemeStep::Scalar(self.position())),
+            Err(GraphemeIncomplete::NextChunk) => {
+                let flag = scalar.starts_with(|c| ('\u{1f1e6}'..='\u{1f1ff}').contains(&c));
+                if flag && !self.in_flag {
+                    // Behind other text, or another flag, the cursor would count the
+                    // letters twice: once here and once in the context it asks for.
+                    // One that starts at this flag counts them only there.
+                    self.cursor = unicode_segmentation::GraphemeCursor::new(local, self.length, true);
+                    if self.cursor.next_boundary(scalar, local) != Err(GraphemeIncomplete::NextChunk) {
+                        return Err("invalid grapheme restart");
+                    }
+                }
+                self.in_flag = flag;
+                Ok(GraphemeStep::Scalar(self.position()))
+            }
             Err(GraphemeIncomplete::PreContext(at)) => Ok(GraphemeStep::Context(self.start + at as u64)),
             Err(_) => Err("invalid grapheme scalar position"),
         }
@@ -273,6 +292,37 @@ mod tests {
         }
         assert_eq!(boundary(bytes, 4), 4);
         assert_eq!(boundary(b"a\xff\xa9z", 2), 2);
+    }
+    #[test]
+    fn one_character_at_a_time_gives_the_same_clusters_as_the_whole_text() {
+        let (j, p, d) = ("\u{1f1ef}", "\u{1f1f5}", "\u{1f1e9}");
+        let parts =
+            [j, p, d, "a", "\u{600}", "\u{301}", "\u{200d}", "\u{1f469}", "\u{915}", "\u{94d}", "\u{1100}", "\u{e33}"];
+        for number in 0..parts.len().pow(3) {
+            let picked = (0..3).map(|place| parts[number / parts.len().pow(place) % parts.len()]);
+            // Two flags behind each choice, for the count that is carried on.
+            let text: String = picked.chain([j, p, d, j]).collect();
+            let scalar = |at: usize| &text[at..at + text[at..].chars().next().unwrap().len_utf8()];
+            let mut stepper = GraphemeStepper::new(7, 7 + text.len() as u64).unwrap();
+            let (mut at, mut ends) = (0, Vec::new());
+            loop {
+                match stepper.step(7 + at as u64, scalar(at)).unwrap() {
+                    GraphemeStep::Boundary(end) => ends.push((end - 7) as usize),
+                    GraphemeStep::Scalar(next) => at = (next - 7) as usize,
+                    GraphemeStep::Context(end) => {
+                        let end = (end - 7) as usize;
+                        let start = text[..end].char_indices().next_back().unwrap().0;
+                        stepper.provide_context(7 + start as u64, &text[start..end]).unwrap();
+                    }
+                    GraphemeStep::End => break,
+                }
+                if ends.last() == Some(&text.len()) {
+                    break;
+                }
+            }
+            let expected: Vec<_> = text.grapheme_indices(true).map(|(at, cluster)| at + cluster.len()).collect();
+            assert_eq!(ends, expected, "{text:?}");
+        }
     }
     #[test]
     fn cjk_and_combining_and_emoji_use_grid_columns() {

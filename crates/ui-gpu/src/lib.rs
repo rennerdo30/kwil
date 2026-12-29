@@ -3387,10 +3387,13 @@ impl App {
                 || self.pending.scroll != 0
                 || !self.pending.rows.is_empty()
                 || self.document.live.update.is_some());
-        let kept_rows: Vec<usize> = if self.pending.full || self.document.live.update.is_some() {
+        let kept_rows: Vec<usize> = if self.pending.full {
             (0..rows).collect()
         } else {
-            self.pending.rows.clone()
+            let shift = self.document.live.row_shift;
+            let update = self.document.live.update.iter().flat_map(|update| update.damage().rows.iter());
+            let update = update.filter_map(|row| usize::try_from(i64::try_from(*row).ok()?.checked_add(shift)?).ok());
+            self.pending.rows.iter().copied().chain(update.filter(|row| *row < rows)).collect()
         };
         if !keeps_rows {
             let key = wrap_identity.filter(|_| wrap_active && text_body).map(|(key, _)| key);

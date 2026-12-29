@@ -197,13 +197,64 @@ fn detached_and_decoded_opaque_provenance_resume_without_style_fabrication() {
     .unwrap();
     let buffer = Buffer::from_decoded(backing.snapshot()).unwrap();
     let snapshot = buffer.snapshot();
-    for (at, range, opaque) in [(1, 1..5, false), (3, 1..5, false), (5, 5..6, true)] {
+    // Text is described from the byte that was asked for.
+    for (at, range, opaque) in [(1, 1..5, false), (3, 3..5, false), (5, 5..6, true)] {
         let mut query = LayoutProvenanceQuery::new(at);
         assert_eq!(one(|work, cancel| query.poll(&snapshot, work, cancel)), LayoutProvenance { source: range, opaque });
     }
     drop(snapshot);
     drop(buffer);
     assert!(backing.try_retire().is_ok());
+}
+
+#[test]
+fn decoded_provenance_agrees_with_the_decoder_for_every_byte() {
+    use crate::decoded_backing::{AtomKind, Boundary, DecodedBacking, Interpretation, ResumeBoundary};
+    let samples: [(&str, &[u8]); 7] = [
+        ("utf-8", b"a\xff\xfe \xe6\x97\xa5\xe6\x97 \xc3\xbf\xc3\xc3\xbc\r\n\x80z"),
+        ("big5", b"a\x88\x62\xffZ\x88 \xa4\xa4"),
+        ("shift_jis", b"\x93\xfa\x96{ \xfd\xfe\x93"),
+        ("euc-kr", b"\xc7\xd1\xb1\xdb\xff \xc7"),
+        ("windows-1252", b"Gr\xfc\xdfe \xff\x81\x8d"),
+        ("utf-16le", b"a\0\xff\0\x3d\xd8\x69\xdc\x3d\xd8b\0"),
+        ("iso-2022-jp", b"a\x1b$BF|\x1b(B\xff b\x1b$BF"),
+    ];
+    for (label, raw) in samples {
+        let encoding = crate::encoding::Encoding::for_label(label).unwrap();
+        let directory = Directory::new();
+        let interpretation = Interpretation::new(encoding, 0).unwrap();
+        let cancel = AtomicBool::new(false);
+        let backing =
+            DecodedBacking::prepare_from_reader(&mut &raw[..], raw.len() as u64, interpretation, &directory.0, &cancel)
+                .unwrap();
+        let origin = backing.snapshot();
+        let buffer = Buffer::from_decoded(backing.snapshot()).unwrap();
+        let snapshot = buffer.snapshot();
+        let opaque_at = |at: u64| {
+            let boundary = ResumeBoundary::new(&origin, at).poll(&origin, &cancel, &mut |_| Ok(true)).unwrap().unwrap();
+            let at = match boundary {
+                Boundary::Interior { kind, .. } => return kind == AtomKind::Opaque,
+                Boundary::Exact { raw, .. } => raw,
+                Boundary::Bom { .. } => panic!("no BOM here"),
+            };
+            let mut atom = crate::decoded_backing::ResumeAtom::at(&origin, at, None);
+            let size = atom.poll(&origin.raw_bytes()[at as usize..], &cancel, &mut |_| Ok(true)).unwrap().unwrap();
+            size.kind == AtomKind::Opaque
+        };
+        let mut seen = 0;
+        for at in 0..snapshot.len() {
+            let mut query = LayoutProvenanceQuery::new(at);
+            let span = one(|work, cancel| query.poll(&snapshot, work, cancel));
+            assert!(span.source.contains(&at));
+            for byte in span.source {
+                assert_eq!(opaque_at(byte), span.opaque, "{label} byte {byte}");
+                seen += u32::from(span.opaque);
+            }
+        }
+        assert_eq!(seen > 0, label != "windows-1252", "{label}: every byte is a character only there");
+        drop((origin, snapshot, buffer));
+        assert!(backing.try_retire().is_ok());
+    }
 }
 
 #[test]
