@@ -173,8 +173,8 @@ def build():
         command, cwd=REPO, stdin=subprocess.DEVNULL,
         creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS | subprocess.CREATE_NO_WINDOW,
     )
-    print(f"build: started owned PID {process.pid}", flush=True)
     try:
+        print(f"build: started owned PID {process.pid}", flush=True)
         code = process.wait(timeout=BUILD_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         raise SystemExit(f"build timed out after {BUILD_TIMEOUT_S} s") from None
